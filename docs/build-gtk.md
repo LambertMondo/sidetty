@@ -83,8 +83,11 @@ gtk/
   install.sh         user install: command + desktop entry + icon
   data/              desktop entry template
   sidetty/           the Python package
-    app.py           GTK application, shortcuts
+    app.py           GTK application, shortcuts, first-run dispatch
     window.py        main window, projects, git refresh, palette, themes
+    first_run.py     first-run assistant logic (no gi)
+    config_edit.py   targeted config.toml writer (no gi)
+    setup_window.py  first-run assistant GTK window (4 steps, live previews)
     project_view.py  tabs of a project (terminals, diffs)
     terminal.py      VTE terminal, splits, full-screen pane
     git_panel.py     source control: branch, sync, commit, changes, tabs

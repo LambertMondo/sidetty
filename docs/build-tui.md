@@ -79,7 +79,9 @@ tui/
     files.rs    directory listing, git-ignored paths, Markdown discovery, preview reader
     markdown.rs Markdown parser (pulldown-cmark) and ratatui renderer
     graph.rs    commit graph drawn with box characters
-    config.rs   reads ~/.config/sidetty/config.toml
+    config.rs   reads and updates ~/.config/sidetty/config.toml
+    setup.rs    first-run setup assistant state and logic
+    state.rs    persistent UI state (~/.config/sidetty/tui-state.json)
     themes.rs   reads ../themes/themes.toml (built into the binary)
     i18n.rs     reads ../i18n/ (translations and commit prompts, built into the binary)
     logo.rs     the logo drawn in empty spaces

@@ -84,8 +84,11 @@ gtk/
   install.sh         installation utilisateur : commande, entrée de menu, icône
   data/              modèle d'entrée de menu
   sidetty/           le paquet Python
-    app.py           application GTK, raccourcis
+    app.py           application GTK, raccourcis, aiguillage au premier lancement
     window.py        fenêtre, projets, rafraîchissement git, palette, thèmes
+    first_run.py     logique de l'assistant de premier lancement (sans gi)
+    config_edit.py   écriture ciblée de config.toml (sans gi)
+    setup_window.py  fenêtre GTK de l'assistant de premier lancement (4 étapes, aperçus en direct)
     project_view.py  onglets d'un projet (terminaux, diffs)
     terminal.py      terminal VTE, divisions, plein écran d'un panneau
     git_panel.py     contrôle de source : branche, synchro, commit, modifications, onglets

@@ -77,9 +77,13 @@ It comes in two flavours with the same features:
   other background CLI (`agy`, `codex exec`, `claude -p`…) can register via the
   built-in launcher (`$SIDETTY_AGENT_CMD --name "…" -- <command>`) or the
   file-based protocol.
-- Click an agent to follow its formatted log live in a `◆ <name>` tab. Use
-  **Alt+Shift+A** to jump to the panel (or open the project's agent history when
-  idle), and the command palette to copy or install the AI instructions snippet.
+- Click an agent to watch it work like a conversation in a `◆ <name>` tab: its
+  prompt (collapsed, **e** to expand), its thinking, each tool call on one line
+  with task lists and trimmed results, and its answers rendered as Markdown. The
+  log format is detected automatically (Claude Code sub-agents, `claude -p` and
+  `agy` in stream-json mode, plain text). Use **Alt+Shift+A** to jump to the
+  panel (or open the project's agent history when idle), and the command palette
+  to copy or install the AI instructions snippet.
 - Full specification: [docs/agents.md](docs/agents.md).
 
 **Git** (the source-control panel)
@@ -120,6 +124,12 @@ It comes in two flavours with the same features:
   terminals and the preview, **Esc** or **q** closes it.
 
 **Everywhere**
+- **First-run setup assistant**: on first launch, a short 4-step assistant (in
+  English by default) lets you pick the interface language, try terminal colour
+  themes with a live preview, configure the **Agents** panel and its tool
+  instructions, and review the essential shortcuts. Relaunch it at any time
+  from the command palette (**Settings: setup assistant…**) or, in the desktop
+  app, from the main menu.
 - **Command palette** (Ctrl+Space): every action, searchable, with its shortcut.
 - **Same shortcuts in both flavours**: Alt+Shift+letter.
 - **Themes**, shared by both flavours: Adwaita dark and light, Catppuccin Mocha,
@@ -234,10 +244,18 @@ agents_retention_days = 7      # both flavours; days to keep finished generic ag
 
 The chosen theme, the projects and the panel sizes are remembered.
 
+Environment variables:
+
+- `SIDETTY_NO_SETUP`: set to any non-empty value (e.g. `SIDETTY_NO_SETUP=1`) to
+  skip the first-run setup assistant (useful in scripts, automated tests or
+  demos).
+
 ## Good to know
 
-- The interface is in **English** or **French** depending on your system language;
-  set `language` in `config.toml` to force one. Other translations are welcome.
+- **Language**: the interface is available in **English** and **French**. You
+  can pick your language in the setup assistant (palette → **Settings: setup
+  assistant…**) or set `language = "en"`, `"fr"` or `"auto"` (system language)
+  in `~/.config/sidetty/config.toml`. Other translations are welcome.
 - **Linux only.** macOS and Windows ports are welcome contributions: the terminal
   flavour relies on crates that already support both, see
   [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -258,7 +276,7 @@ gtk/      desktop app (Python, GTK 4, libadwaita, VTE)
 tui/      terminal flavour (Rust, ratatui, alacritty_terminal)
 themes/   colour themes shared by both
 i18n/     translations shared by both
-tests/    test data shared by both (agent logs, Markdown documents and their expected model)
+tests/    test data shared by both (agent logs and conversations, Markdown documents, config.toml edits)
 docs/     build guides, agents protocol, screenshots, logo
 ```
 

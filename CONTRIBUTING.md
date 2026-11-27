@@ -22,11 +22,16 @@ When both flavours must behave exactly the same, they are checked against the
 same files in `tests/fixtures/`:
 
 - `tests/fixtures/agents/`: Claude Code transcripts and generic agent records,
-  with the expected formatted log in `expected/`.
+  with the expected conversation entries in `expected/`; `conversations/` adds
+  `claude -p` and `agy` stream-json logs (and an `agy` transcript). Expected files
+  write one entry as `<kind>|<first line>` followed by `+|<line>` per extra line.
 - `tests/fixtures/markdown/`: Markdown documents (`<case>.md`) and the document
   model both flavours must produce (`<case>.json`). The terminal flavour uses
   pulldown-cmark and is the reference; the desktop app has its own small parser
   (standard library only) that must give the same model.
+- `tests/fixtures/config/`: `config.toml` targeted update cases (`cases.toml`,
+  `NN-name.input.toml` / `NN-name.expected.toml`) used to verify identical
+  behaviour of `set_config_values` on both sides.
 
 To add a Markdown case, write `<case>.md`, produce `<case>.json` from the Rust
 parser, **read it by hand** to make sure it is right, then run both test suites:
@@ -70,6 +75,10 @@ cd tui && cargo run
 cargo test
 ```
 
+For scripts or automated tests that drive the UI with a fresh temporary
+configuration directory, export `SIDETTY_NO_SETUP=1` so the first-run setup
+assistant does not intercept input.
+
 Please keep pull requests focused, describe how you tested them, and include a
 screenshot for visual changes.
 
@@ -98,12 +107,18 @@ Quand les deux versions doivent se comporter exactement de la même façon, elle
 sont vérifiées sur les mêmes fichiers, dans `tests/fixtures/` :
 
 - `tests/fixtures/agents/` : journaux de Claude Code et fiches d'agents
-  génériques, avec le journal mis en forme attendu dans `expected/`.
+  génériques, avec les entrées de discussion attendues dans `expected/` ;
+  `conversations/` ajoute des journaux stream-json de `claude -p` et d'`agy` (et
+  un transcript `agy`). Les fichiers attendus écrivent une entrée sous la forme
+  `<type>|<1re ligne>` suivie de `+|<ligne>` pour chaque ligne en plus.
 - `tests/fixtures/markdown/` : documents Markdown (`<cas>.md`) et le modèle de
   document que les deux versions doivent produire (`<cas>.json`). La version
   terminal utilise pulldown-cmark et sert de référence ; l'application de bureau
   a son propre petit analyseur (bibliothèque standard seulement), qui doit donner
   le même modèle.
+- `tests/fixtures/config/` : cas de mise à jour ciblée de `config.toml`
+  (`cases.toml`, `NN-nom.input.toml` / `NN-nom.expected.toml`) utilisés pour
+  vérifier le comportement identique de `set_config_values` des deux côtés.
 
 Pour ajouter un cas Markdown, écris `<cas>.md`, produis `<cas>.json` avec
 l'analyseur Rust, **relis-le à la main** pour t'assurer qu'il est juste, puis lance
@@ -147,6 +162,10 @@ python3 -m unittest discover -s tests -v
 cd tui && cargo run
 cargo test
 ```
+
+Pour les scripts ou tests automatisés qui pilotent l'interface avec un dossier
+de configuration temporaire neuf, exporte `SIDETTY_NO_SETUP=1` afin que
+l'assistant de premier lancement n'intercepte pas les entrées.
 
 Merci de garder des pull requests ciblées, de décrire comment tu les as testées et
 de joindre une capture pour les changements visuels.

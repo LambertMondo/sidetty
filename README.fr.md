@@ -77,9 +77,14 @@ Il existe en deux versions qui ont les mêmes fonctions :
   Tout autre outil en arrière-plan (`agy`, `codex exec`, `claude -p`…) peut
   s'enregistrer avec le lanceur intégré (`$SIDETTY_AGENT_CMD --name "…" -- <cmd>`)
   ou via le protocole fichiers.
-- Un clic sur un agent ouvre son journal en direct dans un onglet `◆ <nom>`.
-  **Alt+Maj+A** va au carré des agents (ou ouvre l'historique du projet), et la
-  palette permet de copier ou d'ajouter les instructions pour les IA.
+- Un clic sur un agent le montre au travail comme dans une discussion, dans un
+  onglet `◆ <nom>` : sa consigne (repliée, **e** pour la déplier), ses
+  réflexions, chaque appel d'outil sur une ligne avec les listes de tâches et
+  des résultats écourtés, et ses réponses rendues en Markdown. Le format du
+  journal est reconnu tout seul (sous-agents Claude Code, `claude -p` et `agy` en
+  mode stream-json, texte brut). **Alt+Maj+A** va au carré des agents (ou ouvre
+  l'historique du projet), et la palette permet de copier ou d'ajouter les
+  instructions pour les IA.
 - Spécification complète : [docs/agents.fr.md](docs/agents.fr.md).
 
 **Git** (le panneau « contrôle de source »)
@@ -123,6 +128,13 @@ Il existe en deux versions qui ont les mêmes fonctions :
   passe des terminaux à l'aperçu et inversement, **Échap** ou **q** le ferme.
 
 **Partout**
+- **Assistant de premier lancement** : au premier démarrage, un court assistant
+  en 4 étapes (en anglais par défaut) permet de choisir la langue de
+  l'interface, d'essayer les thèmes de couleurs en direct, de régler le carré
+  **Agents** et les instructions pour les outils, et de revoir les raccourcis
+  essentiels. Relançable à tout moment depuis la palette de commandes
+  (**Réglages : assistant de configuration…**) ou, dans l'application de bureau,
+  depuis le menu principal.
 - **Palette de commandes** (Ctrl+Espace) : toutes les actions, avec recherche et
   raccourci affiché.
 - **Mêmes raccourcis dans les deux versions** : Alt+Maj+lettre.
@@ -239,11 +251,19 @@ agents_retention_days = 7      # les deux versions ; jours de rétention des jou
 
 Le thème choisi, les projets et la taille des panneaux sont mémorisés.
 
+Variables d'environnement :
+
+- `SIDETTY_NO_SETUP` : définie à une valeur non vide (par exemple
+  `SIDETTY_NO_SETUP=1`), empêche l'affichage de l'assistant de premier lancement
+  (pratique pour les scripts, les tests automatisés ou les démos).
+
 ## À savoir
 
-- L'interface est en **anglais** ou en **français** selon la langue du système ;
-  le réglage `language` dans `config.toml` permet de forcer l'une ou l'autre.
-  D'autres traductions sont les bienvenues.
+- **Langue** : l'interface est disponible en **anglais** et en **français**. Tu
+  peux changer de langue dans l'assistant (palette → **Réglages : assistant de
+  configuration…**) ou via `language = "en"`, `"fr"` ou `"auto"` (langue du
+  système) dans `~/.config/sidetty/config.toml`. D'autres traductions sont les
+  bienvenues.
 - **Linux uniquement.** Les portages macOS et Windows sont des contributions
   bienvenues : la version terminal s'appuie sur des bibliothèques qui gèrent déjà
   les deux, voir [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -265,7 +285,7 @@ gtk/      application de bureau (Python, GTK 4, libadwaita, VTE)
 tui/      version terminal (Rust, ratatui, alacritty_terminal)
 themes/   thèmes de couleurs partagés par les deux
 i18n/     traductions partagées par les deux
-tests/    données de test partagées par les deux (journaux d'agents, documents Markdown et leur modèle attendu)
+tests/    données de test partagées par les deux (journaux et discussions d'agents, documents Markdown, écriture de config.toml)
 docs/     guides de compilation, protocole des agents, captures, logo
 ```
 
