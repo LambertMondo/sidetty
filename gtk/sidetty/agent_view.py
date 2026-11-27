@@ -1,27 +1,31 @@
-"""Onglet de suivi en direct du journal d'un agent."""
+"""Onglet de suivi en direct d'un agent : vue « discussion » avec rendu Markdown."""
 
 import time
 
-from gi.repository import GLib, Gtk, Pango
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 from . import agents as agent_mod
+from . import markdown as md_mod
+from . import md_view
+from .i18n import tr, tr_n
 from .util import run_async
 
 POLL_INTERVAL_MS = 350
-# Lignes gardées par onglet d'agent (comme la version terminal).
-MAX_LINES = 20_000
 
 
 class AgentView(Gtk.Box):
     __gtype_name__ = "SidettyAgentView"
 
-    def __init__(self, agent):
+    def __init__(self, agent, *, dark: bool = False, brain_dir=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.agent = agent
         self.page_key = f"agent:{agent.key}"
-        self._tailer = agent_mod.LogTailer(agent.log_path, agent.log_format)
+        self._tailer = agent_mod.LogTailer(agent, brain_dir=brain_dir)
+        self._entries: list[agent_mod.LogEntry] = []
+        self._prompts_expanded = False
         self._inflight = False
         self._stopped = False
+        self._was_rooted = False
         self._end_appended = False
         self._follow = True
         self._updating_scroll = False
@@ -31,40 +35,41 @@ class AgentView(Gtk.Box):
         self.subtitle = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self.subtitle.add_css_class("dim-label")
         self.subtitle.add_css_class("caption")
+
+        self.expand_btn = Gtk.ToggleButton(
+            icon_name="pan-down-symbolic",
+            valign=Gtk.Align.CENTER,
+            tooltip_text=tr("Afficher toute la consigne"),
+        )
+        self.expand_btn.add_css_class("flat")
+        self.expand_btn.add_css_class("mini-button")
+        self.expand_btn.connect("toggled", self._on_expand_toggled)
+
         self.spinner = Gtk.Spinner()
         bar.append(self.subtitle)
+        bar.append(self.expand_btn)
         bar.append(self.spinner)
 
         self.buffer = Gtk.TextBuffer()
-        table = self.buffer.get_tag_table()
-        for name, props in {
-            "prompt": {"weight": Pango.Weight.BOLD, "foreground": "#3584e4"},
-            "thinking": {"foreground": "#8a8a90", "style": Pango.Style.ITALIC},
-            "tool": {"foreground": "#e5a50a", "weight": Pango.Weight.BOLD},
-            "result": {"foreground": "#8a8a90"},
-            "error": {"foreground": "#e01b24"},
-            "end-ok": {"foreground": "#26a269", "weight": Pango.Weight.BOLD},
-            "end-err": {"foreground": "#e01b24", "weight": Pango.Weight.BOLD},
-            "end-warn": {"foreground": "#e5a50a", "weight": Pango.Weight.BOLD},
-        }.items():
-            tag = Gtk.TextTag(name=name)
-            for key, value in props.items():
-                tag.set_property(key, value)
-            table.add(tag)
+        self._install_tags()
 
         self.view = Gtk.TextView(
             buffer=self.buffer,
             editable=False,
             cursor_visible=False,
-            monospace=True,
+            monospace=False,
             wrap_mode=Gtk.WrapMode.WORD_CHAR,
-            top_margin=6,
+            top_margin=8,
             bottom_margin=24,
-            left_margin=8,
-            right_margin=12,
+            left_margin=12,
+            right_margin=14,
         )
         self.view.add_css_class("diff-view")
         self.view.add_css_class("agent-view")
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_key_pressed)
+        self.view.add_controller(keys)
 
         self.scroller = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
         self.scroller.set_child(self.view)
@@ -74,18 +79,95 @@ class AgentView(Gtk.Box):
         self.append(bar)
         self.append(self.scroller)
 
+        self.apply_theme(dark)
         self._refresh_header()
         self._poll_once()
         self._timer_id = GLib.timeout_add(POLL_INTERVAL_MS, self._on_tick)
 
-    def _refresh_header(self):
+    def _install_tags(self) -> None:
+        md_view.install_markdown_tags(self.buffer)
+        table = self.buffer.get_tag_table()
+        specs = {
+            "agent-prompt-header": {"weight": Pango.Weight.BOLD},
+            "agent-thinking": {"style": Pango.Style.ITALIC},
+            "agent-tool": {"family": "monospace"},
+            "agent-tool-bold": {"family": "monospace", "weight": Pango.Weight.BOLD},
+            "agent-result": {"family": "monospace"},
+            "agent-error": {"family": "monospace"},
+            "agent-plain": {"family": "monospace"},
+            "agent-end-ok": {"weight": Pango.Weight.BOLD},
+            "agent-end-err": {"weight": Pango.Weight.BOLD},
+            "agent-end-warn": {"weight": Pango.Weight.BOLD},
+            "agent-task-done": {"family": "monospace"},
+            "agent-task-active": {"family": "monospace"},
+            "agent-task-todo": {"family": "monospace"},
+            "agent-task-text": {"family": "monospace"},
+            "agent-mono-dim": {"family": "monospace"},
+            "agent-hang": {"left-margin": 16, "indent": -16},
+            "agent-indent": {"left-margin": 16},
+            "agent-task-hang": {"left-margin": 32, "indent": -32},
+        }
+        for name, props in specs.items():
+            if table.lookup(name) is not None:
+                continue
+            tag = Gtk.TextTag(name=name)
+            for key, value in props.items():
+                tag.set_property(key, value)
+            table.add(tag)
+
+    def apply_theme(self, dark: bool) -> None:
+        """Adapte les couleurs de la vue et du rendu Markdown au thème clair ou sombre."""
+        md_view.apply_markdown_theme(self.buffer, dark)
+        table = self.buffer.get_tag_table()
+        if dark:
+            accent = "#62a0ea"
+            dim = "#9a9996"
+            amber = "#f8e45c"
+            green = "#57e389"
+            red = "#f66151"
+            result_fg = "#9a9996"
+        else:
+            accent = "#1c71d8"
+            dim = "#5e5c64"
+            amber = "#986a44"
+            green = "#26a269"
+            red = "#c01c28"
+            result_fg = "#5e5c64"
+
+        updates = {
+            "agent-prompt-header": {"foreground": accent},
+            "agent-thinking": {"foreground": dim},
+            "agent-tool": {"foreground": amber},
+            "agent-tool-bold": {"foreground": amber},
+            "agent-result": {"foreground": result_fg},
+            "agent-error": {"foreground": red},
+            "agent-end-ok": {"foreground": green},
+            "agent-end-err": {"foreground": red},
+            "agent-end-warn": {"foreground": amber},
+            "agent-task-done": {"foreground": green},
+            "agent-task-active": {"foreground": accent},
+            "agent-task-todo": {"foreground": dim},
+            "agent-mono-dim": {"foreground": dim},
+        }
+        for name, props in updates.items():
+            tag = table.lookup(name)
+            if tag is not None:
+                for key, value in props.items():
+                    tag.set_property(key, value)
+
+    def focus_view(self) -> bool:
+        self.view.grab_focus()
+        return False
+
+    def _refresh_header(self) -> None:
         now = int(time.time())
         agent = self.agent
         parts = []
         if agent.tool:
             parts.append(f"{agent.tool} ({agent.agent_type})" if agent.agent_type else agent.tool)
-        if agent.model:
-            parts.append(agent.model)
+        model = agent.model or self._tailer.detected_model
+        if model:
+            parts.append(model)
         parts.append(agent_mod.state_label(agent, now))
         parts.append(agent_mod.format_duration(agent.duration_secs(now)))
         self.subtitle.set_label(" · ".join(parts))
@@ -94,20 +176,41 @@ class AgentView(Gtk.Box):
         else:
             self.spinner.stop()
 
-    def update_agent(self, agent):
+    def update_agent(self, agent) -> None:
+        prev_state = self.agent.state
         self.agent = agent
         self._refresh_header()
+        if prev_state != agent.state and any(e.kind == "end" for e in self._entries):
+            self._rebuild_buffer()
         if not agent.is_active and not self._end_appended:
             self._poll_once()
 
-    def stop(self):
+    def stop(self) -> None:
         self._stopped = True
         if self._timer_id:
             GLib.source_remove(self._timer_id)
             self._timer_id = 0
 
-    def _on_tick(self):
-        if self._stopped or self.get_root() is None:
+    def _on_expand_toggled(self, button: Gtk.ToggleButton) -> None:
+        expanded = button.get_active()
+        self._prompts_expanded = expanded
+        button.set_icon_name("pan-up-symbolic" if expanded else "pan-down-symbolic")
+        button.set_tooltip_text(tr("Replier la consigne") if expanded else tr("Afficher toute la consigne"))
+        self._rebuild_buffer()
+
+    def _on_key_pressed(self, _controller, keyval, _keycode, state) -> bool:
+        mods = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK)
+        if mods:
+            return False
+        if keyval == Gdk.KEY_e:
+            self.expand_btn.set_active(not self.expand_btn.get_active())
+            return True
+        return False
+
+    def _on_tick(self) -> bool:
+        if self.get_root() is not None:
+            self._was_rooted = True
+        if self._stopped or (self._was_rooted and self.get_root() is None):
             self._timer_id = 0
             return False
         self._refresh_header()
@@ -115,61 +218,168 @@ class AgentView(Gtk.Box):
             self._poll_once()
         return True
 
-    def _poll_once(self):
+    def _poll_once(self) -> None:
         if self._inflight or self._stopped:
             return
         self._inflight = True
         agent_snapshot = self.agent
         eof_flush = not agent_snapshot.is_active
         need_end = (not agent_snapshot.is_active) and (not self._end_appended)
+        prev_model = self._tailer.detected_model
 
         def work():
-            lines = self._tailer.read_next(eof_flush=eof_flush)
+            reset, entries = self._tailer.read_next(eof_flush=eof_flush)
             end = agent_mod.end_line(agent_snapshot, int(time.time())) if need_end else None
-            return lines, end
+            return reset, entries, end, self._tailer.detected_model
 
         def done(result, error):
             self._inflight = False
             if self._stopped or error is not None or result is None:
                 return
-            lines, end = result
+            reset, entries, end, detected_model = result
+            if detected_model != prev_model:
+                self._refresh_header()
+            if reset:
+                self._entries.clear()
+                self.buffer.set_text("")
+                self._end_appended = False
+            new_entries = list(entries)
             if end is not None and not self._end_appended:
-                lines = list(lines) + [end]
+                new_entries.append(end)
                 self._end_appended = True
-            if lines:
-                self._append_lines(lines)
+            if not new_entries:
+                return
+            self._entries.extend(new_entries)
+            if agent_mod.prune_entries(self._entries) > 0:
+                self._rebuild_buffer()
+            else:
+                for entry in new_entries:
+                    self._append_entry(entry)
+                if self._follow:
+                    GLib.idle_add(self._scroll_to_bottom)
 
         run_async(work, done)
 
-    def _tag_for_line(self, line):
-        if line.kind == "text":
-            return None
-        if line.kind == "end":
-            if self.agent.state == "succeeded":
-                return "end-ok"
-            if self.agent.state == "failed":
-                return "end-err"
-            return "end-warn"
-        return line.kind
-
-    def _append_lines(self, lines):
+    def _insert_styled(self, text: str, tags: list[str]) -> None:
+        if not text:
+            return
         buf = self.buffer
-        for line in lines:
-            end_iter = buf.get_end_iter()
-            offset = end_iter.get_offset()
-            buf.insert(end_iter, line.text + "\n")
-            tag = self._tag_for_line(line)
-            if tag:
-                buf.apply_tag_by_name(tag, buf.get_iter_at_offset(offset), buf.get_end_iter())
-        # Mémoire bornée : au-delà de MAX_LINES, les lignes les plus anciennes sont retirées.
-        extra = buf.get_line_count() - MAX_LINES
-        if extra > 0:
-            _ok, cut = buf.get_iter_at_line(extra)
-            buf.delete(buf.get_start_iter(), cut)
-        if self._follow:
-            GLib.idle_add(self._scroll_to_bottom)
+        end = buf.get_end_iter()
+        start_off = end.get_offset()
+        buf.insert(end, text)
+        start_it = buf.get_iter_at_offset(start_off)
+        end_it = buf.get_end_iter()
+        buf.remove_all_tags(start_it, end_it)
+        for tag_name in tags:
+            buf.apply_tag_by_name(tag_name, start_it, end_it)
 
-    def _scroll_to_bottom(self):
+    def _rebuild_buffer(self) -> None:
+        prev_val = self._vadj.get_value()
+        was_follow = self._follow
+        self.buffer.set_text("")
+        for entry in self._entries:
+            self._append_entry(entry)
+        if was_follow:
+            GLib.idle_add(self._scroll_to_bottom)
+        else:
+            GLib.idle_add(self._restore_scroll, prev_val)
+
+    def _end_tag(self) -> str:
+        if self.agent.state == "succeeded":
+            return "agent-end-ok"
+        if self.agent.state == "failed":
+            return "agent-end-err"
+        return "agent-end-warn"
+
+    def _append_entry(self, entry: agent_mod.LogEntry) -> None:
+        buf = self.buffer
+        if buf.get_char_count() > 0:
+            sep = "\n\n" if entry.kind in ("prompt", "thinking", "text", "end") else "\n"
+            self._insert_styled(sep, [])
+
+        kind = entry.kind
+        if kind == "prompt":
+            self._insert_styled(f"▶ {tr('Consigne')}\n", ["agent-prompt-header"])
+            src_lines = entry.text.split("\n")
+            is_long = len(src_lines) > agent_mod.PROMPT_COLLAPSE_LINES
+            if is_long and not self._prompts_expanded:
+                md_src = "\n".join(src_lines[: agent_mod.PROMPT_COLLAPSE_LINES])
+            else:
+                md_src = entry.text
+            md_view.render_markdown_to_buffer(buf, md_mod.parse(md_src), append=True)
+            if is_long:
+                if self._prompts_expanded:
+                    hint = tr("e : replier")
+                else:
+                    extra = len(src_lines) - agent_mod.PROMPT_COLLAPSE_LINES
+                    hint = tr_n(
+                        "… ({n} ligne de plus · e : tout afficher)",
+                        "… ({n} lignes de plus · e : tout afficher)",
+                        extra,
+                    )
+                self._insert_styled("\n", [])
+                self._insert_styled(hint, ["dim"])
+        elif kind == "thinking":
+            if not entry.text:
+                self._insert_styled(f"· {tr('réflexion')}", ["agent-thinking"])
+            else:
+                lines = entry.text.split("\n")
+                for idx, raw_line in enumerate(lines):
+                    if idx > 0:
+                        self._insert_styled("\n", [])
+                    if idx == 0:
+                        self._insert_styled(f"· {raw_line}" if raw_line else "·", ["agent-thinking", "agent-hang"])
+                    else:
+                        self._insert_styled(raw_line, ["agent-thinking", "agent-indent"])
+        elif kind == "text":
+            md_view.render_markdown_to_buffer(buf, md_mod.parse(entry.text), append=True)
+        elif kind == "tool":
+            lines = entry.text.split("\n")
+            first = lines[0] if lines else ""
+            if " " in first:
+                name, summary = first.split(" ", 1)
+            else:
+                name, summary = first, ""
+            line_start = buf.get_end_iter().get_offset()
+            self._insert_styled("⚙ ", ["agent-tool"])
+            self._insert_styled(name, ["agent-tool-bold"])
+            if summary:
+                self._insert_styled(f" {summary}", ["agent-tool"])
+            buf.apply_tag_by_name("agent-hang", buf.get_iter_at_offset(line_start), buf.get_end_iter())
+            for task_line in lines[1:]:
+                self._insert_styled("\n", [])
+                t_start = buf.get_end_iter().get_offset()
+                if task_line.startswith("✓ "):
+                    self._insert_styled("  ", ["agent-task-text"])
+                    self._insert_styled("✓ ", ["agent-task-done"])
+                    self._insert_styled(task_line[2:], ["agent-task-text"])
+                    buf.apply_tag_by_name("agent-task-hang", buf.get_iter_at_offset(t_start), buf.get_end_iter())
+                elif task_line.startswith("▸ "):
+                    self._insert_styled("  ", ["agent-task-text"])
+                    self._insert_styled("▸ ", ["agent-task-active"])
+                    self._insert_styled(task_line[2:], ["agent-task-text"])
+                    buf.apply_tag_by_name("agent-task-hang", buf.get_iter_at_offset(t_start), buf.get_end_iter())
+                elif task_line.startswith("○ "):
+                    self._insert_styled("  ", ["agent-task-text"])
+                    self._insert_styled("○ ", ["agent-task-todo"])
+                    self._insert_styled(task_line[2:], ["agent-task-text"])
+                    buf.apply_tag_by_name("agent-task-hang", buf.get_iter_at_offset(t_start), buf.get_end_iter())
+                else:
+                    self._insert_styled(f"  {task_line}", ["agent-mono-dim", "agent-hang"])
+        elif kind in ("result", "error"):
+            tag = "agent-error" if kind == "error" else "agent-result"
+            lines = entry.text.split("\n")
+            for idx, raw_line in enumerate(lines):
+                if idx > 0:
+                    self._insert_styled("\n", [])
+                prefix = "↳ " if idx == 0 else "  "
+                self._insert_styled(f"{prefix}{raw_line}", [tag, "agent-hang"])
+        elif kind == "plain":
+            self._insert_styled(entry.text, ["agent-plain"])
+        elif kind == "end":
+            self._insert_styled(entry.text, [self._end_tag()])
+
+    def _scroll_to_bottom(self) -> bool:
         if self._stopped or not self._follow:
             return False
         self._updating_scroll = True
@@ -179,7 +389,16 @@ class AgentView(Gtk.Box):
         self._updating_scroll = False
         return False
 
-    def _on_scroll_changed(self, adj):
+    def _restore_scroll(self, value: float) -> bool:
+        if self._stopped:
+            return False
+        self._updating_scroll = True
+        max_val = max(0.0, self._vadj.get_upper() - self._vadj.get_page_size())
+        self._vadj.set_value(min(max(0.0, value), max_val))
+        self._updating_scroll = False
+        return False
+
+    def _on_scroll_changed(self, adj) -> None:
         if self._updating_scroll:
             return
         at_bottom = adj.get_value() + adj.get_page_size() >= adj.get_upper() - 24.0

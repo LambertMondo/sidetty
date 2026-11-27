@@ -667,7 +667,7 @@ fn expand_inlines(inlines: &[Inline], base: Style) -> Vec<(String, Style)> {
 }
 
 /// Coupe une suite de morceaux stylés aux espaces à la largeur `width` (un mot trop long est coupé).
-fn wrap_runs(runs: &[(String, Style)], width: usize) -> Vec<Line<'static>> {
+pub(crate) fn wrap_runs(runs: &[(String, Style)], width: usize) -> Vec<Line<'static>> {
     if width == 0 {
         return Vec::new();
     }
@@ -866,7 +866,7 @@ fn truncate_runs(runs: &[(String, Style)], max_w: usize) -> (Vec<Span<'static>>,
 }
 
 /// Coupe une ligne ratatui à `max_w` colonnes au plus (garantie d'invariant sur les largeurs minuscules).
-fn clamp_line(line: Line<'static>, max_w: usize) -> Line<'static> {
+pub(crate) fn clamp_line(line: Line<'static>, max_w: usize) -> Line<'static> {
     if max_w == 0 {
         return Line::from("");
     }

@@ -46,30 +46,60 @@ Principles:
 - Shortcut **`Alt+Shift+A`** (both flavours): jumps to the Agents panel (TUI: focuses the section;
   GTK: focuses the list); when no agent is visible, opens the project history (§2.4).
 
-### 2.2 Watching an agent work
+### 2.2 Watching an agent work (discussion view)
 
 - Clicking an agent opens (or brings to the front) a **`◆ <name>`** tab, just like diff tabs.
-- The tab tails the log **live**: new lines appear at the bottom; auto-scroll pauses when you
+- The tab tails the log **live**: new entries appear at the bottom; auto-scroll pauses when you
   scroll up and resumes when you return to the bottom.
-- On open, only the **last 2 MiB** of the log are read; afterwards, incremental reads continue
-  from the last byte offset (every 250–500 ms, only for open tabs).
-- The tab stays open when the agent finishes; a final line shows the outcome
+- On open, only the **last 2 MiB** of the log are read; afterwards, incremental reads continue from
+  the last byte offset (every 250–500 ms, only for open tabs). If the tailed file shrinks
+  (rewritten), the view resets and re-detects from the start. Beyond 5,000 kept entries in a tab,
+  the oldest entries are pruned back down to 4,000.
+- The tab stays open when the agent finishes; a final entry shows the outcome
   (`✓ Finished in 12 min`, `✗ Exit code 1`, `? No updates for 20 min`).
-- Formatting (identical in both flavours):
-  - **Claude Code log** (`.jsonl`):
-    - first `user` text message → `▶ Prompt`, followed by the text;
-    - assistant `text` block → the text;
-    - `thinking` block → a muted `· thinking` line (content is not shown);
-    - `tool_use` block → `⚙ <tool> <summary>`; summary: `Bash` → command; `Read`/`Edit`/`Write`
-      → file path; `Grep`/`Glob` → pattern; `WebFetch` → URL; `Agent` → description;
-      others → compact JSON input, truncated to 200 characters;
-    - `tool_result` block → `↳ ` + first 12 lines, then `… (N more lines)`; highlighted in red if
-      `is_error`;
-    - `attachment`, `api-request*` and unknown entry types → ignored.
-  - **Plain-text log** (generic protocol): raw text with ANSI escape sequences stripped, `\r`
-    handled (keeps the last segment on the line), lines longer than 4,000 characters truncated.
-  - `log_format = "stream-json"` hint: rendered as plain text in v1; tool-specific formatters may
-    be added later without changing the protocol.
+- **Common entry model** (identical in both flavours): the tailer emits width-independent typed
+  entries (`prompt`, `thinking`, `text`, `tool`, `result`, `error`, `plain`, `end`), which each
+  frontend renders in its native style:
+  - **Prompt (`prompt`)**: `▶ Prompt` header (accent, bold) followed by the prompt rendered as
+    Markdown. Collapsed by default to the **first 8 source lines** with a muted
+    `… (N more lines · e: show all)` line. Pressing **`e`** (or clicking the toolbar toggle button in
+    GTK) expands or collapses all prompts in the tab.
+  - **Thinking (`thinking`)**: muted italic `· thinking` when empty, otherwise muted italic text
+    indented by 2 columns.
+  - **Responses (`text`)**: full Markdown rendering (headings, lists, task lists, code blocks,
+    blockquotes, tables) using the shared Markdown engine (proportional font in GTK).
+  - **Tool calls (`tool`)**: `⚙ <tool>` in bold + summary (amber/yellow, monospace in GTK), with
+    whitespace runs collapsed and length capped at 200 characters. Task-list tools (`TodoWrite`,
+    `update_steps`) render as task lists (`✓`, `▸`, `○`, up to 30 tasks then `… (N more tasks)`).
+  - **Tool results (`result` / `error`)**: `↳ ` + first 12 cleaned lines (leading `Created At:` /
+    `Completed At:` headers and ANSI sequences stripped), then `… (N more lines)`; grey, or red on
+    error; monospace in GTK.
+  - **Plain text (`plain`)**: raw line with ANSI sequences stripped, `\r` handled, capped at 4,000
+    characters (monospace in GTK).
+  - Long lines wrap while preserving indentation; a blank line precedes `prompt`, `thinking`,
+    `text`, and `end` entries (except at the top).
+- **Automatic detection and decoders**:
+  - **Claude Code sub-agents** (source A, `.jsonl`): first `user` text message → `prompt`
+    (subsequent ones → `text`); `thinking` blocks (content displayed), `text`, `tool_use` (`Bash` →
+    command, `Read`/`Edit`/`Write` → path, `Grep`/`Glob` → pattern, `WebFetch` → URL, `Agent` →
+    description, `TodoWrite` → task list, others → sorted compact JSON) and `tool_result`;
+    `attachment`, `api-request*`, and unknown types ignored.
+  - **Generic agents** (`output.log`): the format is **auto-detected** from the first non-empty
+    complete line read from byte 0 (at most 1 MiB) — the `log_format` hint is no longer needed for
+    formatting:
+    - `{"type": "system", "subtype": "init", …}` → **`claude -p --output-format stream-json
+      --verbose` stream**: same `assistant`/`user` decoding as Claude Code, model read from `init`,
+      `result` events handled (errors, or fallback `text` if the last emitted entry is not `text`),
+      prompt extracted from `command` in `agent.json`;
+    - `{"event": "init", "conversation_id": "…", …}` → **`agy --output-format stream-json` agent**:
+      model read from `init.model`. If a transcript exists under
+      `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/`
+      (`transcript_full.jsonl`, else `transcript.jsonl`), the tab reads it read-only (`USER_INPUT`
+      prompt, `PLANNER_RESPONSE` thinking/text/tool calls, `GENERIC` results, `ERROR_MESSAGE`
+      errors); otherwise, after 10 s or once the agent finishes, it falls back to `output.log`
+      (prompt from `command`, `text_delta` accumulation, tools and results);
+    - anything else → **plain text** (`plain`), with prompt extracted from `command` if present.
+  - The model detected from the init line is shown in the tab header when `agent.model` is absent.
 
 ### 2.3 Other projects
 
@@ -166,7 +196,7 @@ and unknown types ignored) and isolated in a dedicated module so it is easy to a
 | `pid` | no* | Process to monitor. *Strongly recommended when `state = running`. |
 | `pid_start` | no | Field 22 of `/proc/<pid>/stat` at launch: prevents false positives on PID reuse. |
 | `ended_at`, `exit_code` | no | Populated on completion. |
-| `log_format` | no | `text` (default) or `stream-json` (display hint only). |
+| `log_format` | no | `text` (default) or `stream-json` (kept for compatibility: format is auto-detected from the log). |
 | `parent` | no | Who launched the agent (tool, session), informational. |
 
 Write rules:
@@ -179,7 +209,12 @@ Read rules:
 - Unknown fields ignored; wrong-typed values → treated as absent.
 - Displayed strings sanitised: control characters removed, length bounded.
 - sidetty never executes anything coming from these files and only reads files located inside the
-  agent's own subdirectory.
+  agent's own subdirectory. **Documented exception**: when a generic log is recognised as an `agy`
+  stream with a `conversation_id` strictly matching `^[0-9A-Za-z-]{1,64}$`, sidetty may read
+  `transcript_full.jsonl` (or `transcript.jsonl`) read-only at the constructed path
+  `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/`, provided its
+  canonical path stays within the canonical `brain` directory (symlinks escaping it are rejected)
+  and with the same read bounds (last 2 MiB then incremental reads).
 
 ### 4.3 Cleanup
 

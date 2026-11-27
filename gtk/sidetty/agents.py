@@ -4,7 +4,7 @@
 Ce module n'importe jamais `gi` : il reste utilisable en ligne de commande et en CI.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import os
@@ -22,9 +22,15 @@ MAX_PANEL_ROWS = 5
 HISTORY_LIMIT = 20
 SESSION_MAX_AGE_SECS = 24 * 3600
 MAX_INITIAL_LOG_BYTES = 2 * 1024 * 1024
+MAX_DETECT_BYTES = 1024 * 1024
 MAX_LINE_CHARS = 4000
 MAX_TOOL_RESULT_LINES = 12
 MAX_TOOL_SUMMARY_CHARS = 200
+MAX_TASK_ITEMS = 30
+PROMPT_COLLAPSE_LINES = 8
+MAX_ENTRIES = 5_000
+PRUNE_ENTRIES_TO = 4_000
+AGY_TRANSCRIPT_WAIT_SECS = 10.0
 
 INSTRUCTIONS_START = "<!-- sidetty:agents:start -->"
 INSTRUCTIONS_END = "<!-- sidetty:agents:end -->"
@@ -69,6 +75,7 @@ class Agent:
     log_format: str  # "claude-jsonl" | "text" | "stream-json"
     pid: int | None = None
     pid_start: int | None = None
+    command: list[str] = field(default_factory=list)
 
     @property
     def is_active(self) -> bool:
@@ -86,9 +93,23 @@ class Agent:
 
 
 @dataclass
-class LogLine:
-    kind: str  # "prompt" | "text" | "thinking" | "tool" | "result" | "error" | "end"
+class LogEntry:
+    kind: str  # "prompt" | "thinking" | "text" | "tool" | "result" | "error" | "plain" | "end"
     text: str
+
+
+def prune_entries(entries: list[LogEntry]) -> int:
+    """Élagage avec hystérésis : au-delà de 5 000 entrées, on revient à 4 000."""
+    if len(entries) > MAX_ENTRIES:
+        excess = len(entries) - PRUNE_ENTRIES_TO
+        del entries[:excess]
+        return excess
+    return 0
+
+
+def default_agy_brain_dir() -> Path:
+    """Dossier par défaut contenant les transcripts d'agy."""
+    return Path.home() / ".gemini" / "antigravity-cli" / "brain"
 
 
 def agents_dir() -> Path:
@@ -328,7 +349,7 @@ def state_label(agent: Agent, now: int) -> str:
     return i18n.tr("sans nouvelles depuis {duration}", duration=format_duration(now - agent.last_activity))
 
 
-def end_line(agent: Agent, now: int) -> LogLine | None:
+def end_line(agent: Agent, now: int) -> LogEntry | None:
     """Ligne de fin affichée en bas d'un onglet quand l'agent n'est plus actif (§2.2)."""
     if agent.state == "running":
         return None
@@ -345,7 +366,7 @@ def end_line(agent: Agent, now: int) -> LogLine | None:
         text = i18n.tr("? Interrompu")
     else:
         text = i18n.tr("? Plus de nouvelles depuis {duration}", duration=format_duration(now - agent.last_activity))
-    return LogLine("end", text)
+    return LogEntry("end", text)
 
 
 # ------------------------------------------------------------------ #
@@ -604,6 +625,8 @@ def scan_generic_agents(directory: str | Path, projects: list[str], now: int, al
         model = sanitize_text(raw_model, 60) if isinstance(raw_model, str) and raw_model.strip() else None
         raw_cwd = obj.get("cwd")
         cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
+        raw_cmd = obj.get("command")
+        command = [x for x in raw_cmd if isinstance(x, str)] if isinstance(raw_cmd, list) else []
         log_format = "stream-json" if obj.get("log_format") == "stream-json" else "text"
 
         out.append(
@@ -626,6 +649,7 @@ def scan_generic_agents(directory: str | Path, projects: list[str], now: int, al
                 log_format=log_format,
                 pid=pid,
                 pid_start=pid_start,
+                command=command,
             )
         )
     return out
@@ -763,18 +787,124 @@ def clean_text_line(raw: str) -> str:
     return truncate_chars("".join(out), MAX_LINE_CHARS)
 
 
-def _tool_summary(name: str, inp) -> str:
+_CONV_ID_RE = re.compile(r"^[0-9A-Za-z-]{1,64}$")
+_AGY_PRIORITY_KEYS = (
+    "CommandLine",
+    "Path",
+    "AbsolutePath",
+    "TargetFile",
+    "DirectoryPath",
+    "SearchPath",
+    "SearchDirectory",
+    "Query",
+    "query",
+    "Pattern",
+    "Url",
+    "Action",
+)
+_AGY_EXCLUDED_KEYS = frozenset(("toolAction", "toolSummary", "WaitMsBeforeAsync"))
+
+
+def clean_markdown_text(raw: str) -> str:
+    """Nettoie un texte Markdown : ANSI retiré, `\\r\\n` → `\\n`, caractères de contrôle retirés sauf `\\n` et `\\t`."""
+    stripped = strip_ansi(raw).replace("\r\n", "\n")
+    return "".join(c for c in stripped if c in ("\n", "\t") or not _is_control(c))
+
+
+def clean_summary(raw: str, max_chars: int) -> str:
+    """Nettoie un résumé d'outil ou un titre de tâche : suites d'espaces repliées, ANSI/contrôle retirés."""
+    stripped = strip_ansi(raw)
+    out = []
+    in_ws = True
+    for c in stripped:
+        if c.isspace():
+            if not in_ws:
+                out.append(" ")
+                in_ws = True
+        elif not _is_control(c):
+            out.append(c)
+            in_ws = False
+    return truncate_chars("".join(out).rstrip(), max_chars)
+
+
+def prompt_from_command(command: list[str]) -> str | None:
+    """Extrait la consigne depuis `command` (§2.1) : élément le plus long (hors `command[0]`)
+    contenant au moins un caractère d'espacement et ne commençant pas par `-`."""
+    best: str | None = None
+    best_len = -1
+    for arg in command[1:]:
+        if not isinstance(arg, str) or arg.startswith("-") or not any(c.isspace() for c in arg):
+            continue
+        if len(arg) > best_len:
+            best = arg
+            best_len = len(arg)
+    if best is None:
+        return None
+    cleaned = clean_markdown_text(best)
+    return cleaned if cleaned else None
+
+
+def is_valid_conversation_id(conv_id: str) -> bool:
+    """Vérifie qu'un `conversation_id` d'agy correspond à `^[0-9A-Za-z-]{1,64}$`."""
+    return isinstance(conv_id, str) and _CONV_ID_RE.match(conv_id) is not None
+
+
+def find_agy_transcript(brain_dir: str | Path, conv_id: str) -> Path | None:
+    """Cherche le transcript agy sous `brain_dir`, sans jamais suivre un lien sortant de `brain_dir`."""
+    if not is_valid_conversation_id(conv_id):
+        return None
+    base = Path(brain_dir)
+    try:
+        canon_brain = base.resolve(strict=True)
+    except OSError:
+        return None
+    logs_dir = base / conv_id / ".system_generated" / "logs"
+    for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+        candidate = logs_dir / fname
+        try:
+            canon = candidate.resolve(strict=True)
+            canon.relative_to(canon_brain)
+        except (OSError, ValueError):
+            continue
+        if canon.is_file():
+            return canon
+    return None
+
+
+def _format_task_list(tool_name: str, tasks: list[tuple[str, str]]) -> str:
+    lines = [tool_name]
+    for sym, title in tasks[:MAX_TASK_ITEMS]:
+        lines.append(f"{sym} {title}")
+    if len(tasks) > MAX_TASK_ITEMS:
+        extra = len(tasks) - MAX_TASK_ITEMS
+        lines.append(i18n.tr_n("… ({n} tâche de plus)", "… ({n} tâches de plus)", extra))
+    return "\n".join(lines)
+
+
+def _claude_tool_entry_text(name: str, inp) -> str:
+    clean_name = sanitize_text(name, 80) if isinstance(name, str) else ""
+    display_name = clean_name or "?"
+    if display_name == "TodoWrite" and isinstance(inp, dict) and isinstance(inp.get("todos"), list):
+        tasks: list[tuple[str, str]] = []
+        for item in inp["todos"]:
+            if not isinstance(item, dict) or not isinstance(item.get("content"), str):
+                continue
+            status = item.get("status")
+            sym = "✓" if status == "completed" else ("▸" if status == "in_progress" else "○")
+            tasks.append((sym, clean_summary(item["content"], MAX_TOOL_SUMMARY_CHARS)))
+        return _format_task_list(display_name, tasks)
+
     specific = None
     if isinstance(inp, dict):
-        if name == "Bash":
+        if display_name == "Bash":
             specific = inp.get("command")
-        elif name in ("Read", "Edit", "Write"):
+        elif display_name in ("Read", "Edit", "Write"):
             specific = inp.get("file_path") if isinstance(inp.get("file_path"), str) else inp.get("path")
-        elif name in ("Grep", "Glob"):
+        elif display_name in ("Grep", "Glob"):
             specific = inp.get("pattern")
-        elif name == "WebFetch":
+        elif display_name == "WebFetch":
             specific = inp.get("url")
-        elif name == "Agent":
+        elif display_name == "Agent":
             specific = inp.get("description")
     if isinstance(specific, str):
         raw = specific
@@ -782,15 +912,65 @@ def _tool_summary(name: str, inp) -> str:
         raw = json.dumps(inp, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     else:
         raw = ""
-    return sanitize_text(raw, MAX_TOOL_SUMMARY_CHARS)
+    summary = clean_summary(raw, MAX_TOOL_SUMMARY_CHARS)
+    return f"{display_name} {summary}" if summary else display_name
 
 
-def _push_multiline(out: list[LogLine], kind: str, text: str) -> None:
-    for line in text.replace("\r\n", "\n").split("\n"):
-        out.append(LogLine(kind, clean_text_line(line)))
+def agy_tool_entry_text(name: str, args) -> str:
+    """Résumé d'un appel d'outil agy (`update_steps` en liste de tâches, ou clé prioritaire / `toolSummary` / JSON compact)."""
+    clean_name = sanitize_text(name, 80) if isinstance(name, str) else ""
+    display_name = clean_name or "?"
+    if display_name == "update_steps" and isinstance(args, dict) and isinstance(args.get("steps"), list):
+        tasks: list[tuple[str, str]] = []
+        for item in args["steps"]:
+            if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+                continue
+            status = item.get("status")
+            sym = "✓" if status == "done" else ("▸" if status == "in_progress" else "○")
+            tasks.append((sym, clean_summary(item["title"], MAX_TOOL_SUMMARY_CHARS)))
+        return _format_task_list(display_name, tasks)
+
+    raw = ""
+    if isinstance(args, dict):
+        found = None
+        for key in _AGY_PRIORITY_KEYS:
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                found = val
+                break
+        if found is not None:
+            raw = found
+        elif isinstance(args.get("toolSummary"), str) and args["toolSummary"].strip():
+            raw = args["toolSummary"]
+        else:
+            filtered = {k: v for k, v in args.items() if k not in _AGY_EXCLUDED_KEYS}
+            if filtered:
+                raw = json.dumps(filtered, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    elif args is not None:
+        raw = json.dumps(args, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+    summary = clean_summary(raw, MAX_TOOL_SUMMARY_CHARS)
+    return f"{display_name} {summary}" if summary else display_name
 
 
-def _push_tool_result(out: list[LogLine], content, is_error: bool) -> None:
+def _format_tool_result_str(raw: str) -> str | None:
+    normalized = raw.replace("\r\n", "\n")
+    lines = normalized.split("\n")
+    idx = 0
+    while idx < len(lines) and (lines[idx].startswith("Created At: ") or lines[idx].startswith("Completed At: ")):
+        idx += 1
+    trimmed = "\n".join(lines[idx:]).rstrip()
+    if not trimmed:
+        return None
+    all_lines = trimmed.split("\n")
+    out = [clean_text_line(line) for line in all_lines[:MAX_TOOL_RESULT_LINES]]
+    if len(all_lines) > MAX_TOOL_RESULT_LINES:
+        extra = len(all_lines) - MAX_TOOL_RESULT_LINES
+        out.append(i18n.tr_n("… ({n} ligne de plus)", "… ({n} lignes de plus)", extra))
+    return "\n".join(out)
+
+
+def _extract_claude_tool_result(content) -> str | None:
     if isinstance(content, str):
         raw = content
     elif isinstance(content, list):
@@ -800,95 +980,182 @@ def _push_tool_result(out: list[LogLine], content, is_error: bool) -> None:
                 parts.append(item["text"])
         raw = "\n".join(parts)
     else:
-        return
-    if not raw:
-        return
-    lines = raw.replace("\r\n", "\n").split("\n")
-    kind = "error" if is_error else "result"
-    for idx, line in enumerate(lines[:MAX_TOOL_RESULT_LINES]):
-        prefix = "↳ " if idx == 0 else "  "
-        out.append(LogLine(kind, f"{prefix}{clean_text_line(line)}"))
-    if len(lines) > MAX_TOOL_RESULT_LINES:
-        extra = len(lines) - MAX_TOOL_RESULT_LINES
-        more = i18n.tr_n("… ({n} ligne de plus)", "… ({n} lignes de plus)", extra)
-        out.append(LogLine(kind, f"  {more}"))
+        return None
+    return _format_tool_result_str(raw)
 
 
-def render_claude_jsonl_line(line: str, state: dict) -> list[LogLine]:
-    """Rend une ligne JSON complète d'un journal Claude Code (`.jsonl`)."""
-    trimmed = line.strip()
-    if not trimmed:
-        return []
+def _extract_user_request(content: str) -> str:
+    start = content.find("<USER_REQUEST>")
+    if start != -1:
+        after = start + len("<USER_REQUEST>")
+        end = content.find("</USER_REQUEST>", after)
+        if end != -1:
+            content = content[after:end]
+    return clean_markdown_text(content).strip()
+
+
+def _detect_first_line(path: Path, eof_flush: bool) -> tuple[str, dict]:
+    """Lit au plus `MAX_DETECT_BYTES` depuis l'octet 0 pour détecter le format d'un journal générique (§2.1)."""
     try:
-        obj = json.loads(trimmed)
-    except ValueError:
-        return []
-    if not isinstance(obj, dict):
-        return []
-    line_type = obj.get("type")
-    if not isinstance(line_type, str):
-        return []
-    if line_type == "attachment" or line_type.startswith("api-request"):
-        return []
-    msg = obj.get("message")
-    if not isinstance(msg, dict):
-        return []
-    content = msg.get("content")
-    out: list[LogLine] = []
+        file_len = path.stat().st_size
+        if file_len == 0:
+            return ("plain", {}) if eof_flush else ("wait", {})
+        with open(path, "rb") as handle:
+            buf = handle.read(MAX_DETECT_BYTES)
+    except OSError:
+        return ("wait", {})
 
-    if line_type == "user":
-        if isinstance(content, str):
-            if not state.get("seen_prompt"):
-                state["seen_prompt"] = True
-                out.append(LogLine("prompt", f"▶ {i18n.tr('Consigne')}"))
-            _push_multiline(out, "text", content)
-        elif isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "tool_result":
-                    _push_tool_result(out, block.get("content"), block.get("is_error") is True)
-                elif btype == "text" and isinstance(block.get("text"), str):
-                    if not state.get("seen_prompt"):
-                        state["seen_prompt"] = True
-                        out.append(LogLine("prompt", f"▶ {i18n.tr('Consigne')}"))
-                    _push_multiline(out, "text", block["text"])
-    elif line_type == "assistant":
-        if isinstance(content, str):
-            _push_multiline(out, "text", content)
-        elif isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "thinking":
-                    out.append(LogLine("thinking", f"· {i18n.tr('réflexion')}"))
-                elif btype == "text" and isinstance(block.get("text"), str):
-                    _push_multiline(out, "text", block["text"])
-                elif btype == "tool_use":
-                    name = block.get("name") if isinstance(block.get("name"), str) else "?"
-                    summary = _tool_summary(name, block.get("input"))
-                    text = f"⚙ {name} {summary}" if summary else f"⚙ {name}"
-                    out.append(LogLine("tool", text))
-    return out
+    chosen: bytes | None = None
+    start = 0
+    while True:
+        nl = buf.find(b"\n", start)
+        if nl == -1:
+            break
+        line = buf[start:nl]
+        if line.strip():
+            chosen = line
+            break
+        start = nl + 1
+
+    if chosen is None:
+        if file_len > MAX_DETECT_BYTES:
+            return ("plain", {})
+        rem = buf[start:]
+        if eof_flush:
+            if rem.strip():
+                chosen = rem
+            else:
+                return ("plain", {})
+        else:
+            return ("wait", {})
+
+    try:
+        obj = json.loads(chosen.decode("utf-8", "replace").strip())
+    except ValueError:
+        return ("plain", {})
+    if not isinstance(obj, dict):
+        return ("plain", {})
+
+    if obj.get("type") == "system" and obj.get("subtype") == "init":
+        raw_model = obj.get("model")
+        model = sanitize_text(raw_model, 60) if isinstance(raw_model, str) and raw_model.strip() else None
+        return ("claude-stream", {"model": model})
+
+    if obj.get("event") == "init" and isinstance(obj.get("conversation_id"), str):
+        init_obj = obj.get("init")
+        raw_model = init_obj.get("model") if isinstance(init_obj, dict) else None
+        model = sanitize_text(raw_model, 60) if isinstance(raw_model, str) and raw_model.strip() else None
+        return ("agy-init", {"conv_id": obj["conversation_id"], "model": model})
+
+    return ("plain", {})
 
 
 class LogTailer:
-    """Lecteur incrémental d'un journal d'agent (2 derniers Mio à l'ouverture, puis suite)."""
+    """Lecteur incrémental d'un journal d'agent (2 derniers Mio à l'ouverture, détection automatique,
+    décodeurs Claude Code, `claude -p`, agy transcript/flux et texte brut)."""
 
-    def __init__(self, path: str | Path, log_format: str):
-        self.path = Path(path)
-        self.log_format = log_format
+    def __init__(self, agent: Agent, brain_dir: str | Path | None = None):
+        self.log_path = Path(agent.log_path)
+        self.active_path = self.log_path
+        self.source = agent.source
+        self.command = list(agent.command)
+        self.brain_dir = default_agy_brain_dir() if brain_dir is None else Path(brain_dir)
         self.offset = 0
         self.initialized = False
         self.partial = b""
-        self._state = {"seen_prompt": False}
+        self.detected_model: str | None = None
+        self._mode = "claude-code" if agent.source == "claude" else "undecided"
+        self._agy_conv_id: str | None = None
+        self._agy_first_seen: float | None = None
+        self._seen_prompt = False
+        self._last_kind: str | None = None
+        self._emitted_tool_steps: set[int] = set()
+        self._pending_response: tuple[int, list[str]] | None = None
 
-    def read_next(self, eof_flush: bool = False) -> list[LogLine]:
+    def _reset_state(self) -> None:
+        self.offset = 0
+        self.initialized = False
+        self.partial = b""
+        self.detected_model = None
+        self.active_path = self.log_path
+        self._mode = "claude-code" if self.source == "claude" else "undecided"
+        self._agy_conv_id = None
+        self._agy_first_seen = None
+        self._seen_prompt = False
+        self._last_kind = None
+        self._emitted_tool_steps = set()
+        self._pending_response = None
+
+    def _push(self, out: list[LogEntry], kind: str, text: str) -> None:
+        self._last_kind = kind
+        out.append(LogEntry(kind, text))
+
+    def _emit_command_prompt(self, out: list[LogEntry]) -> None:
+        prompt = prompt_from_command(self.command)
+        if prompt is not None:
+            self._push(out, "prompt", prompt)
+
+    def _flush_pending_response(self, out: list[LogEntry]) -> None:
+        if self._pending_response is None:
+            return
+        _idx, chunks = self._pending_response
+        self._pending_response = None
+        cleaned = clean_markdown_text("".join(chunks))
+        if cleaned:
+            self._push(out, "text", cleaned)
+
+    def read_next(self, eof_flush: bool = False, _now: float | None = None) -> tuple[bool, list[LogEntry]]:
+        now = time.monotonic() if _now is None else _now
+        reset = False
+        if self.initialized:
+            try:
+                size = self.active_path.stat().st_size
+                if size < self.offset:
+                    reset = True
+                    self._reset_state()
+            except OSError:
+                pass
+
+        out: list[LogEntry] = []
+
+        if self._mode == "undecided":
+            detected, info = _detect_first_line(self.log_path, eof_flush)
+            if detected == "wait":
+                return reset, out
+            if detected == "claude-stream":
+                self.detected_model = info.get("model")
+                self._mode = "claude-stream"
+                self._seen_prompt = True
+                self._emit_command_prompt(out)
+            elif detected == "agy-init":
+                self.detected_model = info.get("model")
+                conv_id = info.get("conv_id", "")
+                if is_valid_conversation_id(conv_id):
+                    self._mode = "agy-pending"
+                    self._agy_conv_id = conv_id
+                    self._agy_first_seen = now
+                else:
+                    self._mode = "agy-stream"
+                    self._emit_command_prompt(out)
+            else:
+                self._mode = "plain"
+                self._emit_command_prompt(out)
+
+        if self._mode == "agy-pending":
+            transcript = find_agy_transcript(self.brain_dir, self._agy_conv_id or "")
+            if transcript is not None:
+                self.active_path = transcript
+                self._mode = "agy-transcript"
+            elif eof_flush or (self._agy_first_seen is not None and (now - self._agy_first_seen) >= AGY_TRANSCRIPT_WAIT_SECS):
+                self.active_path = self.log_path
+                self._mode = "agy-stream"
+                self._emit_command_prompt(out)
+            else:
+                return reset, out
+
         try:
-            size = self.path.stat().st_size
-            with open(self.path, "rb") as handle:
+            size = self.active_path.stat().st_size
+            with open(self.active_path, "rb") as handle:
                 if not self.initialized:
                     self.initialized = True
                     if size > MAX_INITIAL_LOG_BYTES:
@@ -901,47 +1168,264 @@ class LogTailer:
                     else:
                         raw = handle.read()
                         self.offset = len(raw)
+                elif size > self.offset:
+                    handle.seek(self.offset)
+                    raw = handle.read()
+                    self.offset += len(raw)
                 else:
-                    if size < self.offset:
-                        self.offset = 0
-                        self.partial = b""
-                    if size > self.offset:
-                        handle.seek(self.offset)
-                        raw = handle.read()
-                        self.offset += len(raw)
-                    else:
-                        raw = b""
+                    raw = b""
         except OSError:
-            return []
+            return reset, out
 
         buf = self.partial + raw
         self.partial = b""
-        out: list[LogLine] = []
         parts = buf.split(b"\n")
         complete = parts[:-1]
         remainder = parts[-1]
         for chunk in complete:
-            self._push_raw_line(chunk, out)
+            self._decode_raw_line(chunk, out)
         if remainder:
             if eof_flush:
-                if self.log_format == "claude-jsonl":
-                    rendered = render_claude_jsonl_line(remainder.decode("utf-8", "replace"), self._state)
-                    if rendered:
-                        out.extend(rendered)
+                if self._mode == "plain":
+                    self._decode_raw_line(remainder, out)
+                else:
+                    try:
+                        obj = json.loads(remainder.decode("utf-8", "replace").strip())
+                    except ValueError:
+                        obj = None
+                    if isinstance(obj, dict):
+                        self._decode_json_obj(obj, out)
                     else:
                         self.partial = remainder
-                else:
-                    self._push_raw_line(remainder, out)
             else:
                 self.partial = remainder
-        return out
 
-    def _push_raw_line(self, raw_bytes: bytes, out: list[LogLine]) -> None:
+        if eof_flush and self._mode == "agy-stream":
+            self._flush_pending_response(out)
+        return reset, out
+
+    def _decode_raw_line(self, raw_bytes: bytes, out: list[LogEntry]) -> None:
         text = raw_bytes.decode("utf-8", "replace")
-        if self.log_format == "claude-jsonl":
-            out.extend(render_claude_jsonl_line(text, self._state))
-        else:
-            out.append(LogLine("text", clean_text_line(text)))
+        if self._mode == "plain":
+            self._push(out, "plain", clean_text_line(text))
+            return
+        trimmed = text.strip()
+        if not trimmed:
+            return
+        try:
+            obj = json.loads(trimmed)
+        except ValueError:
+            return
+        if isinstance(obj, dict):
+            self._decode_json_obj(obj, out)
+
+    def _decode_json_obj(self, obj: dict, out: list[LogEntry]) -> None:
+        if self._mode == "claude-code":
+            self._decode_claude_obj(obj, stream_mode=False, out=out)
+        elif self._mode == "claude-stream":
+            self._decode_claude_obj(obj, stream_mode=True, out=out)
+        elif self._mode == "agy-transcript":
+            self._decode_agy_transcript_obj(obj, out)
+        elif self._mode == "agy-stream":
+            self._decode_agy_stream_obj(obj, out)
+
+    def _decode_claude_obj(self, obj: dict, *, stream_mode: bool, out: list[LogEntry]) -> None:
+        line_type = obj.get("type")
+        if not isinstance(line_type, str):
+            return
+        if line_type == "attachment" or line_type.startswith("api-request"):
+            return
+        if stream_mode:
+            if line_type in ("system", "rate_limit_event", "stream_event"):
+                return
+            if line_type == "result":
+                is_error = obj.get("is_error") is True
+                subtype = obj.get("subtype") if isinstance(obj.get("subtype"), str) else ""
+                res_str = obj.get("result") if isinstance(obj.get("result"), str) else ""
+                if is_error or subtype != "success":
+                    text = _format_tool_result_str(res_str) or _format_tool_result_str(subtype)
+                    if text is not None:
+                        self._push(out, "error", text)
+                elif self._last_kind != "text":
+                    cleaned = clean_markdown_text(res_str)
+                    if cleaned:
+                        self._push(out, "text", cleaned)
+                return
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            return
+        content = msg.get("content")
+        if line_type == "user":
+            if isinstance(content, str):
+                cleaned = clean_markdown_text(content)
+                if cleaned:
+                    if not self._seen_prompt:
+                        self._seen_prompt = True
+                        self._push(out, "prompt", cleaned)
+                    else:
+                        self._push(out, "text", cleaned)
+            elif isinstance(content, list):
+                prompt_started_here = False
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "tool_result":
+                        text = _extract_claude_tool_result(block.get("content"))
+                        if text is not None:
+                            self._push(out, "error" if block.get("is_error") is True else "result", text)
+                        prompt_started_here = False
+                    elif btype == "text" and isinstance(block.get("text"), str):
+                        cleaned = clean_markdown_text(block["text"])
+                        if cleaned:
+                            if not self._seen_prompt:
+                                self._seen_prompt = True
+                                prompt_started_here = True
+                                self._push(out, "prompt", cleaned)
+                            elif prompt_started_here and out:
+                                out[-1].text += "\n" + cleaned
+                            else:
+                                self._push(out, "text", cleaned)
+        elif line_type == "assistant":
+            if isinstance(content, str):
+                cleaned = clean_markdown_text(content)
+                if cleaned:
+                    self._push(out, "text", cleaned)
+            elif isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "thinking":
+                        raw = block.get("thinking") if isinstance(block.get("thinking"), str) else ""
+                        self._push(out, "thinking", clean_markdown_text(raw).rstrip())
+                    elif btype == "text" and isinstance(block.get("text"), str):
+                        cleaned = clean_markdown_text(block["text"])
+                        if cleaned:
+                            self._push(out, "text", cleaned)
+                    elif btype == "tool_use":
+                        name = block.get("name") if isinstance(block.get("name"), str) else "?"
+                        self._push(out, "tool", _claude_tool_entry_text(name, block.get("input")))
+
+    def _decode_agy_transcript_obj(self, obj: dict, out: list[LogEntry]) -> None:
+        step_type = obj.get("type")
+        if not isinstance(step_type, str):
+            return
+        if step_type == "USER_INPUT":
+            content = obj.get("content")
+            if isinstance(content, str):
+                prompt = _extract_user_request(content)
+                if prompt:
+                    self._push(out, "prompt", prompt)
+        elif step_type == "PLANNER_RESPONSE":
+            thinking = obj.get("thinking")
+            if isinstance(thinking, str):
+                cleaned = clean_markdown_text(thinking).rstrip()
+                if cleaned:
+                    self._push(out, "thinking", cleaned)
+            content = obj.get("content")
+            if isinstance(content, str):
+                cleaned = clean_markdown_text(content).strip()
+                if cleaned:
+                    self._push(out, "text", cleaned)
+            calls = obj.get("tool_calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    name = call.get("name") if isinstance(call.get("name"), str) else "?"
+                    self._push(out, "tool", agy_tool_entry_text(name, call.get("args")))
+        elif step_type == "GENERIC":
+            status = obj.get("status") if isinstance(obj.get("status"), str) else ""
+            is_ok = status in ("DONE", "RUNNING")
+            raw_content = obj.get("content")
+            content_text = _format_tool_result_str(raw_content) if isinstance(raw_content, str) else None
+            if is_ok:
+                if content_text is not None:
+                    self._push(out, "result", content_text)
+            else:
+                err_text = content_text
+                if err_text is None and isinstance(obj.get("error"), str):
+                    err_text = _format_tool_result_str(obj["error"])
+                if err_text is not None:
+                    self._push(out, "error", err_text)
+        elif step_type == "ERROR_MESSAGE":
+            raw_err = obj.get("error")
+            if isinstance(raw_err, str):
+                err_text = _format_tool_result_str(raw_err)
+                if err_text is not None:
+                    self._push(out, "error", err_text)
+
+    def _decode_agy_stream_obj(self, obj: dict, out: list[LogEntry]) -> None:
+        event = obj.get("event")
+        if not isinstance(event, str):
+            return
+        if event == "init":
+            return
+        if event == "step_update":
+            su = obj.get("step_update")
+            if not isinstance(su, dict):
+                return
+            step_index = _opt_int(su.get("step_index"))
+            state = su.get("state") if isinstance(su.get("state"), str) else ""
+            step_type = su.get("step_type") if isinstance(su.get("step_type"), str) else ""
+
+            if self._pending_response is not None and step_index is not None and self._pending_response[0] != step_index:
+                self._flush_pending_response(out)
+
+            if step_type == "tool":
+                tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                name = tool_info.get("name") if isinstance(tool_info.get("name"), str) else None
+                if name is None:
+                    name = su.get("tool_name") if isinstance(su.get("tool_name"), str) else "?"
+                params = tool_info.get("parameters")
+                if state == "ACTIVE":
+                    if step_index is None or step_index not in self._emitted_tool_steps:
+                        if step_index is not None:
+                            self._emitted_tool_steps.add(step_index)
+                        self._push(out, "tool", agy_tool_entry_text(name, params))
+                elif state not in ("", "PENDING", "QUEUED"):
+                    if step_index is None or step_index not in self._emitted_tool_steps:
+                        if step_index is not None:
+                            self._emitted_tool_steps.add(step_index)
+                        self._push(out, "tool", agy_tool_entry_text(name, params))
+                    is_error = state != "DONE"
+                    raw_out = tool_info.get("output")
+                    output = _format_tool_result_str(raw_out) if isinstance(raw_out, str) else None
+                    if is_error and output is None:
+                        for err_src in (tool_info.get("error"), su.get("error")):
+                            if isinstance(err_src, str):
+                                output = _format_tool_result_str(err_src)
+                                if output is not None:
+                                    break
+                    if output is not None:
+                        self._push(out, "error" if is_error else "result", output)
+            elif step_type == "agent_response":
+                delta = su.get("text_delta")
+                if isinstance(delta, str) and delta:
+                    idx = step_index if step_index is not None else -1
+                    if self._pending_response is not None and self._pending_response[0] == idx:
+                        self._pending_response[1].append(delta)
+                    else:
+                        self._flush_pending_response(out)
+                        self._pending_response = (idx, [delta])
+                if state != "ACTIVE":
+                    self._flush_pending_response(out)
+        elif event == "result":
+            self._flush_pending_response(out)
+            res = obj.get("result")
+            if not isinstance(res, dict):
+                return
+            status = res.get("status") if isinstance(res.get("status"), str) else ""
+            response = res.get("response") if isinstance(res.get("response"), str) else ""
+            if status != "SUCCESS":
+                text = _format_tool_result_str(response) or _format_tool_result_str(status)
+                if text is not None:
+                    self._push(out, "error", text)
+            elif self._last_kind != "text":
+                cleaned = clean_markdown_text(response)
+                if cleaned:
+                    self._push(out, "text", cleaned)
 
 
 # ------------------------------------------------------------------ #

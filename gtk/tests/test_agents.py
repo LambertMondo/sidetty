@@ -41,6 +41,38 @@ def _copy_templated(src: Path, dst: Path, root_str: str, enc_proj: str, alive_pi
                 target.write_bytes(raw)
 
 
+def _serialize_entries(entries):
+    out = []
+    for entry in entries:
+        lines = entry.text.split("\n")
+        out.append(f"{entry.kind}|{lines[0]}")
+        for rest in lines[1:]:
+            out.append(f"+|{rest}")
+    return out
+
+
+def _make_test_agent(source: str, log_path: Path, command: list[str] | None = None):
+    return agents.Agent(
+        key="test:1",
+        id="test-1",
+        source=source,
+        name="Test",
+        tool="test",
+        agent_type=None,
+        model=None,
+        project="/p",
+        cwd=None,
+        state="running",
+        started_at=1_800_000_000,
+        ended_at=None,
+        last_activity=1_800_000_000,
+        exit_code=None,
+        log_path=str(log_path),
+        log_format="text",
+        command=list(command or []),
+    )
+
+
 def _set_mtime(path: Path, secs: int):
     os.utime(path, (secs, secs))
 
@@ -152,15 +184,48 @@ class AgentsModelTest(unittest.TestCase):
             self.assertEqual(g_by_id["20261127T194000Z-e5f601"].state, "interrupted")
 
             # Rendu identique aux fichiers expected/*.txt partagés.
-            for log_path, fmt, exp_name in (
-                (by_id["running"].log_path, "claude-jsonl", "claude-running.txt"),
-                (by_id["finished"].log_path, "claude-jsonl", "claude-finished.txt"),
-                (g_by_id["20261127T200000Z-a1b2c3"].log_path, "text", "generic-running.txt"),
+            empty_brain = root / "empty-brain"
+            empty_brain.mkdir()
+            for agent, eof_flush, exp_path in (
+                (by_id["running"], False, FIXTURES_ROOT / "expected" / "claude-running.txt"),
+                (by_id["finished"], True, FIXTURES_ROOT / "expected" / "claude-finished.txt"),
+                (g_by_id["20261127T200000Z-a1b2c3"], False, FIXTURES_ROOT / "expected" / "generic-running.txt"),
             ):
-                tailer = agents.LogTailer(log_path, fmt)
-                got = [f"{line.kind}|{line.text}" for line in tailer.read_next(eof_flush=False)]
-                exp = (FIXTURES_ROOT / "expected" / exp_name).read_text(encoding="utf-8").splitlines()
-                self.assertEqual(got, exp, f"rendu différent pour {exp_name}")
+                tailer = agents.LogTailer(agent, brain_dir=empty_brain)
+                reset, entries = tailer.read_next(eof_flush=eof_flush)
+                self.assertFalse(reset)
+                exp = exp_path.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(_serialize_entries(entries), exp, f"rendu différent pour {exp_path.name}")
+
+            # Nouveaux cas de conversation (lus via scan_generic_agents sur agent.json).
+            conv_dst = root / "conversations"
+            _copy_templated(FIXTURES_ROOT / "conversations", conv_dst, str(root), enc, my_pid, my_start)
+            conv_agents = agents.scan_generic_agents(conv_dst, [str(proj)], now)
+            c_by_id = {a.id: a for a in conv_agents}
+
+            # claude -p stream-json
+            cs_tailer = agents.LogTailer(c_by_id["20261127T201500Z-c1a0d0"], brain_dir=empty_brain)
+            cs_reset, cs_entries = cs_tailer.read_next(eof_flush=True)
+            self.assertFalse(cs_reset)
+            self.assertEqual(cs_tailer.detected_model, "claude-example-model")
+            cs_exp = (FIXTURES_ROOT / "conversations" / "expected" / "claude-stream.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(_serialize_entries(cs_entries), cs_exp)
+
+            # agy stream-json (sans transcript : repli sur le flux)
+            as_tailer = agents.LogTailer(c_by_id["20261127T202000Z-a9e0a1"], brain_dir=empty_brain)
+            as_reset, as_entries = as_tailer.read_next(eof_flush=True)
+            self.assertFalse(as_reset)
+            self.assertEqual(as_tailer.detected_model, "example-gemini-model")
+            as_exp = (FIXTURES_ROOT / "conversations" / "expected" / "agy-stream.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(_serialize_entries(as_entries), as_exp)
+
+            # agy transcript_full.jsonl
+            at_tailer = agents.LogTailer(c_by_id["20261127T203000Z-b20b20"], brain_dir=conv_dst / "agy-brain")
+            at_reset, at_entries = at_tailer.read_next(eof_flush=True)
+            self.assertFalse(at_reset)
+            self.assertEqual(at_tailer.detected_model, "example-gemini-model")
+            at_exp = (FIXTURES_ROOT / "conversations" / "expected" / "agy-transcript.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(_serialize_entries(at_entries), at_exp)
 
     def test_incremental_tailer_and_partial_line(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -170,19 +235,215 @@ class AgentsModelTest(unittest.TestCase):
                 '{"type":"assistant","message":{"content":[{"type":"text","text":"part',
                 encoding="utf-8",
             )
-            tailer = agents.LogTailer(log, "claude-jsonl")
-            first = tailer.read_next(eof_flush=False)
-            self.assertEqual(len(first), 2)
+            agent = _make_test_agent("claude", log)
+            tailer = agents.LogTailer(agent, brain_dir=Path(tmp) / "brain")
+            reset, first = tailer.read_next(eof_flush=False)
+            self.assertFalse(reset)
+            self.assertEqual(len(first), 1)
             self.assertEqual(first[0].kind, "prompt")
-            self.assertEqual(first[1].text, "Salut")
+            self.assertEqual(first[0].text, "Salut")
             self.assertTrue(tailer.partial)
 
             with open(log, "ab") as handle:
                 handle.write(b'ie 2"}]}}\n')
-            second = tailer.read_next(eof_flush=False)
+            reset2, second = tailer.read_next(eof_flush=False)
+            self.assertFalse(reset2)
             self.assertEqual(len(second), 1)
+            self.assertEqual(second[0].kind, "text")
             self.assertEqual(second[0].text, "partie 2")
             self.assertEqual(tailer.partial, b"")
+
+    def test_prompt_from_command_selection_rules(self):
+        self.assertEqual(
+            agents.prompt_from_command(["claude", "-p", "court ici", "--opt avec espace", "Une consigne nettement plus longue"]),
+            "Une consigne nettement plus longue",
+        )
+        self.assertIsNone(agents.prompt_from_command(["un programme", "exec", "relire", "-x a b"]))
+        self.assertIsNone(agents.prompt_from_command([]))
+        self.assertEqual(agents.prompt_from_command(["tool", "un deux", "ab cdef"]), "un deux")
+
+    def test_claude_stream_result_error_and_fallback_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            log1 = base / "err.log"
+            log1.write_text(
+                '{"type":"system","subtype":"init","model":"claude-example-model"}\n'
+                '{"type":"result","subtype":"error_max_turns","is_error":true,"result":"Limite atteinte"}\n',
+                encoding="utf-8",
+            )
+            t1 = agents.LogTailer(_make_test_agent("generic", log1), brain_dir=base / "brain")
+            _, e1 = t1.read_next(eof_flush=True)
+            self.assertEqual(e1, [agents.LogEntry("error", "Limite atteinte")])
+
+            log2 = base / "err2.log"
+            log2.write_text(
+                '{"type":"system","subtype":"init","model":"claude-example-model"}\n'
+                '{"type":"result","subtype":"error_during_execution","is_error":false}\n',
+                encoding="utf-8",
+            )
+            t2 = agents.LogTailer(_make_test_agent("generic", log2), brain_dir=base / "brain")
+            _, e2 = t2.read_next(eof_flush=True)
+            self.assertEqual(e2, [agents.LogEntry("error", "error_during_execution")])
+
+            log3 = base / "ok.log"
+            log3.write_text(
+                '{"type":"system","subtype":"init","model":"claude-example-model"}\n'
+                '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"a.rs"}}]}}\n'
+                '{"type":"result","subtype":"success","is_error":false,"result":"Tout est bon."}\n',
+                encoding="utf-8",
+            )
+            t3 = agents.LogTailer(_make_test_agent("generic", log3), brain_dir=base / "brain")
+            _, e3 = t3.read_next(eof_flush=True)
+            self.assertEqual(e3, [agents.LogEntry("tool", "Read a.rs"), agents.LogEntry("text", "Tout est bon.")])
+
+    def test_agy_stream_deltas_step_switch_and_tool_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            log = base / "output.log"
+            log.write_text(
+                '{"event":"init","conversation_id":"bad/id","init":{"model":"example-gemini-model"}}\n'
+                '{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Bon',
+                encoding="utf-8",
+            )
+            tailer = agents.LogTailer(_make_test_agent("generic", log), brain_dir=base / "brain")
+            _, e1 = tailer.read_next(eof_flush=False)
+            self.assertEqual(e1, [])
+            self.assertEqual(tailer.detected_model, "example-gemini-model")
+
+            with open(log, "ab") as handle:
+                handle.write(
+                    b'jour "}}\n'
+                    b'{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"monde"}}\n'
+                    b'{"event":"step_update","step_update":{"step_index":2,"state":"ERROR","step_type":"tool","tool_info":{"name":"run_command","parameters":{"CommandLine":"false"},"output":"echec"}}}\n'
+                )
+            _, e2 = tailer.read_next(eof_flush=False)
+            self.assertEqual(
+                e2,
+                [
+                    agents.LogEntry("text", "Bonjour monde"),
+                    agents.LogEntry("tool", "run_command false"),
+                    agents.LogEntry("error", "echec"),
+                ],
+            )
+
+    def test_agy_transcript_fallback_wait_and_security(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            brain = base / "brain"
+            brain.mkdir()
+
+            # 1. Repli sur transcript.jsonl
+            conv = "00000000-0000-4000-8000-0000000000c9"
+            logs_dir = brain / conv / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            (logs_dir / "transcript.jsonl").write_text(
+                '{"step_index":0,"type":"USER_INPUT","content":"Consigne courte"}\n',
+                encoding="utf-8",
+            )
+            log1 = base / "o1.log"
+            log1.write_text(f'{{"event":"init","conversation_id":"{conv}"}}\n', encoding="utf-8")
+            t1 = agents.LogTailer(_make_test_agent("generic", log1, ["agy", "ignorée ici"]), brain_dir=brain)
+            _, e1 = t1.read_next(eof_flush=False)
+            self.assertEqual(e1, [agents.LogEntry("prompt", "Consigne courte")])
+
+            # 2. Attente puis repli sur le flux (10 s ou eof_flush)
+            log2 = base / "o2.log"
+            log2.write_text(
+                '{"event":"init","conversation_id":"00000000-0000-4000-8000-0000000000d0"}\n'
+                '{"event":"result","result":{"status":"SUCCESS","response":"Depuis flux"}}\n',
+                encoding="utf-8",
+            )
+            a2 = _make_test_agent("generic", log2, ["agy", "Ma consigne"])
+            t2 = agents.LogTailer(a2, brain_dir=brain)
+            self.assertEqual(t2.read_next(eof_flush=False, _now=100.0)[1], [])
+            self.assertEqual(t2.read_next(eof_flush=False, _now=105.0)[1], [])
+            _, e2 = t2.read_next(eof_flush=False, _now=111.0)
+            self.assertEqual(e2, [agents.LogEntry("prompt", "Ma consigne"), agents.LogEntry("text", "Depuis flux")])
+
+            t2b = agents.LogTailer(a2, brain_dir=brain)
+            _, e2b = t2b.read_next(eof_flush=True, _now=100.0)
+            self.assertEqual(e2b, e2)
+
+            # 3. conversation_id invalide (`../x`) : mode flux sans lire hors de brain
+            outside = base / "x" / ".system_generated" / "logs"
+            outside.mkdir(parents=True)
+            (outside / "transcript_full.jsonl").write_text(
+                '{"step_index":0,"type":"USER_INPUT","content":"SECRET"}\n',
+                encoding="utf-8",
+            )
+            log3 = base / "o3.log"
+            log3.write_text(
+                '{"event":"init","conversation_id":"../x"}\n'
+                '{"event":"result","result":{"status":"SUCCESS","response":"OK flux"}}\n',
+                encoding="utf-8",
+            )
+            t3 = agents.LogTailer(_make_test_agent("generic", log3), brain_dir=brain)
+            _, e3 = t3.read_next(eof_flush=False)
+            self.assertEqual(e3, [agents.LogEntry("text", "OK flux")])
+
+            # 4. Lien symbolique sortant du dossier brain : refusé
+            secret = base / "secret.jsonl"
+            secret.write_text('{"step_index":0,"type":"USER_INPUT","content":"INTERDIT"}\n', encoding="utf-8")
+            conv_link = "00000000-0000-4000-8000-0000000000e1"
+            link_dir = brain / conv_link / ".system_generated" / "logs"
+            link_dir.mkdir(parents=True)
+            (link_dir / "transcript_full.jsonl").symlink_to(secret)
+            self.assertIsNone(agents.find_agy_transcript(brain, conv_link))
+
+    def test_tailer_resets_when_log_shrinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            log = base / "output.log"
+            log.write_text("première ligne assez longue\ndeuxième ligne assez longue\n", encoding="utf-8")
+            tailer = agents.LogTailer(_make_test_agent("generic", log), brain_dir=base / "brain")
+            r1, e1 = tailer.read_next(eof_flush=False)
+            self.assertFalse(r1)
+            self.assertEqual(len(e1), 2)
+
+            log.write_text("court\n", encoding="utf-8")
+            r2, e2 = tailer.read_next(eof_flush=False)
+            self.assertTrue(r2)
+            self.assertEqual(e2, [agents.LogEntry("plain", "court")])
+
+    def test_task_lists_agy_summaries_and_pruning(self):
+        steps = [
+            {"title": f"Tâche  \n\t{i}", "status": ("done", "in_progress", "pending")[i % 3]}
+            for i in range(32)
+        ]
+        text = agents.agy_tool_entry_text("update_steps", {"steps": steps})
+        lines = text.splitlines()
+        self.assertEqual(len(lines), 32)
+        self.assertEqual(lines[0], "update_steps")
+        self.assertEqual(lines[1], "✓ Tâche 0")
+        self.assertEqual(lines[2], "▸ Tâche 1")
+        self.assertEqual(lines[3], "○ Tâche 2")
+        self.assertEqual(lines[31], "… (2 tâches de plus)")
+
+        self.assertEqual(
+            agents.agy_tool_entry_text("run", {"Path": "a.rs", "CommandLine": "cargo\n  test", "toolSummary": "x"}),
+            "run cargo test",
+        )
+        self.assertEqual(
+            agents.agy_tool_entry_text("custom", {"toolSummary": "Résumé   ici", "other": 1}),
+            "custom Résumé ici",
+        )
+        self.assertEqual(
+            agents.agy_tool_entry_text("custom", {"b": 2, "a": 1, "toolAction": "x", "WaitMsBeforeAsync": 5000}),
+            'custom {"a":1,"b":2}',
+        )
+        self.assertEqual(
+            agents.agy_tool_entry_text("custom", {"toolAction": "x", "WaitMsBeforeAsync": 100}),
+            "custom",
+        )
+
+        entries = [agents.LogEntry("plain", f"L{i}") for i in range(5_000)]
+        self.assertEqual(agents.prune_entries(entries), 0)
+        self.assertEqual(len(entries), 5_000)
+        entries.append(agents.LogEntry("plain", "L5000"))
+        self.assertEqual(agents.prune_entries(entries), 1_001)
+        self.assertEqual(len(entries), 4_000)
+        self.assertEqual(entries[0].text, "L1001")
+        self.assertEqual(entries[-1].text, "L5000")
 
     def test_panel_visibility_grace_and_badge(self):
         now = 1_800_000_000

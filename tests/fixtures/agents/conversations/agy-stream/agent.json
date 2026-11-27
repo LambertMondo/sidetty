@@ -1,0 +1,23 @@
+{
+  "protocol": 1,
+  "id": "20261127T202000Z-a9e0a1",
+  "name": "Inventaire des fichiers",
+  "tool": "agy",
+  "project": "{ROOT}/proj",
+  "cwd": "{ROOT}/proj",
+  "command": [
+    "agy",
+    "-p",
+    "Liste les fichiers du projet puis conclus.",
+    "--model",
+    "example-model",
+    "--output-format",
+    "stream-json"
+  ],
+  "started_at": "2026-11-27T20:15:00Z",
+  "state": "succeeded",
+  "ended_at": "2026-11-27T20:15:40Z",
+  "exit_code": 0,
+  "log": "output.log",
+  "log_format": "text"
+}

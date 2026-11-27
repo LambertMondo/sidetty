@@ -1,0 +1,17 @@
+prompt|Résume le README en trois points.
++|Sois bref.
+thinking|
+tool|TodoWrite
++|✓ Lire le README
++|▸ Rédiger le résumé
++|○ Relire
+result|Todos have been modified successfully.
+tool|Read README.md
+result|# Démo
++|Un projet d'exemple.
++|Il fait trois choses.
+text|Voici le résumé :
++|
++|- **Démo** : un projet d'exemple
++|- Il fait trois choses
++|- Rien d'autre

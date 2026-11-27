@@ -46,30 +46,62 @@ Principes :
 - Raccourci **`Alt+Maj+A`** (les deux versions) : va au carré des agents (TUI : focus sur la section ;
   GTK : focus sur la liste) ; sans agent actif, ouvre l'historique (§2.4).
 
-### 2.2 Regarder un agent travailler
+### 2.2 Regarder un agent travailler (vue « discussion »)
 
 - Un clic ouvre (ou ramène au premier plan) un **onglet** `◆ <nom>`, comme les onglets de diff.
-- L'onglet suit le journal **en direct** : les nouvelles lignes arrivent en bas ; le défilement
+- L'onglet suit le journal **en direct** : les nouvelles entrées arrivent en bas ; le défilement
   automatique s'arrête quand on remonte et reprend quand on revient en bas.
 - À l'ouverture, seuls les **2 derniers Mio** du journal sont lus ; ensuite, lecture incrémentale à
-  partir du dernier octet lu (toutes les 250 à 500 ms, seulement pour les onglets ouverts).
-- L'onglet reste ouvert quand l'agent se termine ; une dernière ligne indique le résultat
+  partir du dernier octet lu (toutes les 250 à 500 ms, seulement pour les onglets ouverts). Si le
+  fichier suivi rétrécit (réécriture), la vue repart de zéro (détection comprise). Au-delà de 5 000
+  entrées gardées dans un onglet, les plus anciennes sont retirées pour revenir à 4 000.
+- L'onglet reste ouvert quand l'agent se termine ; une dernière entrée indique le résultat
   (`✓ Terminé en 12 min`, `✗ Code de sortie 1`, `? Plus de nouvelles depuis 20 min`).
-- Mise en forme (identique dans les deux versions) :
-  - **Journal Claude Code** (`.jsonl`) :
-    - première ligne `user` (texte) → `▶ Consigne`, suivie du texte ;
-    - bloc `text` de l'assistant → le texte ;
-    - bloc `thinking` → une ligne discrète `· réflexion` (le contenu n'est pas affiché) ;
-    - bloc `tool_use` → `⚙ <outil> <résumé>` ; résumé : `Bash` → la commande ; `Read`/`Edit`/`Write`
-      → le chemin ; `Grep`/`Glob` → le motif ; `WebFetch` → l'URL ; `Agent` → la description ;
-      autres → le JSON d'entrée compacté, tronqué à 200 caractères ;
-    - bloc `tool_result` → `↳ ` + les 12 premières lignes, puis `… (N lignes de plus)` ; en rouge si
-      `is_error` ;
-    - lignes `attachment`, `api-request*` et types inconnus → ignorées.
-  - **Journal texte** (protocole générique) : le texte tel quel, séquences ANSI retirées, `\r`
-    géré (on garde le dernier segment de la ligne), lignes de plus de 4 000 caractères tronquées.
-  - Indication `log_format = "stream-json"` : en v1, affiché comme du texte ; des mises en forme
-    propres à certains outils pourront venir plus tard sans changer le protocole.
+- **Modèle d'entrées commun** (identique dans les deux versions) : le lecteur produit des entrées
+  typées indépendantes de la largeur (`prompt`, `thinking`, `text`, `tool`, `result`, `error`,
+  `plain`, `end`), que chaque interface dessine ensuite à sa façon :
+  - **Consigne (`prompt`)** : titre `▶ Consigne` (accent, gras) suivi de la consigne rendue en
+    Markdown. Repliée par défaut aux **8 premières lignes source** avec une ligne grisée
+    `… (N lignes de plus · e : tout afficher)`. La touche **`e`** (et le bouton bascule de la barre
+    d'outils en GTK) déplie ou replie toutes les consignes de l'onglet.
+  - **Réflexions (`thinking`)** : `· réflexion` si le contenu est vide, sinon le texte en italique
+    grisé, aligné sous un retrait de 2 colonnes.
+  - **Réponses (`text`)** : rendu Markdown complet (titres, listes, cases à cocher, code, citations,
+    tableaux) via le moteur Markdown commun (police proportionnelle en GTK).
+  - **Appels d'outils (`tool`)** : `⚙ <outil>` en gras + résumé (en jaune/ambre, chasse fixe en
+    GTK), avec les espaces multiples repliés et la longueur bornée à 200 caractères. Les outils de
+    suivi de tâches (`TodoWrite`, `update_steps`) s'affichent en liste de tâches (`✓`, `▸`, `○`,
+    jusqu'à 30 tâches puis `… (N tâches de plus)`).
+  - **Résultats d'outils (`result` / `error`)** : `↳ ` puis les 12 premières lignes nettoyées (en-têtes
+    `Created At:` / `Completed At:` retirés, ANSI retiré) puis `… (N lignes de plus)` ; gris ou rouge
+    en cas d'erreur, police à chasse fixe en GTK.
+  - **Texte brut (`plain`)** : ligne telle quelle (ANSI retiré, `\r` géré, 4 000 caractères au plus,
+    chasse fixe en GTK).
+  - Les longues lignes reviennent à la ligne en conservant leur retrait ; une ligne vide sépare les
+    entrées `prompt`, `thinking`, `text` et `end` de ce qui précède.
+- **Détection automatique et décodeurs** :
+  - **Sous-agents Claude Code** (source A, `.jsonl`) : premier message `user` → `prompt` (les
+    suivants → `text`) ; blocs `thinking` (contenu affiché), `text`, `tool_use` (`Bash` → commande,
+    `Read`/`Edit`/`Write` → chemin, `Grep`/`Glob` → motif, `WebFetch` → URL, `Agent` → description,
+    `TodoWrite` → liste de tâches, autres → JSON compact trié) et `tool_result` ; `attachment`,
+    `api-request*` et types inconnus ignorés.
+  - **Agents génériques** (`output.log`) : le format est **détecté automatiquement** d'après la
+    première ligne non vide lue depuis le début du fichier (au plus 1 Mio) — l'indication
+    `log_format` n'est plus nécessaire pour la mise en forme :
+    - `{"type": "system", "subtype": "init", …}` → **flux `claude -p --output-format stream-json
+      --verbose`** : mêmes blocs `assistant`/`user` que Claude Code, modèle lu dans `init`, gestion
+      des événements `result` (erreur ou repli texte si la dernière entrée n'est pas `text`),
+      consigne tirée de `command` dans `agent.json` ;
+    - `{"event": "init", "conversation_id": "…", …}` → **agent `agy --output-format stream-json`** :
+      modèle lu dans `init.model`. Si un transcript existe dans
+      `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/`
+      (`transcript_full.jsonl`, ou à défaut `transcript.jsonl`), la vue lit ce transcript en lecture
+      seule (consigne `USER_INPUT`, réflexions et réponses `PLANNER_RESPONSE`, résultats `GENERIC`,
+      erreurs `ERROR_MESSAGE`) ; sinon, après 10 s ou dès la fin de l'agent, elle bascule sur le flux
+      `output.log` (consigne tirée de `command`, accumulation des `text_delta`, outils et résultats) ;
+    - tout autre contenu → **texte brut** (`plain`), avec consigne tirée de `command` si présente.
+  - Le modèle détecté dans la ligne d'init s'affiche dans l'en-tête de l'onglet si `agent.model`
+    n'est pas renseigné.
 
 ### 2.3 Autres projets
 
@@ -166,7 +198,7 @@ absents, types inconnus ignorés) et isolé dans un module dédié, facile à ad
 | `pid` | non* | Processus à surveiller. *Fortement recommandé quand `state = running`. |
 | `pid_start` | non | Champ 22 de `/proc/<pid>/stat` au lancement : évite de confondre avec un PID réutilisé. |
 | `ended_at`, `exit_code` | non | Remplis à la fin. |
-| `log_format` | non | `text` (défaut) ou `stream-json` (indication d'affichage seulement). |
+| `log_format` | non | `text` (défaut) ou `stream-json` (conservé pour compatibilité : le format est détecté automatiquement depuis le journal). |
 | `parent` | non | Qui a lancé l'agent (outil, session), pour information. |
 
 Règles d'écriture :
@@ -179,7 +211,12 @@ Règles de lecture :
 - Champs inconnus ignorés ; valeurs de mauvais type → champ considéré comme absent.
 - Textes affichés nettoyés : caractères de contrôle retirés, longueur bornée.
 - sidetty n'exécute jamais rien qui vienne de ces fichiers et ne lit que des fichiers situés dans le
-  sous-dossier de l'agent.
+  sous-dossier de l'agent. **Exception documentée** : lorsqu'un journal générique est reconnu comme
+  flux `agy` avec un `conversation_id` strictement conforme à `^[0-9A-Za-z-]{1,64}$`, sidetty peut
+  lire en lecture seule le transcript (`transcript_full.jsonl` ou `transcript.jsonl`) à
+  l'emplacement construit `~/.gemini/antigravity-cli/brain/<conversation_id>/.system_generated/logs/`,
+  à condition que le chemin canonique reste sous le dossier `brain` canonique (tout lien symbolique
+  sortant est refusé) et avec les mêmes bornes de lecture (2 derniers Mio puis lecture incrémentale).
 
 ### 4.3 Nettoyage
 

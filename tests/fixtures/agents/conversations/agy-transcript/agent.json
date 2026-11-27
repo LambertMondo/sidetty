@@ -1,0 +1,21 @@
+{
+  "protocol": 1,
+  "id": "20261127T203000Z-b20b20",
+  "name": "Ajout d'un test",
+  "tool": "agy",
+  "project": "{ROOT}/proj",
+  "cwd": "{ROOT}/proj",
+  "command": [
+    "agy",
+    "-p",
+    "Consigne tirée de la commande : doit être ignorée",
+    "--output-format",
+    "stream-json"
+  ],
+  "started_at": "2026-11-27T20:15:00Z",
+  "state": "succeeded",
+  "ended_at": "2026-11-27T20:15:40Z",
+  "exit_code": 0,
+  "log": "output.log",
+  "log_format": "text"
+}

@@ -1,0 +1,3 @@
+{"event":"init","conversation_id":"00000000-0000-4000-8000-0000000000b2","init":{"model":"example-gemini-model","cwd":"{ROOT}/proj","tools":["run_command"]}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-0000000000b2","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-0000000000b2","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"ignoré-car-le-transcript-existe.rs"}}}}

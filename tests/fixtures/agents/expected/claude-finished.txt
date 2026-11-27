@@ -1,3 +1,2 @@
-prompt|▶ Consigne
-text|Lis le README.
+prompt|Lis le README.
 text|README lu.

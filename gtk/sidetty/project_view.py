@@ -197,6 +197,8 @@ class ProjectView(Gtk.Box):
         child = page.get_child() if page else None
         if isinstance(child, TerminalTab):
             child.focus_active()
+        elif isinstance(child, AgentView):
+            child.focus_view()
         return False
 
     def set_active(self, active):
@@ -228,13 +230,19 @@ class ProjectView(Gtk.Box):
                 child.update_agent(agent)
             self.tab_view.set_selected_page(page)
             return
-        view = AgentView(agent)
+        view = AgentView(agent, dark=self.window.is_dark())
         page = self.tab_view.append(view)
         page.set_title(f"◆ {agent.name}")
         page.set_tooltip(agent.name)
         page.set_icon(Gio.ThemedIcon.new("system-run-symbolic"))
         self.special_pages[key] = page
         self.tab_view.set_selected_page(page)
+
+    def apply_theme(self, dark):
+        for page in list(self.special_pages.values()):
+            child = page.get_child()
+            if isinstance(child, AgentView):
+                child.apply_theme(dark)
 
     def refresh_agents(self, agents_list):
         by_key = {f"agent:{a.key}": a for a in agents_list}
@@ -287,6 +295,8 @@ class ProjectView(Gtk.Box):
         child = page.get_child()
         if isinstance(child, TerminalTab):
             GLib.idle_add(child.focus_active)
+        elif isinstance(child, AgentView):
+            GLib.idle_add(child.focus_view)
 
     def _on_n_pages(self, *_args):
         self.stack.set_visible_child_name("tabs" if self.tab_view.get_n_pages() else "empty")

@@ -6,9 +6,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::i18n;
 use crate::util;
@@ -20,9 +20,15 @@ pub const MAX_PANEL_ROWS: usize = 5;
 pub const HISTORY_LIMIT: usize = 20;
 pub const SESSION_MAX_AGE_SECS: i64 = 24 * 3600;
 pub const MAX_INITIAL_LOG_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_DETECT_BYTES: u64 = 1024 * 1024;
 pub const MAX_LINE_CHARS: usize = 4000;
 pub const MAX_TOOL_RESULT_LINES: usize = 12;
 pub const MAX_TOOL_SUMMARY_CHARS: usize = 200;
+pub const MAX_TASK_ITEMS: usize = 30;
+pub const PROMPT_COLLAPSE_LINES: usize = 8;
+pub const MAX_ENTRIES: usize = 5_000;
+pub const PRUNE_ENTRIES_TO: usize = 4_000;
+pub const AGY_TRANSCRIPT_WAIT: Duration = Duration::from_secs(10);
 
 pub const INSTRUCTIONS_START: &str = "<!-- sidetty:agents:start -->";
 pub const INSTRUCTIONS_END: &str = "<!-- sidetty:agents:end -->";
@@ -83,6 +89,7 @@ pub struct Agent {
     pub model: Option<String>,
     pub project: PathBuf,
     pub cwd: Option<PathBuf>,
+    pub command: Vec<String>,
     pub state: AgentState,
     pub started_at: i64,
     pub ended_at: Option<i64>,
@@ -111,35 +118,61 @@ impl Agent {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LogKind {
+pub enum EntryKind {
     Prompt,
-    Text,
     Thinking,
+    Text,
     Tool,
     Result,
     Error,
+    Plain,
     End,
 }
 
-impl LogKind {
+impl EntryKind {
     #[cfg(test)]
     pub fn tag(self) -> &'static str {
         match self {
-            LogKind::Prompt => "prompt",
-            LogKind::Text => "text",
-            LogKind::Thinking => "thinking",
-            LogKind::Tool => "tool",
-            LogKind::Result => "result",
-            LogKind::Error => "error",
-            LogKind::End => "end",
+            EntryKind::Prompt => "prompt",
+            EntryKind::Thinking => "thinking",
+            EntryKind::Text => "text",
+            EntryKind::Tool => "tool",
+            EntryKind::Result => "result",
+            EntryKind::Error => "error",
+            EntryKind::Plain => "plain",
+            EntryKind::End => "end",
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LogLine {
-    pub kind: LogKind,
+pub struct LogEntry {
+    pub kind: EntryKind,
     pub text: String,
+}
+
+/// Résultat d'une lecture incrémentale du journal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadChunk {
+    pub reset: bool,
+    pub entries: Vec<LogEntry>,
+}
+
+/// Élagage avec hystérésis : au-delà de 5 000 entrées, on revient à 4 000.
+/// Renvoie le nombre d'entrées retirées.
+pub fn prune_entries(entries: &mut Vec<LogEntry>) -> usize {
+    if entries.len() > MAX_ENTRIES {
+        let excess = entries.len() - PRUNE_ENTRIES_TO;
+        entries.drain(..excess);
+        excess
+    } else {
+        0
+    }
+}
+
+/// Dossier par défaut contenant les transcripts d'agy.
+pub fn default_agy_brain_dir() -> PathBuf {
+    util::home_dir().join(".gemini").join("antigravity-cli").join("brain")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -475,7 +508,7 @@ pub fn state_label(agent: &Agent, now: i64) -> String {
 }
 
 /// Ligne de fin affichée en bas d'un onglet quand l'agent n'est plus actif (§2.2).
-pub fn end_line(agent: &Agent, now: i64) -> Option<LogLine> {
+pub fn end_line(agent: &Agent, now: i64) -> Option<LogEntry> {
     let text = match agent.state {
         AgentState::Running => return None,
         AgentState::Succeeded => {
@@ -493,7 +526,7 @@ pub fn end_line(agent: &Agent, now: i64) -> Option<LogLine> {
             i18n::trf("? Plus de nouvelles depuis {duration}", &[("duration", &dur)])
         }
     };
-    Some(LogLine { kind: LogKind::End, text })
+    Some(LogEntry { kind: EntryKind::End, text })
 }
 
 // ------------------------------------------------------------------ //
@@ -660,6 +693,7 @@ fn scan_claude_agents_in(claude_dir: &Path, scan: &[PathBuf], all: &[PathBuf], n
                     model,
                     project: matched_project,
                     cwd: Some(cwd),
+                    command: Vec::new(),
                     state,
                     started_at,
                     ended_at,
@@ -789,6 +823,11 @@ fn scan_generic_agents_in(dir: &Path, scan: &[PathBuf], all: &[PathBuf], now: i6
             .map(|s| sanitize_text(s, 60))
             .filter(|s| !s.is_empty());
         let cwd = obj.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from);
+        let command: Vec<String> = obj
+            .get("command")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
+            .unwrap_or_default();
         let log_format = match obj.get("log_format").and_then(Value::as_str) {
             Some("stream-json") => LogFormat::StreamJson,
             _ => LogFormat::Text,
@@ -804,6 +843,7 @@ fn scan_generic_agents_in(dir: &Path, scan: &[PathBuf], all: &[PathBuf], now: i6
             model,
             project: matched_project,
             cwd,
+            command,
             state,
             started_at,
             ended_at,
@@ -1023,9 +1063,113 @@ pub fn clean_text_line(raw: &str) -> String {
     truncate_chars(&out, MAX_LINE_CHARS)
 }
 
-fn tool_summary(name: &str, input: Option<&Value>) -> String {
+/// Nettoie un texte Markdown : ANSI retiré, `\r\n` → `\n`, caractères de contrôle retirés sauf `\n` et `\t`.
+pub fn clean_markdown_text(raw: &str) -> String {
+    let stripped = strip_ansi(raw).replace("\r\n", "\n");
+    let mut out = String::with_capacity(stripped.len());
+    for c in stripped.chars() {
+        if c == '\n' || c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Nettoie un résumé d'outil ou un titre de tâche : chaque suite d'espaces (dont `\n` et `\t`)
+/// devient une seule espace, caractères de contrôle et ANSI retirés, longueur bornée.
+pub fn clean_summary(raw: &str, max_chars: usize) -> String {
+    let stripped = strip_ansi(raw);
+    let mut out = String::with_capacity(stripped.len());
+    let mut in_ws = true;
+    for c in stripped.chars() {
+        if c.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else if !c.is_control() {
+            out.push(c);
+            in_ws = false;
+        }
+    }
+    let trimmed = out.trim_end();
+    truncate_chars(trimmed, max_chars)
+}
+
+/// Extrait la consigne depuis `command` (§2.1) : l'élément le plus long (hors `command[0]`)
+/// contenant au moins un caractère d'espacement et ne commençant pas par `-`.
+pub fn prompt_from_command(command: &[String]) -> Option<String> {
+    let mut best: Option<(&str, usize)> = None;
+    for arg in command.iter().skip(1) {
+        if arg.starts_with('-') || !arg.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let len = arg.chars().count();
+        if best.is_none_or(|(_, best_len)| len > best_len) {
+            best = Some((arg.as_str(), len));
+        }
+    }
+    best.map(|(s, _)| clean_markdown_text(s)).filter(|s| !s.is_empty())
+}
+
+/// Vérifie qu'un `conversation_id` d'agy correspond à `^[0-9A-Za-z-]{1,64}$`.
+pub fn is_valid_conversation_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Cherche le transcript d'une conversation agy sous `brain_dir`, en refusant tout lien
+/// symbolique sortant du dossier `brain_dir` canonique (§2.4).
+pub fn find_agy_transcript(brain_dir: &Path, conv_id: &str) -> Option<PathBuf> {
+    if !is_valid_conversation_id(conv_id) {
+        return None;
+    }
+    let canon_brain = brain_dir.canonicalize().ok()?;
+    let logs_dir = brain_dir.join(conv_id).join(".system_generated").join("logs");
+    for fname in ["transcript_full.jsonl", "transcript.jsonl"] {
+        let candidate = logs_dir.join(fname);
+        if let Ok(canon) = candidate.canonicalize() {
+            if canon.starts_with(&canon_brain) && canon.is_file() {
+                return Some(canon);
+            }
+        }
+    }
+    None
+}
+
+fn format_task_list(tool_name: &str, tasks: &[(char, String)]) -> String {
+    let mut lines = Vec::with_capacity(tasks.len().min(MAX_TASK_ITEMS) + 2);
+    lines.push(tool_name.to_string());
+    for (sym, title) in tasks.iter().take(MAX_TASK_ITEMS) {
+        lines.push(format!("{sym} {title}"));
+    }
+    if tasks.len() > MAX_TASK_ITEMS {
+        let extra = (tasks.len() - MAX_TASK_ITEMS) as u64;
+        lines.push(i18n::tr_n("… ({n} tâche de plus)", "… ({n} tâches de plus)", extra, &[]));
+    }
+    lines.join("\n")
+}
+
+fn claude_tool_entry_text(name: &str, input: Option<&Value>) -> String {
+    let clean_name = sanitize_text(name, 80);
+    let display_name = if clean_name.is_empty() { "?" } else { clean_name.as_str() };
     let obj = input.and_then(Value::as_object);
-    let specific = match name {
+    if display_name == "TodoWrite" {
+        if let Some(todos) = obj.and_then(|o| o.get("todos")).and_then(Value::as_array) {
+            let mut tasks = Vec::new();
+            for item in todos {
+                let Some(to) = item.as_object() else { continue };
+                let Some(content) = to.get("content").and_then(Value::as_str) else { continue };
+                let sym = match to.get("status").and_then(Value::as_str) {
+                    Some("completed") => '✓',
+                    Some("in_progress") => '▸',
+                    _ => '○',
+                };
+                tasks.push((sym, clean_summary(content, MAX_TOOL_SUMMARY_CHARS)));
+            }
+            return format_task_list(display_name, &tasks);
+        }
+    }
+    let specific = match display_name {
         "Bash" => obj.and_then(|o| o.get("command")).and_then(Value::as_str),
         "Read" | "Edit" | "Write" => obj
             .and_then(|o| o.get("file_path").or_else(|| o.get("path")))
@@ -1042,17 +1186,103 @@ fn tool_summary(name: &str, input: Option<&Value>) -> String {
             _ => String::new(),
         },
     };
-    sanitize_text(&raw, MAX_TOOL_SUMMARY_CHARS)
-}
-
-fn push_multiline(out: &mut Vec<LogLine>, kind: LogKind, text: &str) {
-    let normalized = text.replace("\r\n", "\n");
-    for line in normalized.split('\n') {
-        out.push(LogLine { kind, text: clean_text_line(line) });
+    let summary = clean_summary(&raw, MAX_TOOL_SUMMARY_CHARS);
+    if summary.is_empty() {
+        display_name.to_string()
+    } else {
+        format!("{display_name} {summary}")
     }
 }
 
-fn push_tool_result(out: &mut Vec<LogLine>, content: Option<&Value>, is_error: bool) {
+/// Résumé d'un appel d'outil agy (`update_steps` en liste de tâches, ou clé prioritaire / `toolSummary` / JSON compact).
+pub fn agy_tool_entry_text(name: &str, args: Option<&Value>) -> String {
+    const PRIORITY_KEYS: [&str; 12] = [
+        "CommandLine", "Path", "AbsolutePath", "TargetFile", "DirectoryPath",
+        "SearchPath", "SearchDirectory", "Query", "query", "Pattern", "Url", "Action",
+    ];
+    const EXCLUDED_KEYS: [&str; 3] = ["toolAction", "toolSummary", "WaitMsBeforeAsync"];
+
+    let clean_name = sanitize_text(name, 80);
+    let display_name = if clean_name.is_empty() { "?" } else { clean_name.as_str() };
+    let obj = args.and_then(Value::as_object);
+    if display_name == "update_steps" {
+        if let Some(steps) = obj.and_then(|o| o.get("steps")).and_then(Value::as_array) {
+            let mut tasks = Vec::new();
+            for item in steps {
+                let Some(so) = item.as_object() else { continue };
+                let Some(title) = so.get("title").and_then(Value::as_str) else { continue };
+                let sym = match so.get("status").and_then(Value::as_str) {
+                    Some("done") => '✓',
+                    Some("in_progress") => '▸',
+                    _ => '○',
+                };
+                tasks.push((sym, clean_summary(title, MAX_TOOL_SUMMARY_CHARS)));
+            }
+            return format_task_list(display_name, &tasks);
+        }
+    }
+    let raw = if let Some(o) = obj {
+        let found = PRIORITY_KEYS
+            .iter()
+            .find_map(|k| o.get(*k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()));
+        if let Some(s) = found {
+            s.to_string()
+        } else if let Some(s) = o.get("toolSummary").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            s.to_string()
+        } else {
+            let mut filtered = Map::new();
+            for (k, v) in o {
+                if !EXCLUDED_KEYS.contains(&k.as_str()) {
+                    filtered.insert(k.clone(), v.clone());
+                }
+            }
+            if filtered.is_empty() {
+                String::new()
+            } else {
+                serde_json::to_string(&Value::Object(filtered)).unwrap_or_default()
+            }
+        }
+    } else if let Some(v) = args.filter(|v| !v.is_null()) {
+        serde_json::to_string(v).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let summary = clean_summary(&raw, MAX_TOOL_SUMMARY_CHARS);
+    if summary.is_empty() {
+        display_name.to_string()
+    } else {
+        format!("{display_name} {summary}")
+    }
+}
+
+/// Nettoie et borne une sortie d'outil (§2.6) : retire les en-têtes `Created At:` / `Completed At:`,
+/// normalise les fins de ligne, nettoie chaque ligne et garde au plus 12 lignes.
+fn format_tool_result_str(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut lines = normalized.split('\n').peekable();
+    while let Some(&line) = lines.peek() {
+        if line.starts_with("Created At: ") || line.starts_with("Completed At: ") {
+            lines.next();
+        } else {
+            break;
+        }
+    }
+    let rest: Vec<&str> = lines.collect();
+    let joined = rest.join("\n");
+    let trimmed = joined.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let all_lines: Vec<&str> = trimmed.split('\n').collect();
+    let mut out: Vec<String> = all_lines.iter().take(MAX_TOOL_RESULT_LINES).map(|l| clean_text_line(l)).collect();
+    if all_lines.len() > MAX_TOOL_RESULT_LINES {
+        let extra = (all_lines.len() - MAX_TOOL_RESULT_LINES) as u64;
+        out.push(i18n::tr_n("… ({n} ligne de plus)", "… ({n} lignes de plus)", extra, &[]));
+    }
+    Some(out.join("\n"))
+}
+
+fn extract_claude_tool_result(content: Option<&Value>) -> Option<String> {
     let raw = match content {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(items)) => items
@@ -1067,71 +1297,107 @@ fn push_tool_result(out: &mut Vec<LogLine>, content: Option<&Value>, is_error: b
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        _ => return,
+        _ => return None,
     };
-    if raw.is_empty() {
-        return;
-    }
-    let normalized = raw.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let kind = if is_error { LogKind::Error } else { LogKind::Result };
-    for (idx, line) in lines.iter().take(MAX_TOOL_RESULT_LINES).enumerate() {
-        let prefix = if idx == 0 { "↳ " } else { "  " };
-        out.push(LogLine { kind, text: format!("{prefix}{}", clean_text_line(line)) });
-    }
-    if lines.len() > MAX_TOOL_RESULT_LINES {
-        let extra = (lines.len() - MAX_TOOL_RESULT_LINES) as u64;
-        let more = i18n::tr_n("… ({n} ligne de plus)", "… ({n} lignes de plus)", extra, &[]);
-        out.push(LogLine { kind, text: format!("  {more}") });
-    }
+    format_tool_result_str(&raw)
 }
 
-/// Rend une ligne JSON complète d'un journal Claude Code (`.jsonl`).
-pub fn render_claude_jsonl_line(line: &str, seen_prompt: &mut bool) -> Vec<LogLine> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return Vec::new();
+fn extract_user_request(content: &str) -> String {
+    let slice = if let Some(start) = content.find("<USER_REQUEST>") {
+        let after = start + "<USER_REQUEST>".len();
+        if let Some(rel_end) = content[after..].find("</USER_REQUEST>") {
+            &content[after..after + rel_end]
+        } else {
+            content
+        }
+    } else {
+        content
     };
-    let Some(obj) = val.as_object() else {
-        return Vec::new();
-    };
+    clean_markdown_text(slice).trim().to_string()
+}
+
+fn push_entry(out: &mut Vec<LogEntry>, last_kind: &mut Option<EntryKind>, kind: EntryKind, text: String) {
+    *last_kind = Some(kind);
+    out.push(LogEntry { kind, text });
+}
+
+/// Décode une ligne JSON d'un journal Claude Code (`.jsonl`) ou d'un flux `claude -p`.
+fn decode_claude_obj(obj: &Map<String, Value>, stream_mode: bool, seen_prompt: &mut bool, last_kind: &mut Option<EntryKind>, out: &mut Vec<LogEntry>) {
     let Some(line_type) = obj.get("type").and_then(Value::as_str) else {
-        return Vec::new();
+        return;
     };
     if line_type == "attachment" || line_type.starts_with("api-request") {
-        return Vec::new();
+        return;
+    }
+    if stream_mode {
+        if matches!(line_type, "system" | "rate_limit_event" | "stream_event") {
+            return;
+        }
+        if line_type == "result" {
+            let is_error = obj.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            let subtype = obj.get("subtype").and_then(Value::as_str).unwrap_or("");
+            let res_str = obj.get("result").and_then(Value::as_str).unwrap_or("");
+            if is_error || subtype != "success" {
+                let text = format_tool_result_str(res_str).or_else(|| format_tool_result_str(subtype));
+                if let Some(t) = text {
+                    push_entry(out, last_kind, EntryKind::Error, t);
+                }
+            } else if *last_kind != Some(EntryKind::Text) {
+                let cleaned = clean_markdown_text(res_str);
+                if !cleaned.is_empty() {
+                    push_entry(out, last_kind, EntryKind::Text, cleaned);
+                }
+            }
+            return;
+        }
     }
     let Some(content) = obj.get("message").and_then(|m| m.get("content")) else {
-        return Vec::new();
+        return;
     };
-    let mut out = Vec::new();
     match line_type {
         "user" => match content {
             Value::String(s) => {
-                if !*seen_prompt {
-                    *seen_prompt = true;
-                    out.push(LogLine { kind: LogKind::Prompt, text: format!("▶ {}", i18n::tr("Consigne")) });
+                let cleaned = clean_markdown_text(s);
+                if !cleaned.is_empty() {
+                    let kind = if !*seen_prompt {
+                        *seen_prompt = true;
+                        EntryKind::Prompt
+                    } else {
+                        EntryKind::Text
+                    };
+                    push_entry(out, last_kind, kind, cleaned);
                 }
-                push_multiline(&mut out, LogKind::Text, s);
             }
             Value::Array(blocks) => {
+                let mut prompt_started_here = false;
                 for block in blocks {
                     let Some(b) = block.as_object() else { continue };
                     match b.get("type").and_then(Value::as_str) {
                         Some("tool_result") => {
                             let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                            push_tool_result(&mut out, b.get("content"), is_error);
+                            if let Some(text) = extract_claude_tool_result(b.get("content")) {
+                                let kind = if is_error { EntryKind::Error } else { EntryKind::Result };
+                                push_entry(out, last_kind, kind, text);
+                            }
+                            prompt_started_here = false;
                         }
                         Some("text") => {
                             if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                if !*seen_prompt {
-                                    *seen_prompt = true;
-                                    out.push(LogLine { kind: LogKind::Prompt, text: format!("▶ {}", i18n::tr("Consigne")) });
+                                let cleaned = clean_markdown_text(t);
+                                if !cleaned.is_empty() {
+                                    if !*seen_prompt {
+                                        *seen_prompt = true;
+                                        prompt_started_here = true;
+                                        push_entry(out, last_kind, EntryKind::Prompt, cleaned);
+                                    } else if prompt_started_here {
+                                        if let Some(last) = out.last_mut() {
+                                            last.text.push('\n');
+                                            last.text.push_str(&cleaned);
+                                        }
+                                    } else {
+                                        push_entry(out, last_kind, EntryKind::Text, cleaned);
+                                    }
                                 }
-                                push_multiline(&mut out, LogKind::Text, t);
                             }
                         }
                         _ => {}
@@ -1141,28 +1407,33 @@ pub fn render_claude_jsonl_line(line: &str, seen_prompt: &mut bool) -> Vec<LogLi
             _ => {}
         },
         "assistant" => match content {
-            Value::String(s) => push_multiline(&mut out, LogKind::Text, s),
+            Value::String(s) => {
+                let cleaned = clean_markdown_text(s);
+                if !cleaned.is_empty() {
+                    push_entry(out, last_kind, EntryKind::Text, cleaned);
+                }
+            }
             Value::Array(blocks) => {
                 for block in blocks {
                     let Some(b) = block.as_object() else { continue };
                     match b.get("type").and_then(Value::as_str) {
                         Some("thinking") => {
-                            out.push(LogLine { kind: LogKind::Thinking, text: format!("· {}", i18n::tr("réflexion")) });
+                            let raw = b.get("thinking").and_then(Value::as_str).unwrap_or("");
+                            let cleaned = clean_markdown_text(raw).trim_end().to_string();
+                            push_entry(out, last_kind, EntryKind::Thinking, cleaned);
                         }
                         Some("text") => {
                             if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                push_multiline(&mut out, LogKind::Text, t);
+                                let cleaned = clean_markdown_text(t);
+                                if !cleaned.is_empty() {
+                                    push_entry(out, last_kind, EntryKind::Text, cleaned);
+                                }
                             }
                         }
                         Some("tool_use") => {
                             let name = b.get("name").and_then(Value::as_str).unwrap_or("?");
-                            let summary = tool_summary(name, b.get("input"));
-                            let text = if summary.is_empty() {
-                                format!("⚙ {name}")
-                            } else {
-                                format!("⚙ {name} {summary}")
-                            };
-                            out.push(LogLine { kind: LogKind::Tool, text });
+                            let text = claude_tool_entry_text(name, b.get("input"));
+                            push_entry(out, last_kind, EntryKind::Tool, text);
                         }
                         _ => {}
                     }
@@ -1172,33 +1443,307 @@ pub fn render_claude_jsonl_line(line: &str, seen_prompt: &mut bool) -> Vec<LogLi
         },
         _ => {}
     }
-    out
 }
 
-/// Lecteur incrémental d'un journal d'agent (2 derniers Mio à l'ouverture, puis suite).
+/// Décode une ligne d'un transcript agy (`transcript_full.jsonl` ou `transcript.jsonl`).
+fn decode_agy_transcript_obj(obj: &Map<String, Value>, last_kind: &mut Option<EntryKind>, out: &mut Vec<LogEntry>) {
+    let Some(step_type) = obj.get("type").and_then(Value::as_str) else {
+        return;
+    };
+    match step_type {
+        "USER_INPUT" => {
+            if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                let prompt = extract_user_request(content);
+                if !prompt.is_empty() {
+                    push_entry(out, last_kind, EntryKind::Prompt, prompt);
+                }
+            }
+        }
+        "PLANNER_RESPONSE" => {
+            if let Some(thinking) = obj.get("thinking").and_then(Value::as_str) {
+                let cleaned = clean_markdown_text(thinking).trim_end().to_string();
+                if !cleaned.is_empty() {
+                    push_entry(out, last_kind, EntryKind::Thinking, cleaned);
+                }
+            }
+            if let Some(content) = obj.get("content").and_then(Value::as_str) {
+                let cleaned = clean_markdown_text(content).trim().to_string();
+                if !cleaned.is_empty() {
+                    push_entry(out, last_kind, EntryKind::Text, cleaned);
+                }
+            }
+            if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let Some(co) = call.as_object() else { continue };
+                    let name = co.get("name").and_then(Value::as_str).unwrap_or("?");
+                    let text = agy_tool_entry_text(name, co.get("args"));
+                    push_entry(out, last_kind, EntryKind::Tool, text);
+                }
+            }
+        }
+        "GENERIC" => {
+            let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
+            let is_ok = matches!(status, "DONE" | "RUNNING");
+            let content_text = obj.get("content").and_then(Value::as_str).and_then(format_tool_result_str);
+            if is_ok {
+                if let Some(t) = content_text {
+                    push_entry(out, last_kind, EntryKind::Result, t);
+                }
+            } else {
+                let err_text = content_text.or_else(|| obj.get("error").and_then(Value::as_str).and_then(format_tool_result_str));
+                if let Some(t) = err_text {
+                    push_entry(out, last_kind, EntryKind::Error, t);
+                }
+            }
+        }
+        "ERROR_MESSAGE" => {
+            if let Some(err) = obj.get("error").and_then(Value::as_str).and_then(format_tool_result_str) {
+                push_entry(out, last_kind, EntryKind::Error, err);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DecoderMode {
+    Undecided,
+    AgyPending { conversation_id: String, first_seen: Instant },
+    ClaudeCode,
+    ClaudeStream,
+    AgyStream,
+    AgyTranscript,
+    PlainText,
+}
+
+enum FirstLineKind {
+    Wait,
+    ClaudeStream { model: Option<String> },
+    AgyInit { conv_id: String, model: Option<String> },
+    PlainText,
+}
+
+/// Lit au plus `MAX_DETECT_BYTES` depuis l'octet 0 pour détecter le format d'un journal générique (§2.1).
+fn detect_first_line(path: &Path, eof_flush: bool) -> FirstLineKind {
+    let Ok(mut file) = File::open(path) else {
+        return FirstLineKind::Wait;
+    };
+    let Ok(meta) = file.metadata() else {
+        return FirstLineKind::Wait;
+    };
+    let file_len = meta.len();
+    if file_len == 0 {
+        return if eof_flush { FirstLineKind::PlainText } else { FirstLineKind::Wait };
+    }
+    let to_read = file_len.min(MAX_DETECT_BYTES) as usize;
+    let mut buf = vec![0u8; to_read];
+    let mut read_total = 0;
+    while read_total < to_read {
+        match file.read(&mut buf[read_total..]) {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(_) => return FirstLineKind::Wait,
+        }
+    }
+    buf.truncate(read_total);
+
+    let mut start = 0;
+    let mut chosen: Option<&[u8]> = None;
+    for (idx, &b) in buf.iter().enumerate() {
+        if b == b'\n' {
+            let line = &buf[start..idx];
+            if line.iter().any(|c| !c.is_ascii_whitespace()) {
+                chosen = Some(line);
+                break;
+            }
+            start = idx + 1;
+        }
+    }
+    if chosen.is_none() {
+        if file_len > MAX_DETECT_BYTES {
+            // Plus d'1 Mio sans ligne complète : texte brut.
+            return FirstLineKind::PlainText;
+        }
+        let rem = &buf[start..];
+        if eof_flush {
+            if rem.iter().any(|c| !c.is_ascii_whitespace()) {
+                chosen = Some(rem);
+            } else {
+                return FirstLineKind::PlainText;
+            }
+        } else {
+            return FirstLineKind::Wait;
+        }
+    }
+    let line_str = String::from_utf8_lossy(chosen.unwrap_or(&[]));
+    let trimmed = line_str.trim();
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+        return FirstLineKind::PlainText;
+    };
+    if obj.get("type").and_then(Value::as_str) == Some("system") && obj.get("subtype").and_then(Value::as_str) == Some("init") {
+        let model = obj
+            .get("model")
+            .and_then(Value::as_str)
+            .map(|s| sanitize_text(s, 60))
+            .filter(|s| !s.is_empty());
+        return FirstLineKind::ClaudeStream { model };
+    }
+    if obj.get("event").and_then(Value::as_str) == Some("init") {
+        if let Some(conv_id) = obj.get("conversation_id").and_then(Value::as_str) {
+            let model = obj
+                .get("init")
+                .and_then(|v| v.get("model"))
+                .and_then(Value::as_str)
+                .map(|s| sanitize_text(s, 60))
+                .filter(|s| !s.is_empty());
+            return FirstLineKind::AgyInit { conv_id: conv_id.to_string(), model };
+        }
+    }
+    FirstLineKind::PlainText
+}
+
+/// Lecteur incrémental d'un journal d'agent (2 derniers Mio à l'ouverture, détection automatique,
+/// décodeurs Claude Code, `claude -p`, agy transcript/flux et texte brut).
 #[derive(Clone, Debug)]
 pub struct LogTailer {
-    pub path: PathBuf,
-    pub format: LogFormat,
+    pub log_path: PathBuf,
+    pub active_path: PathBuf,
+    pub source: AgentSource,
+    pub command: Vec<String>,
+    pub brain_dir: PathBuf,
     pub offset: u64,
     pub initialized: bool,
     pub partial: Vec<u8>,
-    pub seen_prompt: bool,
+    pub detected_model: Option<String>,
+    mode: DecoderMode,
+    seen_prompt: bool,
+    last_kind: Option<EntryKind>,
+    emitted_tool_steps: HashSet<i64>,
+    pending_response: Option<(i64, String)>,
 }
 
 impl LogTailer {
-    pub fn new(path: PathBuf, format: LogFormat) -> Self {
-        Self { path, format, offset: 0, initialized: false, partial: Vec::new(), seen_prompt: false }
+    pub fn new(agent: &Agent) -> Self {
+        Self::with_brain_dir(agent, default_agy_brain_dir())
     }
 
-    /// Lit les nouvelles lignes apparues depuis le dernier appel.
-    /// Si `eof_flush` est vrai (agent terminé), vide la fin de ligne texte sans `\n`.
-    pub fn read_next(&mut self, eof_flush: bool) -> Vec<LogLine> {
-        let Ok(mut file) = File::open(&self.path) else {
-            return Vec::new();
+    pub fn with_brain_dir(agent: &Agent, brain_dir: PathBuf) -> Self {
+        let mode = match agent.source {
+            AgentSource::ClaudeCode => DecoderMode::ClaudeCode,
+            AgentSource::Generic => DecoderMode::Undecided,
+        };
+        Self {
+            log_path: agent.log_path.clone(),
+            active_path: agent.log_path.clone(),
+            source: agent.source,
+            command: agent.command.clone(),
+            brain_dir,
+            offset: 0,
+            initialized: false,
+            partial: Vec::new(),
+            detected_model: None,
+            mode,
+            seen_prompt: false,
+            last_kind: None,
+            emitted_tool_steps: HashSet::new(),
+            pending_response: None,
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.offset = 0;
+        self.initialized = false;
+        self.partial.clear();
+        self.detected_model = None;
+        self.active_path = self.log_path.clone();
+        self.mode = match self.source {
+            AgentSource::ClaudeCode => DecoderMode::ClaudeCode,
+            AgentSource::Generic => DecoderMode::Undecided,
+        };
+        self.seen_prompt = false;
+        self.last_kind = None;
+        self.emitted_tool_steps.clear();
+        self.pending_response = None;
+    }
+
+    fn emit_command_prompt(&mut self, out: &mut Vec<LogEntry>) {
+        if let Some(prompt) = prompt_from_command(&self.command) {
+            push_entry(out, &mut self.last_kind, EntryKind::Prompt, prompt);
+        }
+    }
+
+    fn flush_pending_response(&mut self, out: &mut Vec<LogEntry>) {
+        if let Some((_, text)) = self.pending_response.take() {
+            let cleaned = clean_markdown_text(&text);
+            if !cleaned.is_empty() {
+                push_entry(out, &mut self.last_kind, EntryKind::Text, cleaned);
+            }
+        }
+    }
+
+    /// Lit les nouvelles entrées apparues depuis le dernier appel.
+    /// Si `eof_flush` est vrai (agent terminé), vide la fin de ligne ou le texte en attente.
+    pub fn read_next(&mut self, eof_flush: bool) -> ReadChunk {
+        self.read_next_at(eof_flush, Instant::now())
+    }
+
+    /// Variante avec horloge explicite (utilisée par les tests du délai d'attente de 10 s).
+    pub fn read_next_at(&mut self, eof_flush: bool, now: Instant) -> ReadChunk {
+        let mut reset = false;
+        if self.initialized {
+            if let Ok(meta) = fs::metadata(&self.active_path) {
+                if meta.len() < self.offset {
+                    reset = true;
+                    self.reset_state();
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+
+        if self.mode == DecoderMode::Undecided {
+            match detect_first_line(&self.log_path, eof_flush) {
+                FirstLineKind::Wait => return ReadChunk { reset, entries: out },
+                FirstLineKind::ClaudeStream { model } => {
+                    self.detected_model = model;
+                    self.mode = DecoderMode::ClaudeStream;
+                    self.seen_prompt = true;
+                    self.emit_command_prompt(&mut out);
+                }
+                FirstLineKind::AgyInit { conv_id, model } => {
+                    self.detected_model = model;
+                    if is_valid_conversation_id(&conv_id) {
+                        self.mode = DecoderMode::AgyPending { conversation_id: conv_id, first_seen: now };
+                    } else {
+                        self.mode = DecoderMode::AgyStream;
+                        self.emit_command_prompt(&mut out);
+                    }
+                }
+                FirstLineKind::PlainText => {
+                    self.mode = DecoderMode::PlainText;
+                    self.emit_command_prompt(&mut out);
+                }
+            }
+        }
+
+        if let DecoderMode::AgyPending { conversation_id, first_seen } = self.mode.clone() {
+            if let Some(transcript_path) = find_agy_transcript(&self.brain_dir, &conversation_id) {
+                self.active_path = transcript_path;
+                self.mode = DecoderMode::AgyTranscript;
+            } else if eof_flush || now.saturating_duration_since(first_seen) >= AGY_TRANSCRIPT_WAIT {
+                self.active_path = self.log_path.clone();
+                self.mode = DecoderMode::AgyStream;
+                self.emit_command_prompt(&mut out);
+            } else {
+                return ReadChunk { reset, entries: out };
+            }
+        }
+
+        let Ok(mut file) = File::open(&self.active_path) else {
+            return ReadChunk { reset, entries: out };
         };
         let Ok(meta) = file.metadata() else {
-            return Vec::new();
+            return ReadChunk { reset, entries: out };
         };
         let len = meta.len();
         let mut raw = Vec::new();
@@ -1217,60 +1762,175 @@ impl LogTailer {
             } else if file.read_to_end(&mut raw).is_ok() {
                 self.offset = raw.len() as u64;
             }
-        } else {
-            if len < self.offset {
-                self.offset = 0;
-                self.partial.clear();
-            }
-            if len > self.offset && file.seek(SeekFrom::Start(self.offset)).is_ok() && file.read_to_end(&mut raw).is_ok() {
-                self.offset += raw.len() as u64;
-            }
+        } else if len > self.offset && file.seek(SeekFrom::Start(self.offset)).is_ok() && file.read_to_end(&mut raw).is_ok() {
+            self.offset += raw.len() as u64;
         }
 
         let mut buf = std::mem::take(&mut self.partial);
         buf.extend_from_slice(&raw);
-        let mut out = Vec::new();
         let mut start = 0;
         for (idx, &b) in buf.iter().enumerate() {
             if b == b'\n' {
                 let slice = &buf[start..idx];
-                self.push_raw_line(slice, &mut out);
+                self.decode_raw_line(slice, &mut out);
                 start = idx + 1;
             }
         }
         let remainder = &buf[start..];
         if !remainder.is_empty() {
             if eof_flush {
-                match self.format {
-                    LogFormat::ClaudeJsonl => {
+                match self.mode {
+                    DecoderMode::PlainText => self.decode_raw_line(remainder, &mut out),
+                    _ => {
                         let text = String::from_utf8_lossy(remainder);
-                        let lines = render_claude_jsonl_line(&text, &mut self.seen_prompt);
-                        if !lines.is_empty() {
-                            out.extend(lines);
+                        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(text.trim()) {
+                            self.decode_json_obj(&obj, &mut out);
                         } else {
                             self.partial.extend_from_slice(remainder);
                         }
-                    }
-                    LogFormat::Text | LogFormat::StreamJson => {
-                        self.push_raw_line(remainder, &mut out);
                     }
                 }
             } else {
                 self.partial.extend_from_slice(remainder);
             }
         }
-        out
+        if eof_flush && self.mode == DecoderMode::AgyStream {
+            self.flush_pending_response(&mut out);
+        }
+        ReadChunk { reset, entries: out }
     }
 
-    fn push_raw_line(&mut self, bytes: &[u8], out: &mut Vec<LogLine>) {
+    fn decode_raw_line(&mut self, bytes: &[u8], out: &mut Vec<LogEntry>) {
         let text = String::from_utf8_lossy(bytes);
-        match self.format {
-            LogFormat::ClaudeJsonl => {
-                out.extend(render_claude_jsonl_line(&text, &mut self.seen_prompt));
+        if self.mode == DecoderMode::PlainText {
+            push_entry(out, &mut self.last_kind, EntryKind::Plain, clean_text_line(&text));
+            return;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        self.decode_json_obj(&obj, out);
+    }
+
+    fn decode_json_obj(&mut self, obj: &Map<String, Value>, out: &mut Vec<LogEntry>) {
+        match self.mode {
+            DecoderMode::ClaudeCode => decode_claude_obj(obj, false, &mut self.seen_prompt, &mut self.last_kind, out),
+            DecoderMode::ClaudeStream => decode_claude_obj(obj, true, &mut self.seen_prompt, &mut self.last_kind, out),
+            DecoderMode::AgyTranscript => decode_agy_transcript_obj(obj, &mut self.last_kind, out),
+            DecoderMode::AgyStream => self.decode_agy_stream_obj(obj, out),
+            DecoderMode::PlainText | DecoderMode::Undecided | DecoderMode::AgyPending { .. } => {}
+        }
+    }
+
+    fn decode_agy_stream_obj(&mut self, obj: &Map<String, Value>, out: &mut Vec<LogEntry>) {
+        let Some(event) = obj.get("event").and_then(Value::as_str) else {
+            return;
+        };
+        match event {
+            "init" => {}
+            "step_update" => {
+                let Some(su) = obj.get("step_update").and_then(Value::as_object) else {
+                    return;
+                };
+                let step_index = su.get("step_index").and_then(Value::as_i64);
+                let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+                let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
+
+                if let (Some((prev_idx, _)), Some(idx)) = (&self.pending_response, step_index) {
+                    if *prev_idx != idx {
+                        self.flush_pending_response(out);
+                    }
+                }
+
+                match step_type {
+                    "tool" => {
+                        let tool_info = su.get("tool_info").and_then(Value::as_object);
+                        let name = tool_info
+                            .and_then(|ti| ti.get("name"))
+                            .and_then(Value::as_str)
+                            .or_else(|| su.get("tool_name").and_then(Value::as_str))
+                            .unwrap_or("?");
+                        let params = tool_info.and_then(|ti| ti.get("parameters"));
+                        if state == "ACTIVE" {
+                            let should_emit = match step_index {
+                                Some(idx) => self.emitted_tool_steps.insert(idx),
+                                None => true,
+                            };
+                            if should_emit {
+                                let text = agy_tool_entry_text(name, params);
+                                push_entry(out, &mut self.last_kind, EntryKind::Tool, text);
+                            }
+                        } else if !matches!(state, "" | "PENDING" | "QUEUED") {
+                            let should_emit = match step_index {
+                                Some(idx) => self.emitted_tool_steps.insert(idx),
+                                None => true,
+                            };
+                            if should_emit {
+                                let text = agy_tool_entry_text(name, params);
+                                push_entry(out, &mut self.last_kind, EntryKind::Tool, text);
+                            }
+                            let is_error = state != "DONE";
+                            let output = tool_info
+                                .and_then(|ti| ti.get("output"))
+                                .and_then(Value::as_str)
+                                .and_then(format_tool_result_str);
+                            let final_text = if is_error {
+                                output
+                                    .or_else(|| tool_info.and_then(|ti| ti.get("error")).and_then(Value::as_str).and_then(format_tool_result_str))
+                                    .or_else(|| su.get("error").and_then(Value::as_str).and_then(format_tool_result_str))
+                            } else {
+                                output
+                            };
+                            if let Some(t) = final_text {
+                                let kind = if is_error { EntryKind::Error } else { EntryKind::Result };
+                                push_entry(out, &mut self.last_kind, kind, t);
+                            }
+                        }
+                    }
+                    "agent_response" => {
+                        if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
+                            if !delta.is_empty() {
+                                let idx = step_index.unwrap_or(-1);
+                                match &mut self.pending_response {
+                                    Some((cur_idx, buf)) if *cur_idx == idx => buf.push_str(delta),
+                                    _ => {
+                                        self.flush_pending_response(out);
+                                        self.pending_response = Some((idx, delta.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                        if state != "ACTIVE" {
+                            self.flush_pending_response(out);
+                        }
+                    }
+                    _ => {}
+                }
             }
-            LogFormat::Text | LogFormat::StreamJson => {
-                out.push(LogLine { kind: LogKind::Text, text: clean_text_line(&text) });
+            "result" => {
+                self.flush_pending_response(out);
+                let Some(res) = obj.get("result").and_then(Value::as_object) else {
+                    return;
+                };
+                let status = res.get("status").and_then(Value::as_str).unwrap_or("");
+                let response = res.get("response").and_then(Value::as_str).unwrap_or("");
+                if status != "SUCCESS" {
+                    let text = format_tool_result_str(response).or_else(|| format_tool_result_str(status));
+                    if let Some(t) = text {
+                        push_entry(out, &mut self.last_kind, EntryKind::Error, t);
+                    }
+                } else if self.last_kind != Some(EntryKind::Text) {
+                    let cleaned = clean_markdown_text(response);
+                    if !cleaned.is_empty() {
+                        push_entry(out, &mut self.last_kind, EntryKind::Text, cleaned);
+                    }
+                }
             }
+            _ => {}
         }
     }
 }
@@ -1466,6 +2126,44 @@ mod tests {
         assert!(!is_pid_alive(pid, Some(start + 1)));
     }
 
+    fn serialize_entries(entries: &[LogEntry]) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in entries {
+            let mut lines = e.text.split('\n');
+            if let Some(first) = lines.next() {
+                out.push(format!("{}|{first}", e.kind.tag()));
+            }
+            for rest in lines {
+                out.push(format!("+|{rest}"));
+            }
+        }
+        out
+    }
+
+    fn make_test_agent(source: AgentSource, log_path: PathBuf, command: Vec<String>) -> Agent {
+        Agent {
+            key: "test:1".into(),
+            id: "test-1".into(),
+            source,
+            name: "Test".into(),
+            tool: "test".into(),
+            agent_type: None,
+            model: None,
+            project: PathBuf::from("/p"),
+            cwd: None,
+            command,
+            state: AgentState::Running,
+            started_at: 1_800_000_000,
+            ended_at: None,
+            last_activity: 1_800_000_000,
+            exit_code: None,
+            log_path,
+            log_format: LogFormat::Text,
+            pid: None,
+            pid_start: None,
+        }
+    }
+
     #[test]
     fn shared_fixtures_discovery_states_and_rendering() {
         i18n::with_lang(i18n::Lang::Fr, || {
@@ -1536,17 +2234,63 @@ mod tests {
             assert_eq!(g_by_id["20261127T194000Z-e5f601"].state, AgentState::Interrupted);
 
             // Rendu identique aux fichiers expected/*.txt partagés.
-            let check_expected = |log_path: &Path, fmt: LogFormat, expected_name: &str| {
-                let mut tailer = LogTailer::new(log_path.to_path_buf(), fmt);
-                let rendered = tailer.read_next(false);
-                let got: Vec<String> = rendered.iter().map(|l| format!("{}|{}", l.kind.tag(), l.text)).collect();
-                let exp_raw = fs::read_to_string(fixtures_root().join("expected").join(expected_name)).unwrap();
+            let empty_brain = root.join("empty-brain");
+            fs::create_dir_all(&empty_brain).unwrap();
+            let check_expected = |agent: &Agent, eof_flush: bool, expected_path: PathBuf| {
+                let mut tailer = LogTailer::with_brain_dir(agent, empty_brain.clone());
+                let chunk = tailer.read_next(eof_flush);
+                assert!(!chunk.reset);
+                let got = serialize_entries(&chunk.entries);
+                let exp_raw = fs::read_to_string(&expected_path).unwrap();
                 let exp: Vec<String> = exp_raw.lines().map(String::from).collect();
-                assert_eq!(got, exp, "rendu différent pour {expected_name}");
+                assert_eq!(got, exp, "rendu différent pour {}", expected_path.display());
             };
-            check_expected(&by_id["running"].log_path, LogFormat::ClaudeJsonl, "claude-running.txt");
-            check_expected(&by_id["finished"].log_path, LogFormat::ClaudeJsonl, "claude-finished.txt");
-            check_expected(&g_by_id["20261127T200000Z-a1b2c3"].log_path, LogFormat::Text, "generic-running.txt");
+            check_expected(by_id["running"], false, fixtures_root().join("expected/claude-running.txt"));
+            check_expected(by_id["finished"], true, fixtures_root().join("expected/claude-finished.txt"));
+            check_expected(g_by_id["20261127T200000Z-a1b2c3"], false, fixtures_root().join("expected/generic-running.txt"));
+
+            // Nouveaux cas de conversation (lus via le vrai chemin `scan_generic_agents` sur agent.json).
+            let conv_dst = root.join("conversations");
+            copy_tree_templated(&fixtures_root().join("conversations"), &conv_dst, &root.to_string_lossy(), &enc, my_pid, my_start);
+            let conv_agents = scan_generic_agents(&conv_dst, std::slice::from_ref(&proj), now);
+            let c_by_id: HashMap<&str, &Agent> = conv_agents.iter().map(|a| (a.id.as_str(), a)).collect();
+
+            // claude -p stream-json
+            let cs_agent = c_by_id["20261127T201500Z-c1a0d0"];
+            let mut cs_tailer = LogTailer::with_brain_dir(cs_agent, empty_brain.clone());
+            let cs_chunk = cs_tailer.read_next(true);
+            assert_eq!(cs_tailer.detected_model.as_deref(), Some("claude-example-model"));
+            let cs_exp: Vec<String> = fs::read_to_string(fixtures_root().join("conversations/expected/claude-stream.txt"))
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect();
+            assert_eq!(serialize_entries(&cs_chunk.entries), cs_exp);
+
+            // agy stream-json (sans transcript : repli sur le flux)
+            let as_agent = c_by_id["20261127T202000Z-a9e0a1"];
+            let mut as_tailer = LogTailer::with_brain_dir(as_agent, empty_brain.clone());
+            let as_chunk = as_tailer.read_next(true);
+            assert_eq!(as_tailer.detected_model.as_deref(), Some("example-gemini-model"));
+            let as_exp: Vec<String> = fs::read_to_string(fixtures_root().join("conversations/expected/agy-stream.txt"))
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect();
+            assert_eq!(serialize_entries(&as_chunk.entries), as_exp);
+
+            // agy transcript_full.jsonl (le flux de output.log et la consigne de commande sont ignorés)
+            let at_agent = c_by_id["20261127T203000Z-b20b20"];
+            let brain_dst = conv_dst.join("agy-brain");
+            let mut at_tailer = LogTailer::with_brain_dir(at_agent, brain_dst);
+            let at_chunk = at_tailer.read_next(true);
+            assert_eq!(at_tailer.detected_model.as_deref(), Some("example-gemini-model"));
+            let at_exp: Vec<String> = fs::read_to_string(fixtures_root().join("conversations/expected/agy-transcript.txt"))
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect();
+            assert_eq!(serialize_entries(&at_chunk.entries), at_exp);
         });
     }
 
@@ -1556,20 +2300,296 @@ mod tests {
             let tmp = TempDir::new("tail");
             let log = tmp.0.join("agent.jsonl");
             fs::write(&log, "{\"type\":\"user\",\"message\":{\"content\":\"Salut\"}}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"part").unwrap();
-            let mut tailer = LogTailer::new(log.clone(), LogFormat::ClaudeJsonl);
+            let agent = make_test_agent(AgentSource::ClaudeCode, log.clone(), Vec::new());
+            let mut tailer = LogTailer::with_brain_dir(&agent, tmp.0.join("brain"));
             let first = tailer.read_next(false);
-            assert_eq!(first.len(), 2);
-            assert_eq!(first[0].kind, LogKind::Prompt);
-            assert_eq!(first[1].text, "Salut");
+            assert!(!first.reset);
+            assert_eq!(first.entries.len(), 1);
+            assert_eq!(first.entries[0].kind, EntryKind::Prompt);
+            assert_eq!(first.entries[0].text, "Salut");
             assert!(!tailer.partial.is_empty());
 
             let mut f = OpenOptions::new().append(true).open(&log).unwrap();
             f.write_all(b"ie 2\"}]}}\n").unwrap();
             drop(f);
             let second = tailer.read_next(false);
-            assert_eq!(second.len(), 1);
-            assert_eq!(second[0].text, "partie 2");
+            assert!(!second.reset);
+            assert_eq!(second.entries.len(), 1);
+            assert_eq!(second.entries[0].kind, EntryKind::Text);
+            assert_eq!(second.entries[0].text, "partie 2");
             assert!(tailer.partial.is_empty());
+        });
+    }
+
+    #[test]
+    fn prompt_from_command_selection_rules() {
+        // Élément le plus long avec espacement ne commençant pas par `-`.
+        assert_eq!(
+            prompt_from_command(&[
+                "claude".into(),
+                "-p".into(),
+                "court ici".into(),
+                "--long-flag avec espace".into(),
+                "Une consigne nettement plus longue".into(),
+            ]),
+            Some("Une consigne nettement plus longue".into())
+        );
+        // Aucun élément convenable (pas d'espace, ou seulement command[0] ou drapeaux).
+        assert_eq!(prompt_from_command(&["un programme".into(), "exec".into(), "relire".into(), "-x a b".into()]), None);
+        assert_eq!(prompt_from_command(&[]), None);
+        // Égalité de longueur : le premier gagne.
+        assert_eq!(
+            prompt_from_command(&["tool".into(), "un deux".into(), "ab cdef".into()]),
+            Some("un deux".into())
+        );
+    }
+
+    #[test]
+    fn claude_stream_result_error_and_fallback_text() {
+        i18n::with_lang(i18n::Lang::Fr, || {
+            let tmp = TempDir::new("cs-res");
+            let log1 = tmp.0.join("err.log");
+            fs::write(
+                &log1,
+                "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-example-model\"}\n\
+                 {\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true,\"result\":\"Limite atteinte\"}\n",
+            )
+            .unwrap();
+            let a1 = make_test_agent(AgentSource::Generic, log1, Vec::new());
+            let mut t1 = LogTailer::with_brain_dir(&a1, tmp.0.join("brain"));
+            let c1 = t1.read_next(true);
+            assert_eq!(c1.entries, vec![LogEntry { kind: EntryKind::Error, text: "Limite atteinte".into() }]);
+
+            // Sans texte `result`, repli sur `subtype`.
+            let log2 = tmp.0.join("err2.log");
+            fs::write(
+                &log2,
+                "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-example-model\"}\n\
+                 {\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":false}\n",
+            )
+            .unwrap();
+            let a2 = make_test_agent(AgentSource::Generic, log2, Vec::new());
+            let mut t2 = LogTailer::with_brain_dir(&a2, tmp.0.join("brain"));
+            let c2 = t2.read_next(true);
+            assert_eq!(c2.entries, vec![LogEntry { kind: EntryKind::Error, text: "error_during_execution".into() }]);
+
+            // `result` succès émis comme `text` quand la dernière entrée n'est pas `text`.
+            let log3 = tmp.0.join("ok.log");
+            fs::write(
+                &log3,
+                "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-example-model\"}\n\
+                 {\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"a.rs\"}}]}}\n\
+                 {\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Tout est bon.\"}\n",
+            )
+            .unwrap();
+            let a3 = make_test_agent(AgentSource::Generic, log3, Vec::new());
+            let mut t3 = LogTailer::with_brain_dir(&a3, tmp.0.join("brain"));
+            let c3 = t3.read_next(true);
+            assert_eq!(
+                c3.entries,
+                vec![
+                    LogEntry { kind: EntryKind::Tool, text: "Read a.rs".into() },
+                    LogEntry { kind: EntryKind::Text, text: "Tout est bon.".into() },
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn agy_stream_deltas_step_switch_and_tool_error() {
+        i18n::with_lang(i18n::Lang::Fr, || {
+            let tmp = TempDir::new("agy-st");
+            let log = tmp.0.join("output.log");
+            // Première passe : init + début d'une ligne text_delta coupée.
+            fs::write(
+                &log,
+                "{\"event\":\"init\",\"conversation_id\":\"bad/id\",\"init\":{\"model\":\"example-gemini-model\"}}\n\
+                 {\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"Bon",
+            )
+            .unwrap();
+            let agent = make_test_agent(AgentSource::Generic, log.clone(), Vec::new());
+            let mut tailer = LogTailer::with_brain_dir(&agent, tmp.0.join("brain"));
+            let c1 = tailer.read_next(false);
+            assert!(c1.entries.is_empty());
+            assert_eq!(tailer.detected_model.as_deref(), Some("example-gemini-model"));
+
+            // Deuxième passe : fin de la ligne + 2e delta + événement d'un autre step_index (vide l'accumulation) + outil en erreur.
+            let mut f = OpenOptions::new().append(true).open(&log).unwrap();
+            f.write_all(
+                b"jour \"}}\n\
+                 {\"event\":\"step_update\",\"step_update\":{\"step_index\":1,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"monde\"}}\n\
+                 {\"event\":\"step_update\",\"step_update\":{\"step_index\":2,\"state\":\"ERROR\",\"step_type\":\"tool\",\"tool_info\":{\"name\":\"run_command\",\"parameters\":{\"CommandLine\":\"false\"},\"output\":\"echec\"}}}\n",
+            )
+            .unwrap();
+            drop(f);
+            let c2 = tailer.read_next(false);
+            assert_eq!(
+                c2.entries,
+                vec![
+                    LogEntry { kind: EntryKind::Text, text: "Bonjour monde".into() },
+                    LogEntry { kind: EntryKind::Tool, text: "run_command false".into() },
+                    LogEntry { kind: EntryKind::Error, text: "echec".into() },
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn agy_transcript_fallback_wait_and_security() {
+        i18n::with_lang(i18n::Lang::Fr, || {
+            let tmp = TempDir::new("agy-tr");
+            let brain = tmp.0.join("brain");
+            fs::create_dir_all(&brain).unwrap();
+
+            // 1. Repli sur transcript.jsonl quand transcript_full.jsonl est absent.
+            let conv = "00000000-0000-4000-8000-0000000000c9";
+            let logs_dir = brain.join(conv).join(".system_generated").join("logs");
+            fs::create_dir_all(&logs_dir).unwrap();
+            fs::write(
+                logs_dir.join("transcript.jsonl"),
+                "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"Consigne courte\"}\n",
+            )
+            .unwrap();
+            let log1 = tmp.0.join("o1.log");
+            fs::write(&log1, format!("{{\"event\":\"init\",\"conversation_id\":\"{conv}\"}}\n")).unwrap();
+            let a1 = make_test_agent(AgentSource::Generic, log1, vec!["agy".into(), "ignorée ici".into()]);
+            let mut t1 = LogTailer::with_brain_dir(&a1, brain.clone());
+            let c1 = t1.read_next(false);
+            assert_eq!(c1.entries, vec![LogEntry { kind: EntryKind::Prompt, text: "Consigne courte".into() }]);
+
+            // 2. Sans transcript, agent actif : rien au 1er passage ; après 10 s ou avec eof_flush : mode flux.
+            let log2 = tmp.0.join("o2.log");
+            fs::write(
+                &log2,
+                "{\"event\":\"init\",\"conversation_id\":\"00000000-0000-4000-8000-0000000000d0\"}\n\
+                 {\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Depuis flux\"}}\n",
+            )
+            .unwrap();
+            let a2 = make_test_agent(AgentSource::Generic, log2.clone(), vec!["agy".into(), "Ma consigne".into()]);
+            let t0 = Instant::now();
+            let mut t2 = LogTailer::with_brain_dir(&a2, brain.clone());
+            assert!(t2.read_next_at(false, t0).entries.is_empty());
+            assert!(t2.read_next_at(false, t0 + Duration::from_secs(5)).entries.is_empty());
+            let c2 = t2.read_next_at(false, t0 + Duration::from_secs(11));
+            assert_eq!(
+                c2.entries,
+                vec![
+                    LogEntry { kind: EntryKind::Prompt, text: "Ma consigne".into() },
+                    LogEntry { kind: EntryKind::Text, text: "Depuis flux".into() },
+                ]
+            );
+            // Avec eof_flush : bascule immédiate en mode flux.
+            let mut t2b = LogTailer::with_brain_dir(&a2, brain.clone());
+            let c2b = t2b.read_next_at(true, t0);
+            assert_eq!(c2b.entries, c2.entries);
+
+            // 3. conversation_id invalide (`../x`) : mode flux sans jamais lire hors du dossier brain.
+            let outside_logs = tmp.0.join("x").join(".system_generated").join("logs");
+            fs::create_dir_all(&outside_logs).unwrap();
+            fs::write(
+                outside_logs.join("transcript_full.jsonl"),
+                "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"SECRET\"}\n",
+            )
+            .unwrap();
+            let log3 = tmp.0.join("o3.log");
+            fs::write(
+                &log3,
+                "{\"event\":\"init\",\"conversation_id\":\"../x\"}\n\
+                 {\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"OK flux\"}}\n",
+            )
+            .unwrap();
+            let a3 = make_test_agent(AgentSource::Generic, log3, Vec::new());
+            let mut t3 = LogTailer::with_brain_dir(&a3, brain.clone());
+            let c3 = t3.read_next(false);
+            assert_eq!(c3.entries, vec![LogEntry { kind: EntryKind::Text, text: "OK flux".into() }]);
+
+            // 4. Lien symbolique sortant du dossier brain : refusé.
+            let secret = tmp.0.join("secret.jsonl");
+            fs::write(&secret, "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"INTERDIT\"}\n").unwrap();
+            let conv_link = "00000000-0000-4000-8000-0000000000e1";
+            let link_dir = brain.join(conv_link).join(".system_generated").join("logs");
+            fs::create_dir_all(&link_dir).unwrap();
+            std::os::unix::fs::symlink(&secret, link_dir.join("transcript_full.jsonl")).unwrap();
+            assert!(find_agy_transcript(&brain, conv_link).is_none());
+        });
+    }
+
+    #[test]
+    fn tailer_resets_when_log_shrinks() {
+        let tmp = TempDir::new("reset");
+        let log = tmp.0.join("output.log");
+        fs::write(&log, "première ligne assez longue\ndeuxième ligne assez longue\n").unwrap();
+        let agent = make_test_agent(AgentSource::Generic, log.clone(), Vec::new());
+        let mut tailer = LogTailer::with_brain_dir(&agent, tmp.0.join("brain"));
+        let c1 = tailer.read_next(false);
+        assert!(!c1.reset);
+        assert_eq!(c1.entries.len(), 2);
+
+        // Réécriture plus courte : reset == true et nouvelles entrées.
+        fs::write(&log, "court\n").unwrap();
+        let c2 = tailer.read_next(false);
+        assert!(c2.reset);
+        assert_eq!(c2.entries, vec![LogEntry { kind: EntryKind::Plain, text: "court".into() }]);
+    }
+
+    #[test]
+    fn task_lists_agy_summaries_and_pruning() {
+        i18n::with_lang(i18n::Lang::Fr, || {
+            // Liste de tâches > 30 : borne à 30 + ligne « … (N tâches de plus) ».
+            let steps: Vec<Value> = (0..32)
+                .map(|i| {
+                    let st = match i % 3 {
+                        0 => "done",
+                        1 => "in_progress",
+                        _ => "pending",
+                    };
+                    serde_json::json!({"title": format!("Tâche  \n\t{i}"), "status": st})
+                })
+                .collect();
+            let text = agy_tool_entry_text("update_steps", Some(&serde_json::json!({"steps": steps})));
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines.len(), 32); // nom + 30 tâches + overflow
+            assert_eq!(lines[0], "update_steps");
+            assert_eq!(lines[1], "✓ Tâche 0");
+            assert_eq!(lines[2], "▸ Tâche 1");
+            assert_eq!(lines[3], "○ Tâche 2");
+            assert_eq!(lines[31], "… (2 tâches de plus)");
+
+            // Résumé agy : ordre des clés, repli toolSummary, JSON filtré, `{}` vide.
+            assert_eq!(
+                agy_tool_entry_text(
+                    "run",
+                    Some(&serde_json::json!({"Path": "a.rs", "CommandLine": "cargo\n  test", "toolSummary": "x"}))
+                ),
+                "run cargo test"
+            );
+            assert_eq!(
+                agy_tool_entry_text("custom", Some(&serde_json::json!({"toolSummary": "Résumé   ici", "other": 1}))),
+                "custom Résumé ici"
+            );
+            assert_eq!(
+                agy_tool_entry_text(
+                    "custom",
+                    Some(&serde_json::json!({"b": 2, "a": 1, "toolAction": "x", "WaitMsBeforeAsync": 5000}))
+                ),
+                "custom {\"a\":1,\"b\":2}"
+            );
+            assert_eq!(
+                agy_tool_entry_text("custom", Some(&serde_json::json!({"toolAction": "x", "WaitMsBeforeAsync": 100}))),
+                "custom"
+            );
+
+            // Élagage 5 000 → 4 000 (hystérésis).
+            let mut entries: Vec<LogEntry> = (0..5_000)
+                .map(|i| LogEntry { kind: EntryKind::Plain, text: format!("L{i}") })
+                .collect();
+            assert_eq!(prune_entries(&mut entries), 0);
+            assert_eq!(entries.len(), 5_000);
+            entries.push(LogEntry { kind: EntryKind::Plain, text: "L5000".into() });
+            assert_eq!(prune_entries(&mut entries), 1_001);
+            assert_eq!(entries.len(), 4_000);
+            assert_eq!(entries[0].text, "L1001");
+            assert_eq!(entries.last().unwrap().text, "L5000");
         });
     }
 
@@ -1586,6 +2606,7 @@ mod tests {
             model: None,
             project: PathBuf::from("/p"),
             cwd: None,
+            command: Vec::new(),
             state,
             started_at: started,
             ended_at: ended,

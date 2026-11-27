@@ -7,7 +7,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::agents::{self, AgentState, LogKind, LogLine};
+use crate::agents::{self, AgentState, EntryKind, LogEntry};
 use crate::app::{filter_branches, filter_entries, Action, Activity, App, Focus, GitTab, HitMap, Modal, PaletteKind, Section, Tab, TextInput, TreeRowKind};
 use crate::files::{self, PreviewData};
 use crate::git::{Group, RefKind};
@@ -54,21 +54,302 @@ fn agent_state_style(state: AgentState) -> Style {
     }
 }
 
-fn style_log_line(line: &LogLine, state: AgentState) -> Line<'static> {
-    let style = match line.kind {
-        LogKind::Prompt => Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
-        LogKind::Text => Style::new(),
-        LogKind::Thinking => dim().add_modifier(Modifier::ITALIC),
-        LogKind::Tool => Style::new().fg(Color::Yellow),
-        LogKind::Result => Style::new().fg(Color::Gray),
-        LogKind::Error => Style::new().fg(Color::Red),
-        LogKind::End => match state {
-            AgentState::Succeeded => Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
-            AgentState::Failed => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-            _ => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        },
-    };
-    Line::from(Span::styled(line.text.clone(), style))
+/// Cache de lignes rendues pour un onglet d'agent : ajout incrémental à largeur constante,
+/// reconstruction complète seulement au changement de largeur, bascule `e`, `reset` ou élagage.
+#[derive(Clone, Debug, Default)]
+pub struct AgentRenderCache {
+    pub lines: Vec<Line<'static>>,
+    /// Indice de la première ligne rendue pour chaque entrée (même longueur que `entries`).
+    pub entry_offsets: Vec<usize>,
+    pub width: usize,
+    pub expanded: bool,
+    pub state: Option<AgentState>,
+    /// Nombre d'entrées rendues (permet de vérifier le rendu incrémental).
+    pub rendered_entries: usize,
+}
+
+impl AgentRenderCache {
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.entry_offsets.clear();
+        self.width = 0;
+        self.state = None;
+    }
+
+    /// Indice de l'entrée actuellement en haut de la zone pour un défilement donné.
+    pub fn top_entry_at(&self, scroll: usize) -> usize {
+        if self.entry_offsets.is_empty() {
+            0
+        } else {
+            self.entry_offsets.partition_point(|&off| off <= scroll).saturating_sub(1)
+        }
+    }
+
+    /// Ajoute une seule entrée au cache sans re-rendre les précédentes.
+    pub fn append_entry(&mut self, entry: &LogEntry, state: AgentState) {
+        if self.width == 0 {
+            return;
+        }
+        self.entry_offsets.push(self.lines.len());
+        render_agent_entry(entry, state, self.width, self.expanded, !self.lines.is_empty(), &mut self.lines);
+        self.rendered_entries += 1;
+    }
+
+    /// Reconstruit l'ensemble du cache à la largeur et à l'état de repli demandés.
+    pub fn rebuild(&mut self, entries: &[LogEntry], state: AgentState, width: usize, expanded: bool) {
+        self.lines.clear();
+        self.entry_offsets.clear();
+        self.width = width;
+        self.expanded = expanded;
+        self.state = Some(state);
+        if width == 0 {
+            return;
+        }
+        for entry in entries {
+            self.entry_offsets.push(self.lines.len());
+            render_agent_entry(entry, state, width, expanded, !self.lines.is_empty(), &mut self.lines);
+            self.rendered_entries += 1;
+        }
+    }
+
+    /// Synchronise le cache avec la largeur, le repli et l'état courants ; conserve l'entrée
+    /// en haut d'écran quand on n'est pas en mode suivi du bas.
+    pub fn sync(
+        &mut self,
+        entries: &[LogEntry],
+        state: AgentState,
+        width: usize,
+        expanded: bool,
+        scroll: &mut usize,
+        follow: bool,
+        height: usize,
+    ) {
+        let has_end = entries.iter().any(|e| e.kind == EntryKind::End);
+        let state_changed = has_end && self.state != Some(state);
+        let need_rebuild =
+            self.width != width || self.expanded != expanded || state_changed || self.entry_offsets.len() != entries.len();
+        if !need_rebuild {
+            self.state = Some(state);
+            if follow {
+                *scroll = self.lines.len().saturating_sub(height);
+            }
+            return;
+        }
+        let anchor = if !follow && !self.entry_offsets.is_empty() {
+            Some(self.top_entry_at(*scroll))
+        } else {
+            None
+        };
+        self.rebuild(entries, state, width, expanded);
+        let max_scroll = self.lines.len().saturating_sub(height);
+        if follow {
+            *scroll = max_scroll;
+        } else if let Some(entry_idx) = anchor {
+            let target = self.entry_offsets.get(entry_idx).copied().unwrap_or(0);
+            *scroll = target.min(max_scroll);
+        } else {
+            *scroll = (*scroll).min(max_scroll);
+        }
+    }
+}
+
+fn push_with_indent(
+    first_prefix: Vec<Span<'static>>,
+    first_w: usize,
+    cont_prefix: &str,
+    body_lines: Vec<Line<'static>>,
+    width: usize,
+    out: &mut Vec<Line<'static>>,
+) {
+    if width == 0 {
+        return;
+    }
+    if body_lines.is_empty() {
+        out.push(markdown::clamp_line(Line::from(first_prefix), width));
+        return;
+    }
+    for (idx, mut line) in body_lines.into_iter().enumerate() {
+        let mut spans = Vec::with_capacity(line.spans.len() + first_prefix.len());
+        if idx == 0 {
+            spans.extend(first_prefix.clone());
+        } else if !cont_prefix.is_empty() && first_w < width {
+            spans.push(Span::raw(cont_prefix.to_string()));
+        }
+        spans.append(&mut line.spans);
+        out.push(markdown::clamp_line(Line::from(spans), width));
+    }
+}
+
+/// Rend une seule entrée de journal d'agent à la largeur `width` (§3.1).
+pub fn render_agent_entry(
+    entry: &LogEntry,
+    state: AgentState,
+    width: usize,
+    expanded: bool,
+    has_prior: bool,
+    out: &mut Vec<Line<'static>>,
+) {
+    if width == 0 {
+        return;
+    }
+    if has_prior && matches!(entry.kind, EntryKind::Prompt | EntryKind::Thinking | EntryKind::Text | EntryKind::End) {
+        out.push(Line::from(""));
+    }
+    match entry.kind {
+        EntryKind::Prompt => {
+            let header_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+            let header = format!("▶ {}", i18n::tr("Consigne"));
+            for line in markdown::wrap_runs(&[(header, header_style)], width) {
+                out.push(markdown::clamp_line(line, width));
+            }
+            let src_lines: Vec<&str> = entry.text.split('\n').collect();
+            let long = src_lines.len() > agents::PROMPT_COLLAPSE_LINES;
+            let md_src = if long && !expanded {
+                src_lines[..agents::PROMPT_COLLAPSE_LINES].join("\n")
+            } else {
+                entry.text.clone()
+            };
+            for line in markdown::render(&markdown::parse(&md_src), width) {
+                out.push(markdown::clamp_line(line, width));
+            }
+            if long {
+                let hint = if expanded {
+                    i18n::tr("e : replier").to_string()
+                } else {
+                    let extra = (src_lines.len() - agents::PROMPT_COLLAPSE_LINES) as u64;
+                    i18n::tr_n(
+                        "… ({n} ligne de plus · e : tout afficher)",
+                        "… ({n} lignes de plus · e : tout afficher)",
+                        extra,
+                        &[],
+                    )
+                };
+                for line in markdown::wrap_runs(&[(hint, dim())], width) {
+                    out.push(markdown::clamp_line(line, width));
+                }
+            }
+        }
+        EntryKind::Thinking => {
+            let st = dim().add_modifier(Modifier::ITALIC);
+            if entry.text.is_empty() {
+                let label = format!("· {}", i18n::tr("réflexion"));
+                for line in markdown::wrap_runs(&[(label, st)], width) {
+                    out.push(markdown::clamp_line(line, width));
+                }
+            } else {
+                let inner_w = width.saturating_sub(2).max(1);
+                for (li, raw_line) in entry.text.split('\n').enumerate() {
+                    if raw_line.is_empty() {
+                        if li == 0 {
+                            out.push(markdown::clamp_line(Line::from(Span::styled("·", st)), width));
+                        } else {
+                            out.push(Line::from(""));
+                        }
+                        continue;
+                    }
+                    let wrapped = markdown::wrap_runs(&[(raw_line.to_string(), st)], inner_w);
+                    let first_pref = if li == 0 {
+                        vec![Span::styled("· ", st)]
+                    } else {
+                        vec![Span::raw("  ")]
+                    };
+                    push_with_indent(first_pref, 2, "  ", wrapped, width, out);
+                }
+            }
+        }
+        EntryKind::Text => {
+            for line in markdown::render(&markdown::parse(&entry.text), width) {
+                out.push(markdown::clamp_line(line, width));
+            }
+        }
+        EntryKind::Tool => {
+            let tool_st = Style::new().fg(Color::Yellow);
+            let tool_bold = tool_st.add_modifier(Modifier::BOLD);
+            let inner_w = width.saturating_sub(2).max(1);
+            let mut lines_iter = entry.text.split('\n');
+            if let Some(first) = lines_iter.next() {
+                let (name, summary) = match first.split_once(' ') {
+                    Some((n, s)) => (n, Some(s)),
+                    None => (first, None),
+                };
+                let mut runs = vec![(name.to_string(), tool_bold)];
+                if let Some(s) = summary {
+                    if !s.is_empty() {
+                        runs.push((format!(" {s}"), tool_st));
+                    }
+                }
+                let wrapped = markdown::wrap_runs(&runs, inner_w);
+                push_with_indent(vec![Span::styled("⚙ ", tool_st)], 2, "  ", wrapped, width, out);
+            }
+            for task_line in lines_iter {
+                let (icon_prefix, rest) = if let Some(r) = task_line.strip_prefix("✓ ") {
+                    (Some(("✓ ", Style::new().fg(Color::Green))), r)
+                } else if let Some(r) = task_line.strip_prefix("▸ ") {
+                    (Some(("▸ ", Style::new().fg(ACCENT))), r)
+                } else if let Some(r) = task_line.strip_prefix("○ ") {
+                    (Some(("○ ", dim())), r)
+                } else {
+                    (None, task_line)
+                };
+                if let Some((sym, sym_st)) = icon_prefix {
+                    let task_inner = width.saturating_sub(4).max(1);
+                    let wrapped = markdown::wrap_runs(&[(rest.to_string(), Style::new())], task_inner);
+                    push_with_indent(vec![Span::raw("  "), Span::styled(sym, sym_st)], 4, "    ", wrapped, width, out);
+                } else {
+                    let wrapped = markdown::wrap_runs(&[(rest.to_string(), dim())], inner_w);
+                    push_with_indent(vec![Span::raw("  ")], 2, "  ", wrapped, width, out);
+                }
+            }
+        }
+        EntryKind::Result | EntryKind::Error => {
+            let st = if entry.kind == EntryKind::Error {
+                Style::new().fg(Color::Red)
+            } else {
+                Style::new().fg(Color::Gray)
+            };
+            let inner_w = width.saturating_sub(2).max(1);
+            for (li, raw_line) in entry.text.split('\n').enumerate() {
+                let plain_lines: Vec<Line<'static>> = markdown::render_plain(raw_line, inner_w)
+                    .into_iter()
+                    .map(|l| {
+                        let s: String = l.spans.into_iter().map(|sp| sp.content.into_owned()).collect();
+                        Line::from(Span::styled(s, st))
+                    })
+                    .collect();
+                let first_pref = if li == 0 {
+                    vec![Span::styled("↳ ", st)]
+                } else {
+                    vec![Span::raw("  ")]
+                };
+                push_with_indent(first_pref, 2, "  ", plain_lines, width, out);
+            }
+        }
+        EntryKind::Plain => {
+            for line in markdown::render_plain(&entry.text, width) {
+                out.push(markdown::clamp_line(line, width));
+            }
+        }
+        EntryKind::End => {
+            let st = match state {
+                AgentState::Succeeded => Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+                AgentState::Failed => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+                _ => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            };
+            for line in markdown::wrap_runs(&[(entry.text.clone(), st)], width) {
+                out.push(markdown::clamp_line(line, width));
+            }
+        }
+    }
+}
+
+/// Fonction pure : rend une liste d'entrées de discussion d'agent à la largeur `width` (§3.2).
+#[cfg(test)]
+pub fn render_agent_entries(entries: &[LogEntry], state: AgentState, width: usize, expanded: bool) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for entry in entries {
+        render_agent_entry(entry, state, width, expanded, !out.is_empty(), &mut out);
+    }
+    out
 }
 
 fn dim() -> Style {
@@ -381,6 +662,47 @@ impl App {
             self.hit.new_tab = Some(Rect::new(x, tabs_row.y, 3, 1));
         }
 
+        let active_tab = self.projects[index].active_tab;
+        if matches!(self.projects[index].tabs.get(active_tab), Some(Tab::Agent { .. })) {
+            let [head, text] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);
+            if let Some(Tab::Agent { agent, entries, cache, prompts_expanded, scroll, follow, tailer, .. }) =
+                self.projects[index].tabs.get_mut(active_tab)
+            {
+                let now = util::now_secs();
+                let mut meta_parts = Vec::new();
+                if !agent.tool.is_empty() {
+                    if let Some(ref kind) = agent.agent_type {
+                        meta_parts.push(format!("{} ({kind})", agent.tool));
+                    } else {
+                        meta_parts.push(agent.tool.clone());
+                    }
+                }
+                if let Some(model) = agent.model.as_deref().or(tailer.detected_model.as_deref()) {
+                    meta_parts.push(model.to_string());
+                }
+                meta_parts.push(agents::state_label(agent, now));
+                meta_parts.push(agents::format_duration(agent.duration_secs(now)));
+                let info = meta_parts.join(" · ");
+                if head.width > 1 {
+                    let max_w = (head.width as usize).saturating_sub(1);
+                    f.buffer_mut().set_stringn(head.x + 1, head.y, fit(&info, max_w), max_w, dim());
+                }
+                let width = text.width as usize;
+                let height = text.height as usize;
+                cache.sync(entries, agent.state, width, *prompts_expanded, scroll, *follow, height);
+                let effective_scroll = if *follow {
+                    cache.lines.len().saturating_sub(height)
+                } else {
+                    (*scroll).min(cache.lines.len().saturating_sub(height))
+                };
+                let visible: Vec<Line> = cache.lines.iter().skip(effective_scroll).take(height).cloned().collect();
+                f.render_widget(Paragraph::new(visible), text);
+            }
+            self.hit.agent_log_area = Some(text);
+            return;
+        }
+
+        let project = &self.projects[index];
         match project.tabs.get(project.active_tab) {
             None => {
                 let logo_area = Rect::new(content.x, content.y, content.width, content.height.saturating_sub(4));
@@ -403,43 +725,7 @@ impl App {
                 f.render_widget(Paragraph::new(visible), text);
                 self.hit.doc_area = Some(text);
             }
-            Some(Tab::Agent { agent, lines, scroll, follow, .. }) => {
-                let [head, text] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);
-                let now = util::now_secs();
-                let mut meta_parts = Vec::new();
-                if !agent.tool.is_empty() {
-                    if let Some(ref kind) = agent.agent_type {
-                        meta_parts.push(format!("{} ({kind})", agent.tool));
-                    } else {
-                        meta_parts.push(agent.tool.clone());
-                    }
-                }
-                if let Some(ref model) = agent.model {
-                    meta_parts.push(model.clone());
-                }
-                meta_parts.push(agents::state_label(agent, now));
-                meta_parts.push(agents::format_duration(agent.duration_secs(now)));
-                let info = meta_parts.join(" · ");
-                if head.width > 1 {
-                    let max_w = (head.width as usize).saturating_sub(1);
-                    f.buffer_mut().set_stringn(head.x + 1, head.y, fit(&info, max_w), max_w, dim());
-                }
-                let height = text.height as usize;
-                let effective_scroll = if *follow {
-                    lines.len().saturating_sub(height)
-                } else {
-                    (*scroll).min(lines.len().saturating_sub(height))
-                };
-                let state = agent.state;
-                let visible: Vec<Line> = lines
-                    .iter()
-                    .skip(effective_scroll)
-                    .take(height)
-                    .map(|l| style_log_line(l, state))
-                    .collect();
-                f.render_widget(Paragraph::new(visible), text);
-                self.hit.agent_log_area = Some(text);
-            }
+            Some(Tab::Agent { .. }) => unreachable!(),
             Some(Tab::Term { root, active, zoomed }) => {
                 let active = *active;
                 let mut panes = Vec::new();
@@ -1388,7 +1674,7 @@ fn status_badge_and_hints(focus: Focus, section: Section, git_tab: GitTab, in_do
     if in_doc {
         (" DIFF ", Color::Blue, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
     } else if in_agent {
-        (" AGENT ", ACCENT, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
+        (" AGENT ", ACCENT, i18n::tr("↑↓ PgPréc PgSuiv : défiler · e : consigne · q : fermer · Ctrl+Espace : commandes"))
     } else {
         (
             " TERMINAL ",
@@ -1463,6 +1749,7 @@ fn help_lines() -> Vec<Line<'static>> {
         key(i18n::tr("Alt+Maj+PgSuiv · PgPréc"), i18n::tr("projet suivant · précédent")),
         key(i18n::tr("Alt+Maj+O"), i18n::tr("ajouter un projet (dossier)")),
         key(i18n::tr("Alt+Maj+A"), i18n::tr("carré des agents (ou historique)")),
+        key(i18n::tr("e (onglet agent)"), i18n::tr("déplier ou replier la consigne")),
         key(i18n::tr("Alt+Maj+G · Alt+Maj+C"), i18n::tr("panneau git · message de commit")),
         key(i18n::tr("Alt+Maj+F"), i18n::tr("fichiers du projet (arborescence)")),
         key(i18n::tr("Alt+Maj+B · Alt+Maj+R"), i18n::tr("barre latérale · actualiser git")),
@@ -1638,8 +1925,90 @@ mod tests {
                     let total = badge.width() + 1 + hints.width();
                     assert!(total <= 110, "{lang:?} barre d'état trop large ({total} > 110) : {badge}{hints}");
                 }
+                let (badge, _, hints) = status_badge_and_hints(Focus::Main, Section::Changes, GitTab::Changes, false, true);
+                let total = badge.width() + 1 + hints.width();
+                assert!(total <= 110, "{lang:?} barre d'état agent trop large ({total} > 110) : {badge}{hints}");
             });
         }
+    }
+
+    #[test]
+    fn agent_entries_width_invariant_and_prompt_collapse() {
+        i18n::with_lang(i18n::Lang::Fr, || {
+            let long_prompt = (1..=11).map(|i| format!("Ligne {i} de consigne avec **gras** et `code`")).collect::<Vec<_>>().join("\n");
+            let entries = vec![
+                LogEntry { kind: EntryKind::Prompt, text: long_prompt },
+                LogEntry { kind: EntryKind::Thinking, text: String::new() },
+                LogEntry { kind: EntryKind::Thinking, text: "Réflexion avec 漢字 et 🚀 et\tune\ttabulation et unmotextremementlongsansespacedutout".into() },
+                LogEntry { kind: EntryKind::Tool, text: "update_steps\n✓ Première tâche très longue avec 🚀\n▸ En cours\n○ À faire\n… (2 tâches de plus)".into() },
+                LogEntry { kind: EntryKind::Tool, text: "run_command unelignetreslonguesansespacespourforcerlerepli0123456789abcdef".into() },
+                LogEntry { kind: EntryKind::Result, text: "ligne 1\n\tindented\t漢字🚀\nsansespace0123456789abcdefghijklmnopqrstuvwxyz".into() },
+                LogEntry { kind: EntryKind::Error, text: "Erreur critique ⚠️ détail".into() },
+                LogEntry { kind: EntryKind::Plain, text: "texte\tbrut avec unmotbeaucouptroplongsansespaces".into() },
+                LogEntry { kind: EntryKind::Text, text: "## Bilan\n\n| Col A | Col B |\n|---|---|\n| 漢字 | 🚀 |\n\n```rs\nfn x() {}\n```".into() },
+                LogEntry { kind: EntryKind::End, text: "✓ Terminé en 2 min".into() },
+            ];
+
+            for w in [10, 20, 40, 80] {
+                for expanded in [false, true] {
+                    let lines = render_agent_entries(&entries, AgentState::Succeeded, w, expanded);
+                    assert!(!lines.is_empty());
+                    for (i, line) in lines.iter().enumerate() {
+                        assert!(
+                            line.width() <= w,
+                            "W={w} expanded={expanded} ligne {i} dépasse ({} > {w}) : {line:?}",
+                            line.width()
+                        );
+                    }
+                }
+            }
+
+            // Repli / dépli de la consigne (> 8 lignes).
+            let collapsed = render_agent_entries(&entries[..1], AgentState::Running, 80, false);
+            let collapsed_txt: Vec<String> = collapsed.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+            assert!(collapsed_txt.iter().any(|l| l.contains("… (3 lignes de plus · e : tout afficher)")));
+            assert!(!collapsed_txt.iter().any(|l| l.contains("Ligne 11")));
+
+            let expanded = render_agent_entries(&entries[..1], AgentState::Running, 80, true);
+            let expanded_txt: Vec<String> = expanded.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+            assert!(expanded_txt.iter().any(|l| l.contains("Ligne 11")));
+            assert!(expanded_txt.iter().any(|l| l.contains("e : replier")));
+
+            // Consigne de 8 lignes ou moins : pas de ligne grisée.
+            let short_prompt = LogEntry { kind: EntryKind::Prompt, text: (1..=8).map(|i| format!("L{i}")).collect::<Vec<_>>().join("\n") };
+            let short_lines = render_agent_entries(&[short_prompt], AgentState::Running, 80, false);
+            let short_txt: String = short_lines.iter().flat_map(|l| l.spans.iter().map(|s| s.content.as_ref())).collect();
+            assert!(!short_txt.contains("tout afficher"));
+            assert!(!short_txt.contains("replier"));
+        });
+    }
+
+    #[test]
+    fn agent_cache_incremental_and_anchor_preserved_on_resize() {
+        i18n::with_lang(i18n::Lang::Fr, || {
+            let mut entries: Vec<LogEntry> = (0..4_000)
+                .map(|i| LogEntry { kind: EntryKind::Plain, text: format!("Entrée numéro {i} avec du texte assez long") })
+                .collect();
+            let mut cache = AgentRenderCache::default();
+            let mut scroll = 0usize;
+            cache.sync(&entries, AgentState::Running, 80, false, &mut scroll, true, 20);
+            assert_eq!(cache.rendered_entries, 4_000);
+            assert_eq!(cache.entry_offsets.len(), 4_000);
+
+            // Ajout d'une nouvelle entrée : seule cette entrée est rendue (pas les 4 000 autres).
+            let extra = LogEntry { kind: EntryKind::Text, text: "Nouvelle réponse".into() };
+            entries.push(extra.clone());
+            cache.append_entry(&extra, AgentState::Running);
+            assert_eq!(cache.rendered_entries, 4_001);
+            assert_eq!(cache.entry_offsets.len(), 4_001);
+
+            // Changement de largeur hors suivi du bas : l'entrée en haut d'écran reste la même.
+            let target_entry = 1_500usize;
+            scroll = cache.entry_offsets[target_entry];
+            cache.sync(&entries, AgentState::Running, 20, false, &mut scroll, false, 20);
+            assert_eq!(cache.top_entry_at(scroll), target_entry);
+            assert_eq!(scroll, cache.entry_offsets[target_entry]);
+        });
     }
 
     #[test]

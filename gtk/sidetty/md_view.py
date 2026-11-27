@@ -82,9 +82,92 @@ def _inline_tags(item: dict) -> list[str]:
     return tags
 
 
-def render_markdown_to_buffer(buf: Gtk.TextBuffer, blocks: list[dict]) -> None:
-    """Remplit `buf` avec le rendu Markdown du modèle commun (tags supposés déjà créés)."""
-    buf.set_text("")
+def install_markdown_tags(buf: Gtk.TextBuffer) -> None:
+    """Crée sur `buf` les balises de mise en forme utilisées par le rendu Markdown."""
+    table = buf.get_tag_table()
+    specs = {
+        "h1": {"weight": Pango.Weight.BOLD, "scale": 1.6, "pixels-above-lines": 4, "pixels-below-lines": 4},
+        "h2": {"weight": Pango.Weight.BOLD, "scale": 1.35, "pixels-above-lines": 4, "pixels-below-lines": 2},
+        "h3": {"weight": Pango.Weight.BOLD, "scale": 1.15, "pixels-above-lines": 2},
+        "h4": {"weight": Pango.Weight.BOLD, "scale": 1.0},
+        "h5": {"weight": Pango.Weight.BOLD, "scale": 1.0},
+        "h6": {"weight": Pango.Weight.BOLD, "scale": 1.0},
+        "bold": {"weight": Pango.Weight.BOLD},
+        "italic": {"style": Pango.Style.ITALIC},
+        "strike": {"strikethrough": True},
+        "mono": {"family": "monospace"},
+        "inline-code": {"family": "monospace"},
+        "code-block": {"family": "monospace", "left-margin": 8, "right-margin": 8},
+        "table-line": {"family": "monospace", "wrap-mode": Gtk.WrapMode.NONE},
+        "link": {"underline": Pango.Underline.SINGLE},
+        "accent": {},
+        "dim": {},
+        "quote-bar": {},
+        "quote-text": {},
+        "check-done": {},
+        "rule-line": {"size-points": 2, "pixels-above-lines": 6, "pixels-below-lines": 6},
+        "error": {},
+    }
+    for name, props in specs.items():
+        if table.lookup(name) is not None:
+            continue
+        tag = Gtk.TextTag(name=name)
+        for key, value in props.items():
+            tag.set_property(key, value)
+        table.add(tag)
+
+
+def apply_markdown_theme(buf: Gtk.TextBuffer, dark: bool) -> None:
+    """Adapte les couleurs des balises Markdown de `buf` au thème clair ou sombre actif."""
+    table = buf.get_tag_table()
+    if dark:
+        accent = "#62a0ea"
+        dim = "#9a9996"
+        quote = "#c0bfbc"
+        code_fg = "#f8e45c"
+        inline_bg = "rgba(255,255,255,0.10)"
+        block_bg = "rgba(255,255,255,0.06)"
+        rule_bg = "rgba(255,255,255,0.22)"
+        green = "#57e389"
+        red = "#f66151"
+    else:
+        accent = "#1c71d8"
+        dim = "#5e5c64"
+        quote = "#4a4850"
+        code_fg = "#986a44"
+        inline_bg = "rgba(0,0,0,0.07)"
+        block_bg = "rgba(0,0,0,0.05)"
+        rule_bg = "rgba(0,0,0,0.20)"
+        green = "#26a269"
+        red = "#c01c28"
+
+    updates = {
+        "h1": {"foreground": accent},
+        "h2": {"foreground": accent},
+        "h3": {"foreground": accent},
+        "link": {"foreground": accent},
+        "accent": {"foreground": accent},
+        "dim": {"foreground": dim},
+        "quote-bar": {"foreground": accent},
+        "quote-text": {"foreground": quote},
+        "inline-code": {"foreground": code_fg, "background": inline_bg},
+        "code-block": {"paragraph-background": block_bg},
+        "rule-line": {"paragraph-background": rule_bg},
+        "check-done": {"foreground": green},
+        "error": {"foreground": red},
+    }
+    for name, props in updates.items():
+        tag = table.lookup(name)
+        if tag is not None:
+            for key, value in props.items():
+                tag.set_property(key, value)
+
+
+def render_markdown_to_buffer(buf: Gtk.TextBuffer, blocks: list[dict], *, append: bool = False) -> None:
+    """Remplit (ou complète si `append=True`) `buf` avec le rendu Markdown du modèle commun."""
+    if not append:
+        buf.set_text("")
+    start_offset = buf.get_end_iter().get_offset()
 
     def insert_styled(text: str, tags: list[str]) -> None:
         if not text:
@@ -367,9 +450,9 @@ def render_markdown_to_buffer(buf: Gtk.TextBuffer, blocks: list[dict]) -> None:
                         buf.apply_tag_by_name(t, s_it, buf.get_end_iter())
 
     emit_blocks(blocks)
-    # Retire le dernier saut de ligne de fin de document pour ne pas laisser de ligne vide.
+    # Retire le dernier saut de ligne ajouté par ce rendu pour ne pas laisser de ligne vide.
     end = buf.get_end_iter()
-    if end.get_offset() > 0:
+    if end.get_offset() > start_offset:
         prev = buf.get_iter_at_offset(end.get_offset() - 1)
         if buf.get_text(prev, end, False) == "\n":
             buf.delete(prev, end)
@@ -443,80 +526,11 @@ class PreviewPanel(Gtk.Box):
         GLib.timeout_add_seconds(RELOAD_INTERVAL_SECS, self._on_reload_tick)
 
     def _install_tags(self) -> None:
-        table = self.buffer.get_tag_table()
-        specs = {
-            "h1": {"weight": Pango.Weight.BOLD, "scale": 1.6, "pixels-above-lines": 4, "pixels-below-lines": 4},
-            "h2": {"weight": Pango.Weight.BOLD, "scale": 1.35, "pixels-above-lines": 4, "pixels-below-lines": 2},
-            "h3": {"weight": Pango.Weight.BOLD, "scale": 1.15, "pixels-above-lines": 2},
-            "h4": {"weight": Pango.Weight.BOLD, "scale": 1.0},
-            "h5": {"weight": Pango.Weight.BOLD, "scale": 1.0},
-            "h6": {"weight": Pango.Weight.BOLD, "scale": 1.0},
-            "bold": {"weight": Pango.Weight.BOLD},
-            "italic": {"style": Pango.Style.ITALIC},
-            "strike": {"strikethrough": True},
-            "mono": {"family": "monospace"},
-            "inline-code": {"family": "monospace"},
-            "code-block": {"family": "monospace", "left-margin": 8, "right-margin": 8},
-            "table-line": {"family": "monospace", "wrap-mode": Gtk.WrapMode.NONE},
-            "link": {"underline": Pango.Underline.SINGLE},
-            "accent": {},
-            "dim": {},
-            "quote-bar": {},
-            "quote-text": {},
-            "check-done": {},
-            "rule-line": {"size-points": 2, "pixels-above-lines": 6, "pixels-below-lines": 6},
-            "error": {},
-        }
-        for name, props in specs.items():
-            tag = Gtk.TextTag(name=name)
-            for key, value in props.items():
-                tag.set_property(key, value)
-            table.add(tag)
+        install_markdown_tags(self.buffer)
 
     def apply_theme(self, dark: bool) -> None:
         """Adapte les couleurs des tags au thème clair ou sombre actif."""
-        table = self.buffer.get_tag_table()
-        if dark:
-            accent = "#62a0ea"
-            dim = "#9a9996"
-            quote = "#c0bfbc"
-            code_fg = "#f8e45c"
-            inline_bg = "rgba(255,255,255,0.10)"
-            block_bg = "rgba(255,255,255,0.06)"
-            rule_bg = "rgba(255,255,255,0.22)"
-            green = "#57e389"
-            red = "#f66151"
-        else:
-            accent = "#1c71d8"
-            dim = "#5e5c64"
-            quote = "#4a4850"
-            code_fg = "#986a44"
-            inline_bg = "rgba(0,0,0,0.07)"
-            block_bg = "rgba(0,0,0,0.05)"
-            rule_bg = "rgba(0,0,0,0.20)"
-            green = "#26a269"
-            red = "#c01c28"
-
-        updates = {
-            "h1": {"foreground": accent},
-            "h2": {"foreground": accent},
-            "h3": {"foreground": accent},
-            "link": {"foreground": accent},
-            "accent": {"foreground": accent},
-            "dim": {"foreground": dim},
-            "quote-bar": {"foreground": accent},
-            "quote-text": {"foreground": quote},
-            "inline-code": {"foreground": code_fg, "background": inline_bg},
-            "code-block": {"paragraph-background": block_bg},
-            "rule-line": {"paragraph-background": rule_bg},
-            "check-done": {"foreground": green},
-            "error": {"foreground": red},
-        }
-        for name, props in updates.items():
-            tag = table.lookup(name)
-            if tag is not None:
-                for key, value in props.items():
-                    tag.set_property(key, value)
+        apply_markdown_theme(self.buffer, dark)
 
     # -- gestion par projet -------------------------------------------------- #
 

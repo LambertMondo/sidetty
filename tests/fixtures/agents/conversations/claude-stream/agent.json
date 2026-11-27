@@ -1,0 +1,22 @@
+{
+  "protocol": 1,
+  "id": "20261127T201500Z-c1a0d0",
+  "name": "Résumé du README",
+  "tool": "claude",
+  "project": "{ROOT}/proj",
+  "cwd": "{ROOT}/proj",
+  "command": [
+    "claude",
+    "-p",
+    "Résume le README en trois points.\nSois bref.",
+    "--output-format",
+    "stream-json",
+    "--verbose"
+  ],
+  "started_at": "2026-11-27T20:15:00Z",
+  "state": "succeeded",
+  "ended_at": "2026-11-27T20:15:40Z",
+  "exit_code": 0,
+  "log": "output.log",
+  "log_format": "text"
+}

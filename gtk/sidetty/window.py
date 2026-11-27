@@ -705,11 +705,13 @@ class SidettyWindow(Adw.ApplicationWindow):
 
     def _on_theme_changed(self, *_args):
         colors = self.terminal_colors()
+        dark = self.is_dark()
         for view in self.views.values():
             for terminal in view.terminals():
                 terminal.apply_theme(colors)
+            view.apply_theme(dark)
         self.git_panel.graph.list.queue_draw()
-        self.preview_panel.apply_theme(self.is_dark())
+        self.preview_panel.apply_theme(dark)
 
     def _focus_git_panel(self):
         if not self.sidebar_button.get_active():

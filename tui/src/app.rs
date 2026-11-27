@@ -15,7 +15,7 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
-use crate::agents::{self, Agent, InstructionTarget, LogLine, LogTailer};
+use crate::agents::{self, Agent, InstructionTarget, LogEntry, LogTailer};
 use crate::config::Settings;
 use crate::files::{self, DirEntryItem, DirListing, FileStamp, MdFile, PreviewData};
 use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
@@ -42,8 +42,6 @@ const FILES_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const VIEWER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Cadence de redessin pendant qu'un agent tourne (indicateur animé, durées) : pas 60 images/s.
 const AGENTS_ANIM: Duration = Duration::from_millis(250);
-/// Lignes gardées par onglet d'agent : les plus anciennes sont retirées au-delà.
-const AGENT_TAB_MAX_LINES: usize = 20_000;
 
 pub enum AppEvent {
     Input(Event),
@@ -152,9 +150,10 @@ pub enum AgentsMsg {
     LogChunk {
         project: PathBuf,
         key: String,
-        lines: Vec<LogLine>,
+        reset: bool,
+        entries: Vec<LogEntry>,
         tailer: LogTailer,
-        end_line: Option<LogLine>,
+        end_entry: Option<LogEntry>,
     },
 }
 
@@ -191,7 +190,9 @@ pub enum Tab {
     Agent {
         key: String,
         agent: Agent,
-        lines: Vec<LogLine>,
+        entries: Vec<LogEntry>,
+        cache: ui::AgentRenderCache,
+        prompts_expanded: bool,
         scroll: usize,
         follow: bool,
         tailer: LogTailer,
@@ -1515,11 +1516,13 @@ impl App {
                 }
             }
             None => {
-                let tailer = LogTailer::new(agent.log_path.clone(), agent.log_format);
+                let tailer = LogTailer::new(&agent);
                 self.projects[index].tabs.push(Tab::Agent {
                     key: key.clone(),
                     agent,
-                    lines: Vec::new(),
+                    entries: Vec::new(),
+                    cache: ui::AgentRenderCache::default(),
+                    prompts_expanded: false,
                     scroll: 0,
                     follow: true,
                     tailer,
@@ -1559,14 +1562,15 @@ impl App {
         let key = key.to_string();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let lines = tailer_clone.read_next(eof_flush);
-            let end_line = if need_end { agents::end_line(&agent_clone, util::now_secs()) } else { None };
+            let chunk = tailer_clone.read_next(eof_flush);
+            let end_entry = if need_end { agents::end_line(&agent_clone, util::now_secs()) } else { None };
             let _ = tx.send(AppEvent::Agents(AgentsMsg::LogChunk {
                 project,
                 key,
-                lines,
+                reset: chunk.reset,
+                entries: chunk.entries,
                 tailer: tailer_clone,
-                end_line,
+                end_entry,
             }));
         });
     }
@@ -1636,31 +1640,74 @@ impl App {
                     self.dirty = true;
                 }
             }
-            AgentsMsg::LogChunk { project, key, lines, tailer, end_line } => {
+            AgentsMsg::LogChunk { project, key, reset, entries, tailer, end_entry } => {
                 let Some(index) = self.project_index(&project) else { return };
                 let height = self.hit.agent_log_area.map(|r| r.height as usize).unwrap_or(20);
                 for tab in &mut self.projects[index].tabs {
-                    if let Tab::Agent { key: k, lines: buf, scroll, follow, tailer: cur, inflight, end_appended, .. } = tab {
+                    if let Tab::Agent {
+                        key: k,
+                        agent,
+                        entries: buf,
+                        cache,
+                        prompts_expanded,
+                        scroll,
+                        follow,
+                        tailer: cur,
+                        inflight,
+                        end_appended,
+                        ..
+                    } = tab
+                    {
                         if *k == key {
                             *inflight = false;
+                            let model_changed = cur.detected_model != tailer.detected_model;
                             *cur = tailer;
-                            let had_new = !lines.is_empty() || (end_line.is_some() && !*end_appended);
-                            buf.extend(lines);
-                            if let Some(end) = end_line {
+                            if reset {
+                                buf.clear();
+                                cache.clear();
+                                *end_appended = false;
+                                *scroll = 0;
+                            }
+                            let start_idx = buf.len();
+                            let had_new = !entries.is_empty() || (end_entry.is_some() && !*end_appended);
+                            buf.extend(entries);
+                            if let Some(end) = end_entry {
                                 if !*end_appended {
                                     buf.push(end);
                                     *end_appended = true;
                                 }
                             }
-                            if buf.len() > AGENT_TAB_MAX_LINES {
-                                let excess = buf.len() - AGENT_TAB_MAX_LINES;
-                                buf.drain(..excess);
-                                *scroll = scroll.saturating_sub(excess);
+                            let removed = agents::prune_entries(buf);
+                            if removed > 0 {
+                                let w = cache.width;
+                                if w > 0 {
+                                    let anchor = if !*follow {
+                                        Some(cache.top_entry_at(*scroll).saturating_sub(removed))
+                                    } else {
+                                        None
+                                    };
+                                    cache.rebuild(buf, agent.state, w, *prompts_expanded);
+                                    let max = cache.lines.len().saturating_sub(height);
+                                    if *follow {
+                                        *scroll = max;
+                                    } else if let Some(a) = anchor {
+                                        *scroll = cache.entry_offsets.get(a).copied().unwrap_or(0).min(max);
+                                    }
+                                }
+                            } else if cache.width > 0 && had_new {
+                                if cache.entry_offsets.len() == start_idx {
+                                    for entry in &buf[start_idx..] {
+                                        cache.append_entry(entry, agent.state);
+                                    }
+                                } else {
+                                    let w = cache.width;
+                                    cache.rebuild(buf, agent.state, w, *prompts_expanded);
+                                }
                             }
-                            if *follow {
-                                *scroll = buf.len().saturating_sub(height);
+                            if *follow && cache.width > 0 {
+                                *scroll = cache.lines.len().saturating_sub(height);
                             }
-                            if had_new {
+                            if reset || had_new || model_changed {
                                 self.dirty = true;
                             }
                             break;
@@ -2767,8 +2814,12 @@ impl App {
     fn handle_agent_tab_key(&mut self, key: KeyEvent) {
         let height = self.hit.agent_log_area.map(|r| r.height as usize).unwrap_or(20);
         let Some(project) = self.project_mut() else { return };
-        let Some(Tab::Agent { lines, scroll, follow, .. }) = project.tabs.get_mut(project.active_tab) else { return };
-        let max = lines.len().saturating_sub(height);
+        let Some(Tab::Agent { agent, entries, cache, prompts_expanded, scroll, follow, .. }) =
+            project.tabs.get_mut(project.active_tab)
+        else {
+            return;
+        };
+        let max = cache.lines.len().saturating_sub(height);
         if *follow {
             *scroll = max;
         }
@@ -2796,6 +2847,13 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => {
                 *scroll = max;
                 *follow = true;
+            }
+            KeyCode::Char('e') => {
+                *prompts_expanded = !*prompts_expanded;
+                if cache.width > 0 {
+                    let w = cache.width;
+                    cache.sync(entries, agent.state, w, *prompts_expanded, scroll, *follow, height);
+                }
             }
             KeyCode::Esc | KeyCode::Char('q') => self.close_doc_tab(),
             _ => {}
@@ -3596,8 +3654,8 @@ impl App {
                 } else if self.hit.agent_log_area.is_some_and(|r| inside(&r)) {
                     let height = self.hit.agent_log_area.map(|r| r.height as usize).unwrap_or(20);
                     if let Some(project) = self.project_mut() {
-                        if let Some(Tab::Agent { lines, scroll, follow, .. }) = project.tabs.get_mut(project.active_tab) {
-                            let max = lines.len().saturating_sub(height);
+                        if let Some(Tab::Agent { cache, scroll, follow, .. }) = project.tabs.get_mut(project.active_tab) {
+                            let max = cache.lines.len().saturating_sub(height);
                             if *follow {
                                 *scroll = max;
                             }
