@@ -735,8 +735,8 @@ Respecte la langue et les conventions (préfixes feat:/fix:, portée, etc.) des 
 du dépôt listés ci-dessous. Réponds uniquement avec le message, sans guillemets ni bloc de code.\n\n\
 Derniers commits du dépôt :\n";
 
-/// Génère un message de commit avec Claude Code (`claude -p`, modèle Haiku, sans outils).
-pub fn generate_commit_message(repo: &Repo) -> GitResult<String> {
+/// Génère un message de commit via la commande configurée ou Claude Code (`claude -p`).
+pub fn generate_commit_message(repo: &Repo, command: Option<&[String]>) -> GitResult<String> {
     let diff = repo.diff_for_message()?;
     if diff.trim().is_empty() {
         return Err("Aucune modification à décrire.".into());
@@ -749,11 +749,18 @@ pub fn generate_commit_message(repo: &Repo) -> GitResult<String> {
     for s in subjects {
         prompt.push_str(&format!("- {s}\n"));
     }
-    let mut cmd = Command::new("claude");
-    // `--tools` accepte plusieurs valeurs : il doit rester en dernier.
-    cmd.args(["-p", "--model", "haiku", "--no-session-persistence", "--system-prompt", &prompt, "--tools", ""])
-        .current_dir(&repo.root);
-    let out = run_command(cmd, Some(diff.as_bytes()), MESSAGE_TIMEOUT, "claude")?;
+    let out = if let Some(argv) = command.filter(|a| !a.is_empty()) {
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]).current_dir(&repo.root);
+        let payload = format!("{prompt}\n\n{diff}");
+        run_command(cmd, Some(payload.as_bytes()), MESSAGE_TIMEOUT, &argv[0])?
+    } else {
+        let mut cmd = Command::new("claude");
+        // `--tools` accepte plusieurs valeurs : il doit rester en dernier.
+        cmd.args(["-p", "--model", "haiku", "--no-session-persistence", "--system-prompt", &prompt, "--tools", ""])
+            .current_dir(&repo.root);
+        run_command(cmd, Some(diff.as_bytes()), MESSAGE_TIMEOUT, "claude")?
+    };
     if out.code != 0 {
         let err = text(if out.stderr.is_empty() { &out.stdout } else { &out.stderr });
         return Err(if err.trim().is_empty() { "La génération a échoué.".into() } else { err.trim().to_string() });

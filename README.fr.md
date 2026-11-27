@@ -172,16 +172,21 @@ Dans le panneau git (Alt+Maj+G, Échap pour revenir au terminal) :
 
 ## Réglages
 
-Facultatif : `~/.config/sidetty/config.toml`
+Facultatif : `~/.config/sidetty/config.toml` (partagé par les deux versions ;
+`font` et `theme` ne valent que pour l'application de bureau, tandis que
+`scrollback`, `shell`, `poll_interval` et `commit_message_command` valent pour
+les deux) :
 
 ```toml
-font = "JetBrains Mono 12"     # application de bureau ; défaut : police à chasse fixe du système
-scrollback = 10000
-shell = "/usr/bin/zsh"         # défaut : ton shell de connexion
-theme = "system"               # application de bureau : "system", "dark" ou "light"
-poll_interval = 3              # secondes entre deux sondages git quand la fenêtre a le focus
-# Commande qui reçoit consigne + diff sur stdin et renvoie un message de commit :
+font = "JetBrains Mono 12"     # application de bureau seulement ; défaut : police à chasse fixe du système
+scrollback = 10000             # les deux versions
+shell = "/usr/bin/zsh"         # les deux versions ; défaut : ton shell de connexion
+theme = "system"               # application de bureau seulement : "system", "dark" ou "light"
+poll_interval = 3              # les deux versions ; secondes entre deux sondages git avec le focus (min : 1)
+# Les deux versions : commande (chaîne ou tableau de chaînes) qui reçoit consigne + diff sur stdin
+# et renvoie un message de commit :
 # commit_message_command = "codex exec -"
+# commit_message_command = ["codex", "exec", "-"]
 ```
 
 Le thème choisi, les projets et la taille des panneaux sont mémorisés.

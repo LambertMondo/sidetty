@@ -167,16 +167,20 @@ In the git panel (Alt+Shift+G, Esc to go back to the terminal):
 
 ## Configuration
 
-Optional `~/.config/sidetty/config.toml`:
+Optional `~/.config/sidetty/config.toml` (shared by both flavours; `font` and
+`theme` apply to the desktop app only, while `scrollback`, `shell`,
+`poll_interval` and `commit_message_command` apply to both):
 
 ```toml
-font = "JetBrains Mono 12"     # desktop app; default: your system monospace font
-scrollback = 10000
-shell = "/usr/bin/zsh"         # default: your login shell
-theme = "system"               # desktop app: "system", "dark" or "light"
-poll_interval = 3              # seconds between two git polls while the window is focused
-# Command that receives instructions + diff on stdin and prints a commit message:
+font = "JetBrains Mono 12"     # desktop app only; default: your system monospace font
+scrollback = 10000             # both flavours
+shell = "/usr/bin/zsh"         # both flavours; default: your login shell
+theme = "system"               # desktop app only: "system", "dark" or "light"
+poll_interval = 3              # both flavours; seconds between two git polls while focused (min: 1)
+# Both flavours: command (string or list of strings) that receives instructions + diff on stdin
+# and prints a commit message:
 # commit_message_command = "codex exec -"
+# commit_message_command = ["codex", "exec", "-"]
 ```
 
 The chosen theme, the projects and the panel sizes are remembered.

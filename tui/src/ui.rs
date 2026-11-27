@@ -415,7 +415,7 @@ impl App {
         let button_style = if ready { Style::new().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD) } else { dim().add_modifier(Modifier::BOLD) };
         lines.push(Line::from(vec![
             Span::styled(format!(" {label} "), button_style),
-            Span::styled(if self.claude { "  g : message par Claude" } else { "" }, dim()),
+            Span::styled(if self.ai_available { "  g : message par Claude" } else { "" }, dim()),
         ]));
         if let Some(op) = &st.operation {
             let text = match op.as_str() {

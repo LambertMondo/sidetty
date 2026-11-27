@@ -2,6 +2,7 @@
 //! sans fenêtre graphique.
 
 mod app;
+mod config;
 mod git;
 mod graph;
 mod keys;

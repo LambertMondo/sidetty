@@ -79,6 +79,7 @@ tui/
     layout.rs   arbre de division (n panneaux redimensionnables par niveau)
     git.rs      appels à git et analyse de leurs sorties
     graph.rs    graphe des commits en caractères de dessin
+    config.rs   lit ~/.config/sidetty/config.toml
     themes.rs   lit ../themes/themes.toml (intégré au binaire)
     logo.rs     le logo dessiné dans les espaces vides
 ```

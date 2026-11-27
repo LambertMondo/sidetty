@@ -77,6 +77,7 @@ tui/
     layout.rs   split tree (n resizable panes per level)
     git.rs      calls to git and parsing of their output
     graph.rs    commit graph drawn with box characters
+    config.rs   reads ~/.config/sidetty/config.toml
     themes.rs   reads ../themes/themes.toml (built into the binary)
     logo.rs     the logo drawn in empty spaces
 ```

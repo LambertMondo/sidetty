@@ -126,10 +126,17 @@ pub struct Pane {
 }
 
 impl Pane {
-    pub fn spawn(id: PaneId, cwd: &Path, size: Size, tx: Sender<AppEvent>, shell: Option<String>) -> std::io::Result<Pane> {
+    pub fn spawn(
+        id: PaneId,
+        cwd: &Path,
+        size: Size,
+        tx: Sender<AppEvent>,
+        shell: Option<String>,
+        scrollback: usize,
+    ) -> std::io::Result<Pane> {
         let pending = Arc::new(AtomicBool::new(false));
         let listener = Listener { id, tx, pending: pending.clone() };
-        let config = Config { scrolling_history: 10_000, ..Config::default() };
+        let config = Config { scrolling_history: scrollback, ..Config::default() };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
 
         let mut env = HashMap::new();

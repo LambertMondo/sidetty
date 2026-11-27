@@ -15,6 +15,7 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
+use crate::config::{self, Settings};
 use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
 use crate::graph::{self, GraphRow};
 use crate::keys;
@@ -25,7 +26,6 @@ use crate::state::State;
 use crate::ui;
 use crate::util;
 
-const POLL_ACTIVE: Duration = Duration::from_secs(3);
 const POLL_OTHERS: Duration = Duration::from_secs(30);
 const QUIET_AFTER: Duration = Duration::from_secs(4);
 const GRAPH_PAGE: usize = 300;
@@ -404,7 +404,7 @@ pub struct App {
     pub all_branches: bool,
     pub busy: usize,
     pub ai_busy: bool,
-    pub claude: bool,
+    pub ai_available: bool,
     pub hit: HitMap,
     pub focused_window: bool,
     pub theme: Option<Theme>,
@@ -414,6 +414,7 @@ pub struct App {
     selecting: Option<PaneId>,
     /// Panneau (et bouton) qui reçoit le glisser en cours, quand son programme suit la souris.
     mouse_target: Option<(PaneId, u8)>,
+    settings: Settings,
     state: State,
     pub quit: bool,
     pub dirty: bool,
@@ -423,6 +424,8 @@ pub struct App {
 impl App {
     pub fn new(tx: Sender<AppEvent>, args: Vec<PathBuf>) -> App {
         let state = State::load();
+        let (settings, config_warning) = config::load();
+        let ai_available = settings.commit_message_command.is_some() || git::claude_available();
         let mut app = App {
             tx,
             projects: Vec::new(),
@@ -438,13 +441,13 @@ impl App {
             change_offset: 0,
             graph_offset: 0,
             modal: Modal::None,
-            toast: None,
+            toast: config_warning.map(|msg| (msg, true, Instant::now())),
             sidebar_visible: true,
             sidebar_width: state.sidebar_width.unwrap_or(42).clamp(24, 120),
             all_branches: state.graph_all_branches.unwrap_or(true),
             busy: 0,
             ai_busy: false,
-            claude: git::claude_available(),
+            ai_available,
             hit: HitMap::default(),
             focused_window: true,
             theme: state.theme.as_deref().and_then(themes::find),
@@ -453,6 +456,7 @@ impl App {
             clipboard: None,
             selecting: None,
             mouse_target: None,
+            settings,
             state: state.clone(),
             quit: false,
             dirty: true,
@@ -580,7 +584,7 @@ impl App {
     fn spawn_pane(&mut self, project: &Path, cwd: &Path, size: Size) -> Option<PaneId> {
         let id = self.next_pane;
         self.next_pane += 1;
-        match Pane::spawn(id, cwd, size, self.tx.clone(), None) {
+        match Pane::spawn(id, cwd, size, self.tx.clone(), self.settings.shell.clone(), self.settings.scrollback) {
             Ok(pane) => {
                 self.panes.insert(id, pane);
                 self.pane_project.insert(id, project.to_path_buf());
@@ -1106,18 +1110,19 @@ impl App {
     }
 
     fn generate_message(&mut self) {
-        if !self.claude {
+        if !self.ai_available {
             self.toast("Claude Code (commande claude) introuvable");
             return;
         }
         let Some(project) = self.project() else { return };
         let Some(repo) = project.repo.clone() else { return };
         let path = project.path.clone();
+        let command = self.settings.commit_message_command.clone();
         let tx = self.tx.clone();
         self.ai_busy = true;
         self.toast("Claude rédige le message…");
         thread::spawn(move || {
-            let result = git::generate_commit_message(&repo);
+            let result = git::generate_commit_message(&repo, command.as_deref());
             let _ = tx.send(AppEvent::Git(GitMsg::AiMessage { project: path, result }));
         });
     }
@@ -1351,7 +1356,7 @@ impl App {
         let now = Instant::now();
         if let Some(index) = self.active {
             let p = &self.projects[index];
-            if self.focused_window && p.refresh_due.is_none() && !p.inflight && now.duration_since(p.last_poll) >= POLL_ACTIVE {
+            if self.focused_window && p.refresh_due.is_none() && !p.inflight && now.duration_since(p.last_poll) >= self.settings.poll_interval {
                 self.request_refresh(index, Duration::ZERO, true);
             }
         }
@@ -1516,7 +1521,7 @@ impl App {
         v.push(e("Git : commit", "", Action::Commit));
         v.push(e("Git : commit et push", "", Action::CommitPush));
         v.push(e("Git : modifier le dernier commit (amend)", "", Action::Amend));
-        if self.claude {
+        if self.ai_available {
             v.push(e("Git : rédiger le message avec Claude", "", Action::Generate));
         }
         v.push(e("Git : synchroniser (pull puis push)", "", Action::Sync));
