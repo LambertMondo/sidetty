@@ -74,7 +74,14 @@ class GitController:
         def work():
             if not repo.is_repo:
                 repo.discover()
-            return repo.status() if repo.is_repo else None
+            if not repo.is_repo:
+                return None
+            try:
+                return repo.status()
+            except Exception:
+                # Dossier supprimé, dépôt cassé… : on réévalue la découverte dans le thread.
+                repo.discover()
+                raise
 
         started = time.monotonic()
 
@@ -83,9 +90,6 @@ class GitController:
             cost = time.monotonic() - started
             # Dépôt lent (des dizaines de milliers de fichiers) : on espace les sondages.
             project.next_auto_refresh = time.monotonic() + min(30.0, cost * 6)
-            if error is not None:
-                # Dossier supprimé, dépôt cassé… : on retente une découverte la fois suivante.
-                repo.discover()
             project.status = status
             self.window.on_status(project)
             if repo.is_repo and not was_repo and project is self.window.active:

@@ -253,8 +253,8 @@ class Repo:
         self.path = os.path.abspath(path)
         self.root = None
         self.git_dir = None
+        self.discovered = False
         self.lock = threading.Lock()  # sérialise les opérations qui écrivent
-        self.discover()
 
     @property
     def is_repo(self):
@@ -267,6 +267,7 @@ class Repo:
             self.root, self.git_dir = lines[0], lines[1]
         except (GitError, IndexError):
             self.root = self.git_dir = None
+        self.discovered = True
         return self.is_repo
 
     def git(self, *args, input=None, timeout=30, check=True):

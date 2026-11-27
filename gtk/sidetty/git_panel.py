@@ -205,7 +205,7 @@ class BranchPopover(Gtk.Popover):
         self.search.set_text("")
         self.search.grab_focus()
         project = self.panel.project
-        if project is None:
+        if project is None or not project.repo.is_repo:
             return
         repo = project.repo
 
@@ -312,6 +312,7 @@ class GitPanel(Gtk.Box):
 
         self.stack = Gtk.Stack(vexpand=True)
         self.stack.add_named(self._build_placeholder(), "none")
+        self.stack.add_named(self._build_loading(), "loading")
         self.stack.add_named(self._build_norepo(), "norepo")
         self.stack.add_named(self._build_repo(), "repo")
         self.append(self.stack)
@@ -342,6 +343,11 @@ class GitPanel(Gtk.Box):
 
     def _build_placeholder(self):
         label = Gtk.Label(label="Aucun projet ouvert", vexpand=True)
+        label.add_css_class("dim-label")
+        return label
+
+    def _build_loading(self):
+        label = Gtk.Label(label="Lecture du dépôt…", vexpand=True)
         label.add_css_class("dim-label")
         return label
 
@@ -498,6 +504,9 @@ class GitPanel(Gtk.Box):
     def update_status(self):
         project = self.project
         if project is None:
+            return
+        if not project.repo.discovered:
+            self.stack.set_visible_child_name("loading")
             return
         if not project.repo.is_repo:
             self.stack.set_visible_child_name("norepo")
@@ -786,7 +795,7 @@ class GitPanel(Gtk.Box):
 
     def generate_message(self):
         project = self.project
-        if project is None:
+        if project is None or not project.repo.is_repo:
             return
         repo = project.repo
         command = self.window.settings.get("commit_message_command")

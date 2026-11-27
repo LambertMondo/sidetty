@@ -72,6 +72,7 @@ pub struct Project {
     pub path: PathBuf,
     pub name: String,
     pub repo: Option<Repo>,
+    pub discovered: bool,
     pub status: Option<Status>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
@@ -97,7 +98,8 @@ impl Project {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         let now = Instant::now();
         Project {
-            repo: Repo::discover(&path),
+            repo: None,
+            discovered: false,
             path,
             name,
             status: None,
@@ -934,7 +936,11 @@ impl App {
     {
         let Some(project) = self.project() else { return };
         let Some(repo) = project.repo.clone() else {
-            self.toast("Ce dossier n'est pas un dépôt git");
+            if project.discovered {
+                self.toast("Ce dossier n'est pas un dépôt git");
+            } else {
+                self.toast("Lecture du dépôt…");
+            }
             return;
         };
         let path = project.path.clone();
@@ -1130,11 +1136,16 @@ impl App {
     }
 
     fn open_message(&mut self, amend: bool) {
-        let draft = self.project().map(|p| p.draft.clone()).unwrap_or_default();
-        if self.project().and_then(|p| p.repo.as_ref()).is_none() {
-            self.toast("Ce dossier n'est pas un dépôt git");
+        let Some(project) = self.project() else { return };
+        if project.repo.is_none() {
+            if project.discovered {
+                self.toast("Ce dossier n'est pas un dépôt git");
+            } else {
+                self.toast("Lecture du dépôt…");
+            }
             return;
         }
+        let draft = project.draft.clone();
         self.modal = Modal::Message { input: TextInput::new(&draft), amend };
         self.dirty = true;
     }
@@ -1226,6 +1237,7 @@ impl App {
                 let Some(index) = self.project_index(&project) else { return };
                 let p = &mut self.projects[index];
                 p.inflight = false;
+                p.discovered = true;
                 p.repo = repo;
                 p.next_auto = Instant::now() + (cost * 6).min(Duration::from_secs(30));
                 match status {
@@ -1278,9 +1290,6 @@ impl App {
                     Err(e) => self.error(&format!("{desc} : échec"), &e),
                 }
                 if let Some(i) = index {
-                    if self.projects[i].repo.is_none() {
-                        self.projects[i].repo = Repo::discover(&project);
-                    }
                     self.request_refresh(i, Duration::ZERO, false);
                 }
             }
@@ -1728,7 +1737,7 @@ impl App {
                 return;
             }
             KeyCode::Char('i') => {
-                if self.project().is_some_and(|p| p.repo.is_none()) {
+                if self.project().is_some_and(|p| p.discovered && p.repo.is_none()) {
                     self.init_repo();
                 }
                 return;

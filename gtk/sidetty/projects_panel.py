@@ -50,7 +50,9 @@ class ProjectRow(Gtk.ListBoxRow):
     def refresh(self):
         project = self.project
         st = project.status
-        if not project.repo.is_repo:
+        if not project.repo.discovered:
+            self.sub.set_label("…")
+        elif not project.repo.is_repo:
             self.sub.set_label("pas de dépôt git")
         elif st is None:
             self.sub.set_label("…")

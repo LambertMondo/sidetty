@@ -321,9 +321,10 @@ impl App {
             };
             let name_style = if is_active { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
             let mut right = Vec::new();
-            match (&p.repo, &p.status) {
-                (None, _) => right.push(Span::styled("sans git", dim())),
-                (_, Some(st)) => {
+            match (p.discovered, &p.repo, &p.status) {
+                (false, _, _) => right.push(Span::styled("…", dim())),
+                (true, None, _) => right.push(Span::styled("sans git", dim())),
+                (_, _, Some(st)) => {
                     let branch = st.branch.clone().unwrap_or_else(|| "détachée".into());
                     right.push(Span::styled(fit(&branch, 14), dim()));
                     let total = st.total();
@@ -355,6 +356,11 @@ impl App {
             b = b.title(Line::from(Span::styled(" ⟳ ", Style::new().fg(Color::Yellow))).right_aligned());
         }
         let inner = b.inner(area);
+        if !project.discovered {
+            f.render_widget(b.title(Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD))), area);
+            f.render_widget(Paragraph::new(Span::styled("Lecture du dépôt…", dim())), inner);
+            return;
+        }
         if project.repo.is_none() {
             f.render_widget(b.title(Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD))), area);
             let text = vec![
