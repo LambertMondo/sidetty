@@ -1,0 +1,760 @@
+"""Fenêtre principale : barre latérale (projets + git) et terminaux du projet actif."""
+
+import os
+import time
+
+from gi.repository import Adw, Gio, GLib, GObject, Gtk
+
+from .git_panel import GitPanel
+from .gitrepo import Repo
+from .project_view import ProjectView
+from . import themes as theme_store
+from .logo import LogoArea
+from .palette import CommandPalette
+from .projects_panel import ProjectsPanel
+from .util import run_async, shorten_home
+
+ZOOM_STEPS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0]
+ACTIVITY_QUIET_SECONDS = 4
+OTHER_PROJECTS_POLL_SECONDS = 30
+
+
+class Project:
+    def __init__(self, path):
+        self.path = path
+        self.name = os.path.basename(path.rstrip(os.sep)) or path
+        self.repo = Repo(path)
+        self.status = None
+        self.activity = None  # None | running | done | bell
+        self.last_output = 0.0
+        self.draft = ""
+        self.graph_key = None
+        self.next_auto_refresh = 0.0
+
+
+class GitController:
+    """Rafraîchit l'état git des projets sans jamais bloquer l'interface.
+
+    Déclencheurs : modifications dans .git (index, HEAD, refs), activité dans un
+    terminal du projet (Claude qui édite des fichiers, une commande git…), et un
+    sondage léger tant que la fenêtre a le focus.
+    """
+
+    def __init__(self, window):
+        self.window = window
+        self.timers = {}
+        self.inflight = set()
+        self.again = set()
+        self.monitors = []
+        interval = max(1, int(window.settings.get("poll_interval") or 3))
+        GLib.timeout_add_seconds(interval, self._poll_active)
+        GLib.timeout_add_seconds(OTHER_PROJECTS_POLL_SECONDS, self._poll_others)
+
+    def request(self, project, delay_ms=150, auto=False):
+        """Demande un rafraîchissement. `auto` (sondage, activité, fichiers) respecte
+        un délai minimal proportionnel au coût du dernier `git status` du projet."""
+        if project is None or project.path in self.timers:
+            return
+        if auto:
+            wait_ms = int((project.next_auto_refresh - time.monotonic()) * 1000)
+            delay_ms = max(delay_ms, wait_ms)
+        self.timers[project.path] = GLib.timeout_add(max(0, delay_ms), self._fire, project)
+
+    def _fire(self, project):
+        self.timers.pop(project.path, None)
+        if project not in self.window.projects:
+            return False
+        if project.path in self.inflight:
+            self.again.add(project.path)
+            return False
+        self.inflight.add(project.path)
+        repo = project.repo
+        was_repo = repo.is_repo
+
+        def work():
+            if not repo.is_repo:
+                repo.discover()
+            return repo.status() if repo.is_repo else None
+
+        started = time.monotonic()
+
+        def done(status, error):
+            self.inflight.discard(project.path)
+            cost = time.monotonic() - started
+            # Dépôt lent (des dizaines de milliers de fichiers) : on espace les sondages.
+            project.next_auto_refresh = time.monotonic() + min(30.0, cost * 6)
+            if error is not None:
+                # Dossier supprimé, dépôt cassé… : on retente une découverte la fois suivante.
+                repo.discover()
+            project.status = status
+            self.window.on_status(project)
+            if repo.is_repo and not was_repo and project is self.window.active:
+                self.watch(project)
+            if project.path in self.again:
+                self.again.discard(project.path)
+                self.request(project, 100)
+
+        run_async(work, done)
+        return False
+
+    def watch(self, project):
+        for monitor in self.monitors:
+            monitor.cancel()
+        self.monitors = []
+        git_dir = project.repo.git_dir
+        if not git_dir:
+            return
+        for sub in ("", "refs/heads"):
+            directory = Gio.File.new_for_path(os.path.join(git_dir, sub))
+            try:
+                monitor = directory.monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
+            except GLib.Error:
+                continue
+            monitor.connect("changed", lambda *_args, p=project: self.request(p, 300, auto=True))
+            self.monitors.append(monitor)
+
+    def _poll_active(self):
+        window = self.window
+        if window.is_active() and window.active is not None:
+            self.request(window.active, 0, auto=True)
+        return True
+
+    def _poll_others(self):
+        window = self.window
+        if window.is_active():
+            for project in window.projects:
+                if project is not window.active:
+                    self.request(project, 0, auto=True)
+        return True
+
+
+class SidettyWindow(Adw.ApplicationWindow):
+    __gtype_name__ = "SidettyWindow"
+
+    def __init__(self, app):
+        super().__init__(application=app, title="Sidetty")
+        self.app = app
+        self.settings = app.settings
+        self.state = app.state
+        self.projects = []
+        self.views = {}
+        self.active = None
+        self.zoom = float(self.state.get("zoom", 1.0))
+        self.themes = theme_store.load()
+        self.theme_id = self.state.get("terminal_theme", "system")
+        if self.theme_id != "system" and self.theme_id not in self.themes:
+            self.theme_id = "system"
+        self._closing = False
+
+        width, height = self.state.get("window_size", [1300, 820])
+        self.set_default_size(width, height)
+        if self.state.get("maximized"):
+            self.maximize()
+        self.set_icon_name(app.get_application_id())
+
+        self._build_ui()
+        self._install_actions()
+        self.apply_color_scheme()
+        self.git_ctl = GitController(self)
+        self.connect("close-request", self._on_close_request)
+        self.connect("notify::is-active", self._on_active_changed)
+        Adw.StyleManager.get_default().connect("notify::dark", self._on_theme_changed)
+        GLib.timeout_add_seconds(1, self._tick_activity)
+
+        for path in self.state.get("projects", []):
+            if os.path.isdir(path):
+                self.add_project(path, activate=False, save=False)
+        last = self.state.get("active_project")
+        target = next((p for p in self.projects if p.path == last), None) or (self.projects[0] if self.projects else None)
+        if not self.projects:
+            cwd = os.getcwd()
+            if os.path.isdir(cwd) and cwd != os.path.expanduser("~"):
+                target = self.add_project(cwd, activate=False)
+        if target is not None:
+            self.activate_project(target)
+        else:
+            self.main_stack.set_visible_child_name("__welcome__")
+            self.git_panel.set_project(None)
+
+    # -- interface ----------------------------------------------------------- #
+
+    def _build_ui(self):
+        header = Adw.HeaderBar()
+        self.sidebar_button = Gtk.ToggleButton(
+            icon_name="sidebar-show-symbolic", active=True, tooltip_text="Barre latérale (Alt+Maj+B)"
+        )
+        header.pack_start(self.sidebar_button)
+        self.title_widget = Adw.WindowTitle(title="Sidetty", subtitle="")
+        header.set_title_widget(self.title_widget)
+
+        menu = Gio.Menu()
+        terminals = Gio.Menu()
+        terminals.append("Nouveau terminal", "win.new-tab")
+        terminals.append("Diviser à droite", "win.split-right")
+        terminals.append("Diviser en bas", "win.split-down")
+        menu.append_section(None, terminals)
+        projects = Gio.Menu()
+        projects.append("Ajouter un projet…", "win.add-project")
+        projects.append("Ouvrir le dossier du projet", "win.open-folder")
+        menu.append_section(None, projects)
+        theme_menu = Gio.Menu()
+        theme_menu.append("Système (Adwaita clair ou sombre)", "win.theme::system")
+        for theme_id, theme in self.themes.items():
+            theme_menu.append(theme.get("name", theme_id), f"win.theme::{theme_id}")
+        view = Gio.Menu()
+        view.append("Commandes…", "win.palette")
+        view.append_submenu("Thème du terminal", theme_menu)
+        menu.append_section(None, view)
+        zoom = Gio.Menu()
+        zoom.append("Agrandir le texte", "win.zoom-in")
+        zoom.append("Réduire le texte", "win.zoom-out")
+        zoom.append("Taille normale", "win.zoom-reset")
+        menu.append_section(None, zoom)
+        about = Gio.Menu()
+        about.append("Raccourcis clavier", "win.shortcuts")
+        about.append("À propos de Sidetty", "win.about")
+        menu.append_section(None, about)
+        menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True, tooltip_text="Menu")
+        header.pack_end(menu_button)
+        for icon, action, tip in (
+            ("system-search-symbolic", "win.palette", "Commandes (Ctrl+Espace)"),
+            ("sidetty-split-down-symbolic", "win.split-down", "Diviser en bas (Alt+Maj+E)"),
+            ("sidetty-split-right-symbolic", "win.split-right", "Diviser à droite (Alt+Maj+D)"),
+            ("tab-new-symbolic", "win.new-tab", "Nouveau terminal (Alt+Maj+T)"),
+        ):
+            header.pack_end(Gtk.Button(icon_name=icon, action_name=action, tooltip_text=tip))
+
+        self.sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.sidebar.set_size_request(250, -1)
+        self.sidebar.add_css_class("sidetty-sidebar")
+        self.projects_panel = ProjectsPanel(self)
+        self.git_panel = GitPanel(self)
+        self.sidebar.append(self.projects_panel)
+        self.sidebar.append(Gtk.Separator())
+        self.sidebar.append(self.git_panel)
+        self.sidebar_button.bind_property(
+            "active", self.sidebar, "visible", GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE
+        )
+
+        welcome = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER)
+        welcome.append(LogoArea(size=84))
+        tagline = Gtk.Label(label="Le terminal au centre, git à côté.")
+        tagline.add_css_class("title-3")
+        hint = Gtk.Label(label="Ajoute un dossier de projet : ses terminaux s'ouvrent ici, son arbre git à gauche.")
+        hint.add_css_class("dim-label")
+        button = Gtk.Button(label="Ajouter un projet…", halign=Gtk.Align.CENTER, action_name="win.add-project")
+        button.add_css_class("pill")
+        button.add_css_class("suggested-action")
+        for widget in (tagline, hint, button):
+            welcome.append(widget)
+        self.main_stack = Gtk.Stack(hexpand=True, vexpand=True)
+        self.main_stack.add_named(welcome, "__welcome__")
+
+        self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+        self.paned.set_start_child(self.sidebar)
+        self.paned.set_end_child(self.main_stack)
+        self.paned.set_resize_start_child(False)
+        self.paned.set_shrink_start_child(False)
+        self.paned.set_shrink_end_child(False)
+        self.paned.set_position(int(self.state.get("sidebar_width", 340)))
+
+        self.toast_overlay = Adw.ToastOverlay()
+        self.toast_overlay.set_child(self.paned)
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(header)
+        toolbar.set_content(self.toast_overlay)
+        self.set_content(toolbar)
+
+    def _install_actions(self):
+        H, V = Gtk.Orientation.HORIZONTAL, Gtk.Orientation.VERTICAL
+        for name, callback in (
+            ("new-tab", lambda: self._with_view(lambda v: v.new_tab())),
+            ("split-right", lambda: self._with_view(lambda v: v.split(H))),
+            ("split-down", lambda: self._with_view(lambda v: v.split(V))),
+            ("close-pane", lambda: self._with_view(lambda v: v.close_current_pane())),
+            ("add-project", self.choose_project),
+            ("open-folder", self._open_folder),
+            ("toggle-sidebar", lambda: self.sidebar_button.set_active(not self.sidebar_button.get_active())),
+            ("focus-commit", self._focus_commit),
+            ("refresh-git", lambda: self.git_ctl.request(self.active, 0)),
+            ("zoom-in", lambda: self._zoom(1)),
+            ("zoom-out", lambda: self._zoom(-1)),
+            ("zoom-reset", lambda: self._zoom(0)),
+            ("next-project", lambda: self._cycle_project(1)),
+            ("prev-project", lambda: self._cycle_project(-1)),
+            ("focus-left", lambda: self._focus_direction(-1, 0)),
+            ("focus-right", lambda: self._focus_direction(1, 0)),
+            ("focus-up", lambda: self._focus_direction(0, -1)),
+            ("focus-down", lambda: self._focus_direction(0, 1)),
+            ("shortcuts", self._show_shortcuts),
+            ("about", self._show_about),
+            ("palette", self.show_palette),
+            ("theme-menu", self.show_theme_palette),
+            ("zoom-pane", lambda: self._with_view(lambda v: v.toggle_zoom())),
+            ("equalize", lambda: self._with_view(lambda v: v.equalize())),
+            ("next-tab", lambda: self._with_view(lambda v: v.tab_view.select_next_page())),
+            ("prev-tab", lambda: self._with_view(lambda v: v.tab_view.select_previous_page())),
+            ("git-panel", self._focus_git_panel),
+            ("sidebar-wider", lambda: self._adjust_sidebar(40)),
+            ("sidebar-narrower", lambda: self._adjust_sidebar(-40)),
+            ("graph-bigger", lambda: self.git_panel.adjust_graph(60)),
+            ("graph-smaller", lambda: self.git_panel.adjust_graph(-60)),
+        ):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _a, _p, cb=callback: cb())
+            self.add_action(action)
+        theme_action = Gio.SimpleAction.new_stateful("theme", GLib.VariantType.new("s"), GLib.Variant("s", self.theme_id))
+        theme_action.connect("activate", lambda _a, param: self.set_theme(param.get_string()))
+        self.add_action(theme_action)
+
+    # -- projets ------------------------------------------------------------- #
+
+    def add_project(self, path, activate=True, save=True):
+        path = os.path.realpath(path)
+        project = next((p for p in self.projects if p.path == path), None)
+        if project is None:
+            project = Project(path)
+            self.projects.append(project)
+            self.projects_panel.add(project)
+            self.git_ctl.request(project, 50)
+        if activate:
+            self.activate_project(project)
+        if save:
+            self.save_state()
+        return project
+
+    def activate_project(self, project):
+        if self.active is project:
+            self.projects_panel.select(project)
+            return
+        if self.active is not None and self.active.path in self.views:
+            self.views[self.active.path].set_active(False)
+        self.active = project
+        view = self.views.get(project.path)
+        if view is None:
+            view = ProjectView(self, project)
+            self.views[project.path] = view
+            self.main_stack.add_named(view, project.path)
+            view.new_tab(view.project_dir())
+        view.set_active(True)
+        self.main_stack.set_visible_child(view)
+        project.activity = None
+        self.projects_panel.update(project)
+        self.projects_panel.select(project)
+        self.git_panel.set_project(project)
+        self._update_title()
+        self.git_ctl.watch(project)
+        self.git_ctl.request(project, 0)
+        GLib.idle_add(view.focus_current)
+        self.save_state()
+
+    def remove_project(self, project):
+        view = self.views.get(project.path)
+        running = view.running_processes() if view else []
+
+        def do_remove():
+            if view is not None:
+                view.terminate_all()
+                self.main_stack.remove(view)
+                del self.views[project.path]
+            index = self.projects.index(project)
+            self.projects.remove(project)
+            self.projects_panel.remove(project)
+            if self.active is project:
+                self.active = None
+                if self.projects:
+                    self.activate_project(self.projects[min(index, len(self.projects) - 1)])
+                else:
+                    self.main_stack.set_visible_child_name("__welcome__")
+                    self.git_panel.set_project(None)
+                    self._update_title()
+            self.save_state()
+
+        if running:
+            self.confirm(
+                f"Retirer « {project.name} » ?",
+                f"Ses terminaux seront fermés. Toujours en cours : {', '.join(sorted(set(running)))}.",
+                "Retirer",
+                do_remove,
+            )
+        else:
+            do_remove()
+
+    def choose_project(self):
+        dialog = Gtk.FileDialog(title="Choisir le dossier d'un projet", modal=True)
+        if self.active is not None:
+            dialog.set_initial_folder(Gio.File.new_for_path(os.path.dirname(self.active.path)))
+
+        def done(dlg, result):
+            try:
+                folder = dlg.select_folder_finish(result)
+            except GLib.Error:
+                return
+            if folder is not None and folder.get_path():
+                self.add_project(folder.get_path())
+
+        dialog.select_folder(self, None, done)
+
+    def _cycle_project(self, step):
+        if not self.projects:
+            return
+        index = self.projects.index(self.active) if self.active in self.projects else 0
+        self.activate_project(self.projects[(index + step) % len(self.projects)])
+
+    def is_project_visible(self, project):
+        return project is self.active and self.is_active()
+
+    # -- état git ------------------------------------------------------------ #
+
+    def on_status(self, project):
+        self.projects_panel.update(project)
+        if project is self.active:
+            self.git_panel.update_status()
+            self._update_title()
+
+    def on_terminal_activity(self, project, kind):
+        if kind == "bell":
+            if not self.is_project_visible(project):
+                project.activity = "bell"
+                self.projects_panel.update(project)
+                self._notify(project)
+        else:
+            project.last_output = time.monotonic()
+            if project is not self.active and project.activity != "bell":
+                if project.activity != "running":
+                    project.activity = "running"
+                    self.projects_panel.update(project)
+        # Un terminal qui écrit, c'est souvent un fichier qui change : on rafraîchit (au plus 1 fois / 2 s).
+        self.git_ctl.request(project, 2000, auto=True)
+
+    def _tick_activity(self):
+        now = time.monotonic()
+        for project in self.projects:
+            if project.activity == "running" and now - project.last_output > ACTIVITY_QUIET_SECONDS:
+                project.activity = "done"
+                self.projects_panel.update(project)
+        return True
+
+    def _notify(self, project):
+        if self.is_active() and project is self.active:
+            return
+        notification = Gio.Notification.new(f"Sidetty — {project.name}")
+        notification.set_body("Un terminal demande ton attention.")
+        notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
+        self.app.send_notification(f"bell-{project.path}", notification)
+
+    def _on_active_changed(self, *_args):
+        if self.is_active() and self.active is not None:
+            if self.active.activity:
+                self.active.activity = None
+                self.projects_panel.update(self.active)
+            self.app.withdraw_notification(f"bell-{self.active.path}")
+            self.git_ctl.request(self.active, 0)
+
+    # -- divers -------------------------------------------------------------- #
+
+    def current_view(self):
+        return self.views.get(self.active.path) if self.active else None
+
+    def _with_view(self, func):
+        view = self.current_view()
+        if view is not None:
+            func(view)
+
+    def open_document(self, key, title, subtitle, loader, icon="document-edit-symbolic"):
+        self._with_view(lambda v: v.open_document(key, title, subtitle, loader, icon))
+
+    def _update_title(self):
+        project = self.active
+        if project is None:
+            self.title_widget.set_title("Sidetty")
+            self.title_widget.set_subtitle("")
+            self.set_title("Sidetty")
+            return
+        st = project.status
+        subtitle = shorten_home(project.path)
+        if st is not None and st.branch:
+            subtitle += f"  ·  {st.branch}"
+        self.title_widget.set_title(project.name)
+        self.title_widget.set_subtitle(subtitle)
+        self.set_title(f"{project.name} — Sidetty")
+
+    def _focus_commit(self):
+        if not self.sidebar_button.get_active():
+            self.sidebar_button.set_active(True)
+        self.git_panel.focus_message()
+
+    def _focus_direction(self, dx, dy):
+        view = self.current_view()
+        tab = view.current_tab() if view else None
+        if tab is not None:
+            tab.focus_direction(dx, dy)
+
+    def _open_folder(self):
+        if self.active is not None:
+            Gtk.FileLauncher.new(Gio.File.new_for_path(self.active.path)).launch(self, None, None, None)
+
+    def is_dark(self):
+        return Adw.StyleManager.get_default().get_dark()
+
+    def terminal_colors(self):
+        """Couleurs du terminal : le thème choisi, ou Adwaita clair/sombre selon le système."""
+        theme = self.themes.get(self.theme_id)
+        if theme is None:
+            theme = self.themes["adwaita-dark" if self.is_dark() else "adwaita-light"]
+        return theme
+
+    def apply_color_scheme(self):
+        """Un thème clair ou sombre impose le même mode à l'interface ; « système » le laisse libre."""
+        theme = self.themes.get(self.theme_id)
+        manager = Adw.StyleManager.get_default()
+        if theme is None:
+            configured = str(self.settings.get("theme", "system")).lower()
+            manager.set_color_scheme(
+                {"dark": Adw.ColorScheme.FORCE_DARK, "light": Adw.ColorScheme.FORCE_LIGHT}.get(configured, Adw.ColorScheme.DEFAULT)
+            )
+        else:
+            manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK if theme_store.is_dark(theme) else Adw.ColorScheme.FORCE_LIGHT)
+
+    def set_theme(self, theme_id):
+        self.theme_id = theme_id if theme_id in self.themes else "system"
+        self.lookup_action("theme").set_state(GLib.Variant("s", self.theme_id))
+        self.apply_color_scheme()
+        self._on_theme_changed()
+        name = self.themes[self.theme_id].get("name", self.theme_id) if self.theme_id in self.themes else "Système"
+        self.toast(f"Thème : {name}")
+        self.save_state()
+
+    def _on_theme_changed(self, *_args):
+        colors = self.terminal_colors()
+        for view in self.views.values():
+            for terminal in view.terminals():
+                terminal.apply_theme(colors)
+        self.git_panel.graph.list.queue_draw()
+
+    def _focus_git_panel(self):
+        if not self.sidebar_button.get_active():
+            self.sidebar_button.set_active(True)
+        self.git_panel.focus_changes()
+
+    def _adjust_sidebar(self, delta):
+        if not self.sidebar_button.get_active():
+            self.sidebar_button.set_active(True)
+        self.paned.set_position(max(250, min(self.paned.get_position() + delta, self.get_width() - 300)))
+
+    # -- palette de commandes ------------------------------------------------- #
+
+    def palette_entries(self):
+        """Les mêmes commandes, dans le même ordre, que la version terminal."""
+        act = lambda name: (lambda: self.activate_action(name, None))  # noqa: E731
+        git = lambda name: (lambda: self.git_panel.activate_action(f"git.{name}", None))  # noqa: E731
+        entries = [
+            ("Terminal : nouvel onglet", "Alt+Maj+T", act("win.new-tab")),
+            ("Terminal : diviser à droite", "Alt+Maj+D", act("win.split-right")),
+            ("Terminal : diviser en bas", "Alt+Maj+E", act("win.split-down")),
+            ("Terminal : fermer le panneau", "Alt+Maj+W", act("win.close-pane")),
+            ("Terminal : plein écran du panneau", "Alt+Maj+Z", act("win.zoom-pane")),
+            ("Terminal : égaliser les panneaux", "", act("win.equalize")),
+            ("Terminal : onglet suivant", "Alt+Maj+N", act("win.next-tab")),
+            ("Terminal : onglet précédent", "Alt+Maj+P", act("win.prev-tab")),
+            ("Projet : ajouter un dossier…", "Alt+Maj+O", act("win.add-project")),
+            ("Projet : suivant", "Alt+Maj+PgSuiv", act("win.next-project")),
+            ("Projet : précédent", "Alt+Maj+PgPréc", act("win.prev-project")),
+        ]
+        for project in self.projects:
+            entries.append((f"Projet : ouvrir « {project.name} »", "", lambda p=project: self.activate_project(p)))
+        entries += [
+            ("Git : aller au panneau git", "Alt+Maj+G", act("win.git-panel")),
+            ("Git : écrire le message de commit", "Alt+Maj+C", act("win.focus-commit")),
+            ("Git : commit", "", git("commit")),
+            ("Git : commit et push", "", git("commit-push")),
+            ("Git : modifier le dernier commit (amend)", "", git("commit-amend")),
+        ]
+        if self.git_panel.has_ai():
+            entries.append(("Git : rédiger le message avec Claude", "", self.git_panel.generate_message))
+        entries += [
+            ("Git : synchroniser (pull puis push)", "", git("sync")),
+            ("Git : pull", "", git("pull")),
+            ("Git : push", "", git("push")),
+            ("Git : fetch", "", git("fetch")),
+            ("Git : branches…", "", self.git_panel.open_branches),
+            ("Git : tout indexer", "", git("stage-all")),
+            ("Git : tout retirer de l'index", "", git("unstage-all")),
+            ("Git : remiser les modifications (stash)", "", git("stash")),
+            ("Git : appliquer la dernière remise (stash pop)", "", git("stash-pop")),
+            ("Git : actualiser", "Alt+Maj+R", act("win.refresh-git")),
+            (
+                "Git : graphe, branche courante seulement" if self.git_panel.graph.all_branches else "Git : graphe, toutes les branches",
+                "",
+                lambda: self.git_panel.graph.all_toggle.set_active(not self.git_panel.graph.all_branches),
+            ),
+            ("Affichage : barre latérale", "Alt+Maj+B", act("win.toggle-sidebar")),
+            ("Affichage : élargir la barre latérale", "", act("win.sidebar-wider")),
+            ("Affichage : rétrécir la barre latérale", "", act("win.sidebar-narrower")),
+            ("Affichage : agrandir le graphe", "", act("win.graph-bigger")),
+            ("Affichage : réduire le graphe", "", act("win.graph-smaller")),
+            ("Affichage : thème…", "", act("win.theme-menu")),
+            ("Aide : raccourcis clavier", "Alt+Maj+H", act("win.shortcuts")),
+            ("Quitter sidetty", "Alt+Maj+Q", lambda: self.close()),
+        ]
+        return entries
+
+    def show_palette(self):
+        CommandPalette(self.palette_entries()).present(self)
+
+    def show_theme_palette(self):
+        mark = lambda tid: "✓" if self.theme_id == tid else ""  # noqa: E731
+        entries = [("Système (Adwaita clair ou sombre)", mark("system"), lambda: self.set_theme("system"))]
+        for theme_id, theme in self.themes.items():
+            entries.append((theme.get("name", theme_id), mark(theme_id), lambda t=theme_id: self.set_theme(t)))
+        CommandPalette(entries, title="Thème", placeholder="Filtrer les thèmes").present(self)
+
+    def _zoom(self, direction):
+        if direction == 0:
+            self.zoom = 1.0
+        else:
+            current = min(range(len(ZOOM_STEPS)), key=lambda i: abs(ZOOM_STEPS[i] - self.zoom))
+            self.zoom = ZOOM_STEPS[max(0, min(len(ZOOM_STEPS) - 1, current + direction))]
+        for view in self.views.values():
+            for terminal in view.terminals():
+                terminal.set_font_scale(self.zoom)
+        self.state.set("zoom", self.zoom)
+        self.save_state()
+
+    # -- dialogues et notifications ---------------------------------------- #
+
+    def toast(self, message, timeout=3):
+        toast = Adw.Toast(title=message, timeout=timeout)
+        toast.set_use_markup(False)
+        self.toast_overlay.add_toast(toast)
+
+    def show_error(self, title, details):
+        first_line = details.strip().splitlines()[0] if details.strip() else ""
+        toast = Adw.Toast(title=f"{title}{' — ' + first_line if first_line else ''}", timeout=7)
+        toast.set_use_markup(False)
+        toast.set_button_label("Détails")
+        toast.connect("button-clicked", lambda *_: self._error_dialog(title, details))
+        self.toast_overlay.add_toast(toast)
+
+    def _error_dialog(self, title, details):
+        dialog = Adw.AlertDialog(heading=title)
+        label = Gtk.Label(label=details, selectable=True, wrap=True, xalign=0)
+        label.add_css_class("monospace")
+        scroller = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=320, min_content_width=420)
+        scroller.set_child(label)
+        dialog.set_extra_child(scroller)
+        dialog.add_response("close", "Fermer")
+        dialog.present(self)
+
+    def confirm(self, heading, body, accept_label, on_accept, on_cancel=None, destructive=True):
+        dialog = Adw.AlertDialog(heading=heading, body=body)
+        dialog.add_response("cancel", "Annuler")
+        dialog.add_response("accept", accept_label)
+        dialog.set_response_appearance(
+            "accept", Adw.ResponseAppearance.DESTRUCTIVE if destructive else Adw.ResponseAppearance.SUGGESTED
+        )
+        dialog.set_default_response("cancel" if destructive else "accept")
+        dialog.set_close_response("cancel")
+
+        def on_response(_dialog, response):
+            if response == "accept":
+                on_accept()
+            elif on_cancel is not None:
+                on_cancel()
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _show_shortcuts(self):
+        if not hasattr(Adw, "ShortcutsDialog"):  # libadwaita < 1.8 : la palette liste aussi les raccourcis
+            self.show_palette()
+            return
+        dialog = Adw.ShortcutsDialog()
+        sections = {
+            "Partout (mêmes touches que la version terminal)": [
+                ("Palette de commandes", "<Ctrl>space"),
+                ("Diviser à droite / en bas", "<Alt><Shift>d <Alt><Shift>e"),
+                ("Nouvel onglet / fermer le panneau", "<Alt><Shift>t <Alt><Shift>w"),
+                ("Plein écran du panneau", "<Alt><Shift>z"),
+                ("Aller au panneau voisin", "<Alt><Shift>Left <Alt><Shift>Right"),
+                ("Onglet suivant / précédent", "<Alt><Shift>n <Alt><Shift>p"),
+                ("Projet suivant / précédent", "<Alt><Shift>Page_Down <Alt><Shift>Page_Up"),
+                ("Ajouter un projet", "<Alt><Shift>o"),
+                ("Panneau git / message de commit", "<Alt><Shift>g <Alt><Shift>c"),
+                ("Barre latérale / actualiser git", "<Alt><Shift>b <Alt><Shift>r"),
+                ("Aide / quitter", "<Alt><Shift>h <Alt><Shift>q"),
+            ],
+            "Version graphique uniquement": [
+                ("Les mêmes actions avec Ctrl+Maj (T, W, D, E, Z, O, B, G, R)", "<Ctrl><Shift>d"),
+                ("Palette de commandes", "<Ctrl><Shift>p"),
+                ("Valider le commit (dans le message)", "<Ctrl>Return"),
+                ("Copier / coller", "<Ctrl><Shift>c <Ctrl><Shift>v"),
+                ("Agrandir / réduire / taille normale du texte", "<Ctrl>plus <Ctrl>minus <Ctrl>0"),
+                ("Ouvrir un lien", "Ctrl + clic"),
+            ],
+        }
+        for title, items in sections.items():
+            section = Adw.ShortcutsSection(title=title)
+            for label, accel in items:
+                section.add(Adw.ShortcutsItem(title=label, accelerator=accel))
+            dialog.add(section)
+        dialog.present(self)
+
+    def _show_about(self):
+        from . import __version__
+
+        dialog = Adw.AboutDialog(
+            application_name="Sidetty",
+            application_icon=self.app.get_application_id(),
+            version=__version__,
+            comments="Un terminal léger avec tes projets et leur arbre git à côté.",
+        )
+        dialog.present(self)
+
+    # -- fermeture et état --------------------------------------------------- #
+
+    def save_state(self):
+        st = self.state
+        st.set("projects", [p.path for p in self.projects])
+        st.set("active_project", self.active.path if self.active else None)
+        if not self.is_maximized():
+            width, height = self.get_default_size()
+            if width > 0 and height > 0:
+                st.set("window_size", [width, height])
+        st.set("maximized", self.is_maximized())
+        st.set("terminal_theme", self.theme_id)
+        if self.sidebar.get_visible():
+            st.set("sidebar_width", self.paned.get_position())
+        if self.git_panel.vpaned.get_position() > 0:
+            st.set("graph_split", self.git_panel.vpaned.get_position())
+        st.save()
+
+    def _on_close_request(self, *_args):
+        if self._closing:
+            return False
+        running = []
+        for project in self.projects:
+            view = self.views.get(project.path)
+            if view is not None:
+                running += [f"{name} ({project.name})" for name in view.running_processes()]
+        self.save_state()
+        if not running:
+            self._shutdown()
+            return False
+
+        def accept():
+            self._shutdown()
+            self._closing = True
+            self.close()
+
+        self.confirm(
+            "Quitter Sidetty ?",
+            "Toujours en cours d'exécution : " + ", ".join(running) + ".",
+            "Quitter",
+            accept,
+        )
+        return True
+
+    def _shutdown(self):
+        for view in self.views.values():
+            view.terminate_all()

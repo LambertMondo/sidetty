@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  tui-linux:
+    name: sidetty-tui for Linux x86_64
+    # An older Ubuntu keeps the binary compatible with older glibc versions.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        working-directory: tui
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          cd tui/target/release
+          tar czf "sidetty-tui-${GITHUB_REF_NAME}-x86_64-linux.tar.gz" sidetty-tui
+          sha256sum "sidetty-tui-${GITHUB_REF_NAME}-x86_64-linux.tar.gz" > "sidetty-tui-${GITHUB_REF_NAME}-x86_64-linux.tar.gz.sha256"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          files=$(ls tui/target/release/sidetty-tui-*-x86_64-linux.tar.gz*)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" $files --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" $files --title "sidetty $GITHUB_REF_NAME" --notes-file .github/release-notes.md
+          fi

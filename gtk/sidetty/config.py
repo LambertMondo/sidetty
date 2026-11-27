@@ -1,0 +1,104 @@
+"""Réglages (config.toml, écrit à la main) et état (state.json, géré par l'app)."""
+
+import json
+import os
+import sys
+import tomllib
+from pathlib import Path
+
+from gi.repository import Gio, GLib
+
+APP_ID = os.environ.get("SIDETTY_APP_ID", "io.github.LambertMondo.Sidetty")
+CONFIG_DIR = Path(
+    os.environ.get("SIDETTY_CONFIG_DIR")
+    or Path(GLib.get_user_config_dir()) / "sidetty"
+)
+DATA_DIR = Path(__file__).resolve().parent / "data"
+
+
+def _migrate_old_config():
+    """Reprend une fois les réglages de l'ancien nom du projet (~/.config/terminux)."""
+    if os.environ.get("SIDETTY_CONFIG_DIR") or CONFIG_DIR.exists():
+        return
+    old = Path(GLib.get_user_config_dir()) / "terminux"
+    if not old.is_dir():
+        return
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        for name in ("state.json", "tui-state.json", "config.toml"):
+            if (old / name).is_file():
+                (CONFIG_DIR / name).write_bytes((old / name).read_bytes())
+    except OSError:
+        pass
+
+
+_migrate_old_config()
+
+DEFAULT_SETTINGS = {
+    # Police du terminal ; vide = police à chasse fixe du système.
+    "font": "",
+    "scrollback": 10000,
+    # Shell lancé dans chaque terminal ; vide = shell de l'utilisateur.
+    "shell": "",
+    # "system", "dark" ou "light".
+    "theme": "system",
+    # Intervalle (secondes) de rafraîchissement de git quand la fenêtre est active.
+    "poll_interval": 3,
+    # Commande qui reçoit sur l'entrée standard le diff et renvoie un message de
+    # commit. Vide = `claude -p` (si Claude Code est installé).
+    "commit_message_command": "",
+}
+
+
+def system_monospace_font():
+    try:
+        source = Gio.SettingsSchemaSource.get_default()
+        if source and source.lookup("org.gnome.desktop.interface", True):
+            settings = Gio.Settings.new("org.gnome.desktop.interface")
+            font = settings.get_string("monospace-font-name")
+            if font:
+                return font
+    except GLib.Error:
+        pass
+    return "Monospace 11"
+
+
+def load_settings():
+    settings = dict(DEFAULT_SETTINGS)
+    path = CONFIG_DIR / "config.toml"
+    try:
+        settings.update(tomllib.loads(path.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        pass
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        print(f"sidetty : {path} ignoré ({exc})", file=sys.stderr)
+    if not settings.get("font"):
+        settings["font"] = system_monospace_font()
+    return settings
+
+
+class State:
+    """Petit magasin clé/valeur persistant (projets, tailles, préférences d'UI)."""
+
+    def __init__(self):
+        self.path = CONFIG_DIR / "state.json"
+        self.data = {}
+        try:
+            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.data = {}
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def set(self, key, value):
+        self.data[key] = value
+
+    def save(self):
+        try:
+            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.path)
+        except OSError as exc:
+            print(f"sidetty : impossible d'enregistrer l'état ({exc})", file=sys.stderr)

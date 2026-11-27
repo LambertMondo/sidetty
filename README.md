@@ -1,0 +1,204 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
+    <img src="docs/logo-light.png" alt="sidetty" width="420">
+  </picture>
+</p>
+
+<p align="center"><b>The terminal in the middle. Git on the side.</b></p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-8b5cf6"></a>
+  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-Linux-f97316">
+  <a href="README.fr.md"><img alt="Français" src="https://img.shields.io/badge/lire_en-français-555"></a>
+</p>
+
+---
+
+**sidetty** (*side* + *tty*) is a lightweight workspace for people who live in the
+terminal: real terminals on the right, your projects and their **git tree** on the
+left, the way the source-control panel of VS Code or Cursor shows it, without
+loading an IDE.
+
+It comes in two flavours with the same features:
+
+| | **sidetty** (desktop app) | **sidetty-tui** (100% terminal) |
+|---|---|---|
+| Runs | in its own window | inside the terminal you already use |
+| Built with | Python, GTK 4, libadwaita, VTE | Rust, ratatui, alacritty_terminal |
+| Memory | ~145 MB | **~10 MB** |
+| Platform | Linux | Linux |
+
+![sidetty, desktop app](docs/screenshots/gui-dark.png)
+
+![sidetty-tui, inside a terminal](docs/screenshots/tui-overview.png)
+
+## Philosophy
+
+- **The terminal is where the work happens.** Coding agents such as Claude Code or
+  Codex, test runners, servers: everything runs in a shell. The terminal should be
+  the centre of the screen, not a strip at the bottom of an editor.
+- **You still need to see what changes.** Which files moved, what the diff looks
+  like, which branch you are on, what was merged: a git panel answers that at a
+  glance and lets you commit without leaving the keyboard.
+- **Nothing else.** No editor, no indexing, no extensions, no telemetry. Opening an
+  IDE only to get "a terminal and the git tree" can cost gigabytes of RAM; sidetty
+  costs about 10 MB in the terminal flavour.
+- **Your tools, your terminal.** sidetty uses your shell, your prompt and, in the
+  terminal flavour, your terminal's colours and fonts. It does not replace your
+  editor.
+
+## Features
+
+**Terminals**
+- Tabs, and splits to the right or below as many times as you like, in equal
+  parts. Drag a separator to resize.
+- Full-screen a pane and come back (Alt+Shift+Z). Move between panes with
+  Alt+Shift+arrows.
+- Programs that use the mouse (Claude Code, vim, htop…) receive it. Elsewhere,
+  drag to select and copy.
+
+**Projects**
+- A list of folders at the top of the sidebar. Each project keeps its own
+  terminals, which keep running when you switch to another project.
+- Per project: current branch, number of changed files, and an activity dot. Blue
+  and pulsing: a terminal is writing (your agent is working). Green: new output
+  you have not seen. Orange: a terminal rang its bell.
+
+**Git** (the source-control panel)
+- Current branch and branch picker: search, create, switch to remote branches,
+  "merged" badge, merge, delete.
+- Sync with ↓↑ counters: pull then push, "Publish" for a new branch, plus fetch,
+  pull and push separately.
+- Commit message and **Commit** button. When nothing is staged, all changes are
+  included. Also "Commit and push" and "Amend the last commit".
+- Optional: let **Claude Code** draft the commit message (`claude -p`, Haiku model,
+  following the style of your recent commits). Any other command can be
+  configured.
+- Changes grouped as staged, unstaged and conflicts. Stage, unstage or discard
+  each file or all of them at once.
+- Click a file to open its **diff** in a tab, with line numbers.
+- **Commit graph** with lanes, merges, branch and tag badges, for all branches or
+  the current one only. Click a commit to see it.
+- Merge or rebase in progress: continue or abort from the panel. Stash and stash
+  pop.
+- Refreshes on its own: watches `.git`, terminal activity and a light poll. Git
+  never runs on the UI thread, so the interface never freezes.
+
+**Everywhere**
+- **Command palette** (Ctrl+Space): every action, searchable, with its shortcut.
+- **Same shortcuts in both flavours**: Alt+Shift+letter.
+- **Themes**, shared by both flavours: Adwaita dark and light, Catppuccin Mocha,
+  Dracula, Gruvbox, Nord, Solarized dark and light, Tokyo Night, or your system or
+  terminal colours.
+- The sidetty logo fills empty spaces: a new terminal, an empty graph, a clean
+  working tree.
+
+| | |
+|---|---|
+| ![Diff and light theme](docs/screenshots/gui-light-diff.png) | ![Command palette](docs/screenshots/gui-palette.png) |
+| ![Diff in the terminal flavour](docs/screenshots/tui-diff.png) | ![Catppuccin theme](docs/screenshots/tui-theme.png) |
+
+## Install
+
+sidetty runs on **Linux**. The guides cover Ubuntu/Debian, Fedora and Arch:
+
+- **Desktop app**: [docs/build-gtk.md](docs/build-gtk.md). On Ubuntu 24.04+ / Debian 13+:
+
+  ```sh
+  sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91
+  git clone https://github.com/LambertMondo/sidetty.git
+  cd sidetty/gtk && ./install.sh      # then: sidetty [folder…]
+  ```
+
+- **Terminal flavour**: [docs/build-tui.md](docs/build-tui.md). Download the
+  binary from the [releases](https://github.com/LambertMondo/sidetty/releases), or
+  build it with Rust 1.85+:
+
+  ```sh
+  cd sidetty/tui && cargo build --release
+  install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
+  ```
+
+## Usage
+
+```sh
+sidetty                 # desktop app: reopens your projects
+sidetty .               # adds (or reopens) the current folder
+sidetty-tui             # terminal flavour: the current folder becomes the active project
+sidetty-tui ~/a ~/b     # several projects at once
+```
+
+### Shortcuts (both flavours)
+
+| Action | Keys |
+|---|---|
+| Command palette | **Ctrl+Space** |
+| Split right / below | **Alt+Shift+D** / **Alt+Shift+E** |
+| New tab / close pane | Alt+Shift+T / Alt+Shift+W |
+| Full-screen pane (toggle) | Alt+Shift+Z |
+| Neighbouring pane | Alt+Shift+← ↑ ↓ → |
+| Next / previous tab | Alt+Shift+N / Alt+Shift+P |
+| Next / previous project | Alt+Shift+PgDn / Alt+Shift+PgUp |
+| Add a project | Alt+Shift+O |
+| Git panel / commit message | Alt+Shift+G / Alt+Shift+C |
+| Sidebar / refresh git | Alt+Shift+B / Alt+Shift+R |
+| Help / quit | Alt+Shift+H / Alt+Shift+Q |
+
+The desktop app also accepts Ctrl+Shift+T, W, D, E, Z, O, B, G and R. In the
+terminal flavour, Ctrl+Shift belongs to your terminal (new tab, copy, paste…), so
+sidetty sticks to Alt+Shift, which terminals leave free. Ctrl+letter combinations
+always go to your programs (Ctrl+B, Ctrl+R… for Claude Code, readline or tmux).
+
+In the git panel (Alt+Shift+G, Esc to go back to the terminal):
+
+| Key | Action |
+|---|---|
+| Tab · ↑ ↓ · Enter | next section · move · open (project, diff, commit) |
+| Space (or s) · u | stage or unstage · unstage |
+| x · X | discard the file's changes · all changes (with confirmation) |
+| a · A | stage all · unstage all |
+| c · m · g | commit message · amend · let Claude draft the message |
+| p · P · f · y | push · pull · fetch · sync |
+| b · z · Z | branches · stash · stash pop |
+
+## Configuration
+
+Optional `~/.config/sidetty/config.toml`:
+
+```toml
+font = "JetBrains Mono 12"     # desktop app; default: your system monospace font
+scrollback = 10000
+shell = "/usr/bin/zsh"         # default: your login shell
+theme = "system"               # desktop app: "system", "dark" or "light"
+poll_interval = 3              # seconds between two git polls while the window is focused
+# Command that receives instructions + diff on stdin and prints a commit message:
+# commit_message_command = "codex exec -"
+```
+
+The chosen theme, the projects and the panel sizes are remembered.
+
+## Good to know
+
+- The interface is in **French** for now. Translations are welcome.
+- **Linux only.** macOS and Windows ports are welcome contributions: the terminal
+  flavour relies on crates that already support both, see
+  [CONTRIBUTING.md](CONTRIBUTING.md).
+- Push and pull use the credentials you already have (ssh agent, git credential
+  helper). sidetty never asks for a password.
+- The terminal flavour does not display images inside panes (sixel or kitty
+  graphics). Pasting an image into Claude Code or Codex works, because those tools
+  read the clipboard themselves.
+
+## Repository layout
+
+```
+gtk/      desktop app (Python, GTK 4, libadwaita, VTE)
+tui/      terminal flavour (Rust, ratatui, alacritty_terminal)
+themes/   colour themes shared by both
+docs/     build guides, screenshots, logo
+```
+
+## License
+
+[MIT](LICENSE)

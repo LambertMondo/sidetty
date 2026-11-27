@@ -1,0 +1,129 @@
+"""Liste des projets (dossiers) en haut de la barre latérale."""
+
+from gi.repository import Gtk, Pango
+
+from .util import shorten_home
+
+ACTIVITY_CLASSES = {
+    "running": ("activity-running", "Un terminal produit de la sortie"),
+    "done": ("activity-done", "Nouvelle sortie depuis ta dernière visite"),
+    "bell": ("activity-bell", "Un terminal demande ton attention"),
+}
+
+
+class ProjectRow(Gtk.ListBoxRow):
+    __gtype_name__ = "SidettyProjectRow"
+
+    def __init__(self, project, panel):
+        super().__init__()
+        self.project = project
+        self.add_css_class("project-row")
+
+        box = Gtk.Box(spacing=8, margin_start=6, margin_end=2, margin_top=3, margin_bottom=3)
+        icon = Gtk.Image(icon_name="folder-symbolic")
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
+        self.name = Gtk.Label(label=project.name, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.name.add_css_class("project-name")
+        self.sub = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.sub.add_css_class("dim-label")
+        self.sub.add_css_class("caption")
+        texts.append(self.name)
+        texts.append(self.sub)
+
+        self.dot = Gtk.Box(valign=Gtk.Align.CENTER, visible=False)
+        self.dot.add_css_class("activity-dot")
+        self.count = Gtk.Label(valign=Gtk.Align.CENTER, visible=False)
+        self.count.add_css_class("count-badge")
+
+        close = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Retirer de la liste")
+        close.add_css_class("flat")
+        close.add_css_class("circular")
+        close.add_css_class("row-close")
+        close.connect("clicked", lambda *_: panel.window.remove_project(project))
+
+        for widget in (icon, texts, self.dot, self.count, close):
+            box.append(widget)
+        self.set_child(box)
+        self.set_tooltip_text(shorten_home(project.path))
+        self.refresh()
+
+    def refresh(self):
+        project = self.project
+        st = project.status
+        if not project.repo.is_repo:
+            self.sub.set_label("pas de dépôt git")
+        elif st is None:
+            self.sub.set_label("…")
+        elif st.detached:
+            self.sub.set_label(f"HEAD détachée · {st.oid[:7] if st.oid else ''}")
+        else:
+            extra = ""
+            if st.ahead or st.behind:
+                extra = f"  ↓{st.behind} ↑{st.ahead}"
+            self.sub.set_label(f"{st.branch}{extra}")
+        total = st.total if st else 0
+        self.count.set_visible(total > 0)
+        self.count.set_label(str(total))
+        self.count.set_tooltip_text(f"{total} fichier{'s' if total > 1 else ''} modifié{'s' if total > 1 else ''}")
+
+        for css, _tip in ACTIVITY_CLASSES.values():
+            self.dot.remove_css_class(css)
+        activity = ACTIVITY_CLASSES.get(project.activity)
+        self.dot.set_visible(activity is not None)
+        if activity:
+            self.dot.add_css_class(activity[0])
+            self.dot.set_tooltip_text(activity[1])
+
+
+class ProjectsPanel(Gtk.Box):
+    __gtype_name__ = "SidettyProjectsPanel"
+
+    def __init__(self, window):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL)
+        self.window = window
+        self.rows = {}
+
+        header = Gtk.Box(spacing=4)
+        header.add_css_class("section-header")
+        title = Gtk.Label(label="PROJETS", xalign=0, hexpand=True)
+        title.add_css_class("section-title")
+        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Ajouter un dossier (Ctrl+Maj+O)")
+        add.set_action_name("win.add-project")
+        add.add_css_class("flat")
+        add.add_css_class("mini-button")
+        header.append(title)
+        header.append(add)
+
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        self.list.add_css_class("navigation-sidebar")
+        self.list.add_css_class("project-list")
+        self.list.connect("row-activated", lambda _l, row: window.activate_project(row.project))
+
+        scroller = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_height=True,
+            max_content_height=230,
+        )
+        scroller.set_child(self.list)
+        self.append(header)
+        self.append(scroller)
+
+    def add(self, project):
+        row = ProjectRow(project, self)
+        self.rows[project.path] = row
+        self.list.append(row)
+
+    def remove(self, project):
+        row = self.rows.pop(project.path, None)
+        if row is not None:
+            self.list.remove(row)
+
+    def update(self, project):
+        row = self.rows.get(project.path)
+        if row is not None:
+            row.refresh()
+
+    def select(self, project):
+        row = self.rows.get(project.path)
+        if row is not None:
+            self.list.select_row(row)

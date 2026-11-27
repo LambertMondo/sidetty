@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  tui:
+    name: Terminal flavour (Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tui
+      - name: Build
+        working-directory: tui
+        run: cargo build --release --locked
+      - name: Test
+        working-directory: tui
+        run: cargo test --locked
+
+  gtk:
+    name: Desktop app (Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Byte-compile
+        run: python3 -m compileall -q gtk/sidetty
+      - name: Themes file
+        run: python3 -c "import tomllib; t = tomllib.load(open('themes/themes.toml', 'rb')); assert all(len(v['palette']) == 16 for v in t.values()); print(len(t), 'themes')"

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Sidetty
+GenericName=Terminal
+Comment=Terminal léger avec tes projets et leur arbre git à côté
+Exec=@BIN@ %F
+Icon=io.github.LambertMondo.Sidetty
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;git;shell;claude;codex;projets;
+StartupNotify=true
+StartupWMClass=io.github.LambertMondo.Sidetty

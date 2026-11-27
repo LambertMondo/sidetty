@@ -1,0 +1,23 @@
+[project]
+name = "sidetty"
+version = "0.1.0"
+description = "sidetty desktop app: a lightweight terminal with your projects and their git tree on the side (GTK 4 + VTE)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+# PyGObject, GTK4, libadwaita et VTE viennent des paquets du système
+# (voir README) : on ne les liste pas ici pour que pip ne tente pas de les compiler.
+dependencies = []
+
+[project.scripts]
+sidetty = "sidetty.__main__:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["sidetty"]
+
+[tool.setuptools.package-data]
+sidetty = ["data/*.css", "data/icons/hicolor/scalable/*/*.svg"]

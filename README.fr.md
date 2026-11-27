@@ -1,0 +1,208 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
+    <img src="docs/logo-light.png" alt="sidetty" width="420">
+  </picture>
+</p>
+
+<p align="center"><b>Le terminal au centre. Git à côté.</b></p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="Licence : MIT" src="https://img.shields.io/badge/licence-MIT-8b5cf6"></a>
+  <img alt="Plateforme : Linux" src="https://img.shields.io/badge/plateforme-Linux-f97316">
+  <a href="README.md"><img alt="English" src="https://img.shields.io/badge/read_in-English-555"></a>
+</p>
+
+---
+
+**sidetty** (*side* + *tty*, « à côté du terminal ») est un espace de travail léger
+pour celles et ceux qui vivent dans le terminal : de vrais terminaux à droite, tes
+projets et leur **arbre git** à gauche, comme le panneau « contrôle de source » de
+VS Code ou de Cursor, sans charger d'IDE.
+
+Il existe en deux versions qui ont les mêmes fonctions :
+
+| | **sidetty** (application de bureau) | **sidetty-tui** (100 % terminal) |
+|---|---|---|
+| Fonctionne | dans sa propre fenêtre | dans le terminal que tu utilises déjà |
+| Écrit en | Python, GTK 4, libadwaita, VTE | Rust, ratatui, alacritty_terminal |
+| Mémoire | ~145 Mo | **~10 Mo** |
+| Plateforme | Linux | Linux |
+
+![sidetty, application de bureau](docs/screenshots/gui-dark.png)
+
+![sidetty-tui, dans un terminal](docs/screenshots/tui-overview.png)
+
+## Philosophie
+
+- **Le travail se fait dans le terminal.** Les agents de code comme Claude Code ou
+  Codex, les tests, les serveurs : tout tourne dans un shell. Le terminal doit être
+  au centre de l'écran, pas une bande en bas d'un éditeur.
+- **Il faut quand même voir ce qui change.** Quels fichiers ont bougé, à quoi
+  ressemble le diff, sur quelle branche on est, ce qui a été fusionné : un panneau
+  git répond d'un coup d'œil et permet de faire le commit sans lâcher le clavier.
+- **Rien d'autre.** Pas d'éditeur, pas d'indexation, pas d'extensions, pas de
+  télémétrie. Ouvrir un IDE juste pour avoir « un terminal et l'arbre git » peut
+  coûter des gigaoctets de RAM ; la version terminal de sidetty en prend environ 10 Mo.
+- **Tes outils, ton terminal.** sidetty utilise ton shell, ton invite et, dans la
+  version terminal, les couleurs et la police de ton terminal. Il ne remplace pas
+  ton éditeur.
+
+## Fonctions
+
+**Terminaux**
+- Des onglets, et des divisions à droite ou en bas autant de fois que tu veux, en
+  parts égales. Fais glisser un séparateur pour redimensionner.
+- Plein écran d'un panneau, puis retour (Alt+Maj+Z). Passage d'un panneau à
+  l'autre avec Alt+Maj+flèches.
+- Les programmes qui utilisent la souris (Claude Code, vim, htop…) la reçoivent.
+  Ailleurs, glisser sélectionne et copie.
+
+**Projets**
+- Une liste de dossiers en haut de la barre latérale. Chaque projet garde ses
+  propres terminaux, qui continuent de tourner quand tu passes à un autre projet.
+- Pour chaque projet : la branche, le nombre de fichiers modifiés et une pastille
+  d'activité. Bleue clignotante : un terminal écrit (ton agent travaille). Verte :
+  nouvelle sortie non vue. Orange : un terminal a sonné.
+
+**Git** (le panneau « contrôle de source »)
+- Branche courante et sélecteur de branches : recherche, création, branches
+  distantes, badge « fusionnée », fusion, suppression.
+- Synchronisation avec compteurs ↓↑ : pull puis push, « Publier » pour une
+  nouvelle branche, et aussi fetch, pull et push séparément.
+- Message de commit et bouton **Commit**. Si rien n'est indexé, toutes les
+  modifications sont incluses. Aussi « Commit et push » et « Modifier le dernier
+  commit ».
+- Facultatif : faire rédiger le message par **Claude Code** (`claude -p`, modèle
+  Haiku, dans le style de tes derniers commits). N'importe quelle autre commande
+  peut être configurée.
+- Modifications rangées en indexées, non indexées et conflits. Indexer, retirer
+  ou annuler fichier par fichier ou tout d'un coup.
+- Un clic sur un fichier ouvre son **diff** dans un onglet, avec numéros de ligne.
+- **Graphe des commits** avec couloirs, fusions, badges de branches et
+  d'étiquettes, pour toutes les branches ou la branche courante. Un clic sur un
+  commit l'affiche.
+- Fusion ou rebase en cours : continuer ou abandonner depuis le panneau. Remise
+  (stash) et application de la remise.
+- Rafraîchissement automatique : surveillance de `.git`, activité des terminaux et
+  sondage léger. Git ne tourne jamais dans le fil de l'interface, qui ne gèle pas.
+
+**Partout**
+- **Palette de commandes** (Ctrl+Espace) : toutes les actions, avec recherche et
+  raccourci affiché.
+- **Mêmes raccourcis dans les deux versions** : Alt+Maj+lettre.
+- **Thèmes**, partagés par les deux versions : Adwaita sombre et clair, Catppuccin
+  Mocha, Dracula, Gruvbox, Nord, Solarized sombre et clair, Tokyo Night, ou les
+  couleurs du système ou du terminal.
+- Le logo sidetty occupe les espaces vides : un terminal neuf, un graphe vide, une
+  copie de travail propre.
+
+| | |
+|---|---|
+| ![Diff et thème clair](docs/screenshots/gui-light-diff.png) | ![Palette de commandes](docs/screenshots/gui-palette.png) |
+| ![Diff dans la version terminal](docs/screenshots/tui-diff.png) | ![Thème Catppuccin](docs/screenshots/tui-theme.png) |
+
+## Installation
+
+sidetty fonctionne sous **Linux**. Les guides couvrent Ubuntu/Debian, Fedora et Arch :
+
+- **Application de bureau** : [docs/build-gtk.fr.md](docs/build-gtk.fr.md). Sur Ubuntu 24.04+ / Debian 13+ :
+
+  ```sh
+  sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91
+  git clone https://github.com/LambertMondo/sidetty.git
+  cd sidetty/gtk && ./install.sh      # puis : sidetty [dossier…]
+  ```
+
+- **Version terminal** : [docs/build-tui.fr.md](docs/build-tui.fr.md). Télécharge le
+  binaire dans les [releases](https://github.com/LambertMondo/sidetty/releases), ou
+  compile-le avec Rust 1.85+ :
+
+  ```sh
+  cd sidetty/tui && cargo build --release
+  install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
+  ```
+
+## Utilisation
+
+```sh
+sidetty                 # application de bureau : rouvre tes projets
+sidetty .               # ajoute (ou rouvre) le dossier courant
+sidetty-tui             # version terminal : le dossier courant devient le projet actif
+sidetty-tui ~/a ~/b     # plusieurs projets d'un coup
+```
+
+### Raccourcis (les deux versions)
+
+| Action | Touches |
+|---|---|
+| Palette de commandes | **Ctrl+Espace** |
+| Diviser à droite / en bas | **Alt+Maj+D** / **Alt+Maj+E** |
+| Nouvel onglet / fermer le panneau | Alt+Maj+T / Alt+Maj+W |
+| Plein écran du panneau (bascule) | Alt+Maj+Z |
+| Panneau voisin | Alt+Maj+← ↑ ↓ → |
+| Onglet suivant / précédent | Alt+Maj+N / Alt+Maj+P |
+| Projet suivant / précédent | Alt+Maj+PgSuiv / Alt+Maj+PgPréc |
+| Ajouter un projet | Alt+Maj+O |
+| Panneau git / message de commit | Alt+Maj+G / Alt+Maj+C |
+| Barre latérale / actualiser git | Alt+Maj+B / Alt+Maj+R |
+| Aide / quitter | Alt+Maj+H / Alt+Maj+Q |
+
+L'application de bureau accepte aussi Ctrl+Maj+T, W, D, E, Z, O, B, G et R. Dans
+la version terminal, Ctrl+Maj appartient à ton terminal (nouvel onglet, copier,
+coller…) : sidetty s'en tient donc à Alt+Maj, que les terminaux laissent libre.
+Les combinaisons Ctrl+lettre vont toujours à tes programmes (Ctrl+B, Ctrl+R… pour
+Claude Code, readline ou tmux).
+
+Dans le panneau git (Alt+Maj+G, Échap pour revenir au terminal) :
+
+| Touche | Action |
+|---|---|
+| Tab · ↑ ↓ · Entrée | section suivante · se déplacer · ouvrir (projet, diff, commit) |
+| Espace (ou s) · u | indexer ou retirer de l'index · retirer |
+| x · X | annuler les modifications du fichier · de tous (avec confirmation) |
+| a · A | tout indexer · tout retirer de l'index |
+| c · m · g | message de commit · amend · message rédigé par Claude |
+| p · P · f · y | push · pull · fetch · synchroniser |
+| b · z · Z | branches · remiser (stash) · appliquer la remise |
+
+## Réglages
+
+Facultatif : `~/.config/sidetty/config.toml`
+
+```toml
+font = "JetBrains Mono 12"     # application de bureau ; défaut : police à chasse fixe du système
+scrollback = 10000
+shell = "/usr/bin/zsh"         # défaut : ton shell de connexion
+theme = "system"               # application de bureau : "system", "dark" ou "light"
+poll_interval = 3              # secondes entre deux sondages git quand la fenêtre a le focus
+# Commande qui reçoit consigne + diff sur stdin et renvoie un message de commit :
+# commit_message_command = "codex exec -"
+```
+
+Le thème choisi, les projets et la taille des panneaux sont mémorisés.
+
+## À savoir
+
+- L'interface est en **français** pour l'instant. Les traductions sont les bienvenues.
+- **Linux uniquement.** Les portages macOS et Windows sont des contributions
+  bienvenues : la version terminal s'appuie sur des bibliothèques qui gèrent déjà
+  les deux, voir [CONTRIBUTING.md](CONTRIBUTING.md).
+- Push et pull utilisent les identifiants déjà en place (agent ssh, gestionnaire
+  d'identifiants git). sidetty ne demande jamais de mot de passe.
+- La version terminal n'affiche pas d'images dans les panneaux (sixel, protocole
+  graphique kitty). Coller une image dans Claude Code ou Codex fonctionne, car ces
+  outils lisent eux-mêmes le presse-papiers.
+
+## Organisation du dépôt
+
+```
+gtk/      application de bureau (Python, GTK 4, libadwaita, VTE)
+tui/      version terminal (Rust, ratatui, alacritty_terminal)
+themes/   thèmes de couleurs partagés par les deux
+docs/     guides de compilation, captures, logo
+```
+
+## Licence
+
+[MIT](LICENSE)

@@ -1,0 +1,2298 @@
+//! État de l'application et gestion des événements (clavier, souris, terminaux, git).
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use alacritty_terminal::event::{Event as TermEvent, WindowSize};
+use alacritty_terminal::term::TermMode;
+use alacritty_terminal::vte::ansi::Rgb;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui::text::Line;
+
+use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
+use crate::graph::{self, GraphRow};
+use crate::keys;
+use crate::layout::{Dir, Node, Sep};
+use crate::themes::{self, Theme};
+use crate::pane::{Pane, PaneId, Size};
+use crate::state::State;
+use crate::ui;
+use crate::util;
+
+const POLL_ACTIVE: Duration = Duration::from_secs(3);
+const POLL_OTHERS: Duration = Duration::from_secs(30);
+const QUIET_AFTER: Duration = Duration::from_secs(4);
+const GRAPH_PAGE: usize = 300;
+
+/// Une seule opération git qui écrit à la fois (index, commit, branches…).
+static GIT_WRITE: Mutex<()> = Mutex::new(());
+
+pub enum AppEvent {
+    Input(Event),
+    Term(PaneId, TermEvent),
+    Git(GitMsg),
+}
+
+pub enum GitMsg {
+    Status { project: PathBuf, repo: Option<Repo>, status: Option<Result<Status, String>>, cost: Duration },
+    Log { project: PathBuf, key: GraphKey, rows: Vec<GraphRow>, lanes: usize, count: usize },
+    Done { project: PathBuf, desc: String, result: Result<String, String>, success: Option<String>, commit: bool },
+    Branches { project: PathBuf, result: Result<Vec<Branch>, String> },
+    Document { project: PathBuf, key: String, result: Result<String, String> },
+    AiMessage { project: PathBuf, result: Result<String, String> },
+}
+
+pub type GraphKey = (u64, Option<String>, Option<String>, bool);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    None,
+    Running,
+    Done,
+    Bell,
+}
+
+pub enum Tab {
+    Term { root: Node, active: PaneId, zoomed: bool },
+    Doc { key: String, title: String, subtitle: String, lines: Vec<Line<'static>>, scroll: usize, loading: bool },
+}
+
+pub struct Project {
+    pub path: PathBuf,
+    pub name: String,
+    pub repo: Option<Repo>,
+    pub status: Option<Status>,
+    pub tabs: Vec<Tab>,
+    pub active_tab: usize,
+    pub activity: Activity,
+    pub last_output: Instant,
+    pub draft: String,
+    pub graph: Vec<GraphRow>,
+    pub graph_lanes: usize,
+    pub graph_key: Option<GraphKey>,
+    pub graph_limit: usize,
+    pub graph_has_more: bool,
+    inflight: bool,
+    again: bool,
+    refresh_due: Option<Instant>,
+    next_auto: Instant,
+    last_poll: Instant,
+}
+
+impl Project {
+    fn new(path: PathBuf) -> Project {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+        let now = Instant::now();
+        Project {
+            repo: Repo::discover(&path),
+            path,
+            name,
+            status: None,
+            tabs: Vec::new(),
+            active_tab: 0,
+            activity: Activity::None,
+            last_output: now,
+            draft: String::new(),
+            graph: Vec::new(),
+            graph_lanes: 1,
+            graph_key: None,
+            graph_limit: GRAPH_PAGE,
+            graph_has_more: false,
+            inflight: false,
+            again: false,
+            refresh_due: None,
+            next_auto: now,
+            last_poll: now,
+        }
+    }
+
+    pub fn changes(&self) -> Vec<Change> {
+        let Some(st) = &self.status else { return Vec::new() };
+        let mut v: Vec<Change> = st.conflicts.iter().chain(&st.staged).cloned().collect();
+        v.extend(st.working_changes());
+        v
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Main,
+    Sidebar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Projects,
+    Changes,
+    Graph,
+}
+
+#[derive(Default, Clone)]
+pub struct TextInput {
+    pub text: String,
+    pub cursor: usize,
+}
+
+impl TextInput {
+    pub fn new(text: &str) -> TextInput {
+        TextInput { text: text.to_string(), cursor: text.len() }
+    }
+    fn insert(&mut self, c: char) {
+        self.text.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+    fn insert_str(&mut self, s: &str) {
+        self.text.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+    fn backspace(&mut self) {
+        if let Some(prev) = self.text[..self.cursor].chars().next_back() {
+            self.cursor -= prev.len_utf8();
+            self.text.remove(self.cursor);
+        }
+    }
+    fn delete(&mut self) {
+        if self.cursor < self.text.len() {
+            self.text.remove(self.cursor);
+        }
+    }
+    fn left(&mut self) {
+        if let Some(prev) = self.text[..self.cursor].chars().next_back() {
+            self.cursor -= prev.len_utf8();
+        }
+    }
+    fn right(&mut self) {
+        if let Some(next) = self.text[self.cursor..].chars().next() {
+            self.cursor += next.len_utf8();
+        }
+    }
+    fn home(&mut self) {
+        self.cursor = self.text[..self.cursor].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    }
+    fn end(&mut self) {
+        self.cursor = self.text[self.cursor..].find('\n').map(|i| self.cursor + i).unwrap_or(self.text.len());
+    }
+    /// Gère les touches d'édition communes ; renvoie true si la touche a été utilisée.
+    fn edit(&mut self, key: &KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('u') if ctrl => {
+                self.text.clear();
+                self.cursor = 0;
+            }
+            KeyCode::Char(c) if !ctrl => self.insert(c),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Delete => self.delete(),
+            KeyCode::Left => self.left(),
+            KeyCode::Right => self.right(),
+            KeyCode::Home => self.home(),
+            KeyCode::End => self.end(),
+            _ => return false,
+        }
+        true
+    }
+}
+
+pub enum Pending {
+    Discard(Vec<Change>),
+    RemoveProject(PathBuf),
+    Quit,
+    ClosePane(PaneId),
+    Merge(String),
+    DeleteBranch(String),
+    AbortOperation(String),
+}
+
+pub enum Modal {
+    None,
+    Message { input: TextInput, amend: bool },
+    Branches { filter: TextInput, list: Vec<Branch>, selected: usize, loading: bool },
+    AddProject { input: TextInput },
+    Confirm { title: String, body: String, action: Pending },
+    Error { title: String, body: String, scroll: u16 },
+    Help,
+    Palette { filter: TextInput, selected: usize, kind: PaletteKind },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PaletteKind {
+    Commands,
+    Themes,
+}
+
+/// Une action de l'interface : déclenchée par la palette, un raccourci ou un bouton.
+#[derive(Clone, Debug)]
+pub enum Action {
+    NewTab,
+    SplitRight,
+    SplitDown,
+    ClosePane,
+    Zoom,
+    Equalize,
+    NextTab,
+    PrevTab,
+    Focus(i32, i32),
+    AddProject,
+    NextProject,
+    PrevProject,
+    OpenProject(usize),
+    GitPanel,
+    CommitMessage,
+    Commit,
+    CommitPush,
+    Amend,
+    Generate,
+    Sync,
+    Pull,
+    Push,
+    Fetch,
+    Branches,
+    StageAll,
+    UnstageAll,
+    Stash,
+    StashPop,
+    Refresh,
+    ToggleAllBranches,
+    ToggleSidebar,
+    SidebarWider,
+    SidebarNarrower,
+    GraphBigger,
+    GraphSmaller,
+    ThemeMenu,
+    SetTheme(Option<String>),
+    Help,
+    OpenPalette,
+    Quit,
+}
+
+pub struct Entry {
+    pub label: String,
+    pub keys: &'static str,
+    pub action: Action,
+}
+
+/// Raccourcis directs : Alt+Maj+lettre, les mêmes lettres que la version GTK.
+fn shortcut_action(key: &KeyEvent) -> Option<Action> {
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    if !alt || key.modifiers.contains(KeyModifiers::CONTROL) {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(c) if c.is_ascii_uppercase() || (shift && c.is_ascii_alphabetic()) => {
+            Some(match c.to_ascii_uppercase() {
+                'T' => Action::NewTab,
+                'W' => Action::ClosePane,
+                'D' => Action::SplitRight,
+                'E' => Action::SplitDown,
+                'Z' => Action::Zoom,
+                'N' => Action::NextTab,
+                'P' => Action::PrevTab,
+                'O' => Action::AddProject,
+                'G' => Action::GitPanel,
+                'C' => Action::CommitMessage,
+                'B' => Action::ToggleSidebar,
+                'R' => Action::Refresh,
+                'H' => Action::Help,
+                'Q' => Action::Quit,
+                _ => return None,
+            })
+        }
+        KeyCode::Left if shift => Some(Action::Focus(-1, 0)),
+        KeyCode::Right if shift => Some(Action::Focus(1, 0)),
+        KeyCode::Up if shift => Some(Action::Focus(0, -1)),
+        KeyCode::Down if shift => Some(Action::Focus(0, 1)),
+        KeyCode::PageDown if shift => Some(Action::NextProject),
+        KeyCode::PageUp if shift => Some(Action::PrevProject),
+        _ => None,
+    }
+}
+
+/// Bordure en cours de déplacement à la souris.
+#[derive(Clone)]
+pub enum Drag {
+    Sidebar,
+    Graph,
+    Separator(Sep),
+}
+
+/// Sans accents, en minuscules : « thème » se trouve en tapant « theme ».
+pub fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'à' | 'â' | 'ä' | 'À' | 'Â' => 'a',
+            'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' => 'e',
+            'î' | 'ï' | 'Î' => 'i',
+            'ô' | 'ö' | 'Ô' => 'o',
+            'ù' | 'û' | 'ü' | 'Û' => 'u',
+            'ç' | 'Ç' => 'c',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+pub fn filter_entries(entries: Vec<Entry>, filter: &str) -> Vec<Entry> {
+    let words: Vec<String> = fold(filter).split_whitespace().map(String::from).collect();
+    entries.into_iter().filter(|e| {
+        let label = fold(&e.label);
+        words.iter().all(|w| label.contains(w.as_str()))
+    }).collect()
+}
+
+/// Zones cliquables mémorisées au dernier rendu.
+#[derive(Default)]
+pub struct HitMap {
+    pub panes: Vec<(PaneId, Rect)>,
+    pub tabs: Vec<(usize, Rect)>,
+    pub new_tab: Option<Rect>,
+    pub projects: Vec<(usize, Rect)>,
+    pub add_project: Option<Rect>,
+    pub changes: Vec<(usize, Rect)>,
+    pub graph: Vec<(usize, Rect)>,
+    pub projects_area: Rect,
+    pub changes_area: Rect,
+    pub graph_area: Rect,
+    pub commit_box: Option<Rect>,
+    pub doc_area: Option<Rect>,
+    pub main_area: Rect,
+    pub sidebar_area: Rect,
+    pub sidebar_border: Option<Rect>,
+    pub graph_border: Option<Rect>,
+    pub seps: Vec<Sep>,
+    pub split_area: Rect,
+    pub buttons: Vec<(Action, Rect)>,
+    pub palette_items: Vec<(usize, Rect)>,
+}
+
+pub struct App {
+    tx: Sender<AppEvent>,
+    pub projects: Vec<Project>,
+    pub active: Option<usize>,
+    pub panes: HashMap<PaneId, Pane>,
+    pane_project: HashMap<PaneId, PathBuf>,
+    next_pane: PaneId,
+    pub focus: Focus,
+    pub section: Section,
+    pub sel_project: usize,
+    pub sel_change: usize,
+    pub sel_commit: usize,
+    pub change_offset: usize,
+    pub graph_offset: usize,
+    pub modal: Modal,
+    pub toast: Option<(String, bool, Instant)>,
+    pub sidebar_visible: bool,
+    pub sidebar_width: u16,
+    pub all_branches: bool,
+    pub busy: usize,
+    pub ai_busy: bool,
+    pub claude: bool,
+    pub hit: HitMap,
+    pub focused_window: bool,
+    pub theme: Option<Theme>,
+    pub graph_height: Option<u16>,
+    drag: Option<Drag>,
+    clipboard: Option<arboard::Clipboard>,
+    selecting: Option<PaneId>,
+    /// Panneau (et bouton) qui reçoit le glisser en cours, quand son programme suit la souris.
+    mouse_target: Option<(PaneId, u8)>,
+    state: State,
+    pub quit: bool,
+    pub dirty: bool,
+    last_others_poll: Instant,
+}
+
+impl App {
+    pub fn new(tx: Sender<AppEvent>, args: Vec<PathBuf>) -> App {
+        let state = State::load();
+        let mut app = App {
+            tx,
+            projects: Vec::new(),
+            active: None,
+            panes: HashMap::new(),
+            pane_project: HashMap::new(),
+            next_pane: 1,
+            focus: Focus::Main,
+            section: Section::Changes,
+            sel_project: 0,
+            sel_change: 0,
+            sel_commit: 0,
+            change_offset: 0,
+            graph_offset: 0,
+            modal: Modal::None,
+            toast: None,
+            sidebar_visible: true,
+            sidebar_width: state.sidebar_width.unwrap_or(42).clamp(24, 120),
+            all_branches: state.graph_all_branches.unwrap_or(true),
+            busy: 0,
+            ai_busy: false,
+            claude: git::claude_available(),
+            hit: HitMap::default(),
+            focused_window: true,
+            theme: state.theme.as_deref().and_then(themes::find),
+            graph_height: state.graph_height,
+            drag: None,
+            clipboard: None,
+            selecting: None,
+            mouse_target: None,
+            state: state.clone(),
+            quit: false,
+            dirty: true,
+            last_others_poll: Instant::now(),
+        };
+        for path in &state.projects {
+            if path.is_dir() {
+                app.add_project(path, false);
+            }
+        }
+        let mut target = state.active_project.clone();
+        for arg in &args {
+            if let Ok(path) = arg.canonicalize() {
+                if path.is_dir() {
+                    app.add_project(&path, false);
+                    target = Some(path);
+                }
+            }
+        }
+        // Sans argument, le dossier courant devient le projet actif (comme `claude`
+        // ou `code .`), sauf si on lance depuis le dossier personnel.
+        if args.is_empty() {
+            if let Ok(cwd) = std::env::current_dir() {
+                if cwd != util::home_dir() || app.projects.is_empty() {
+                    app.add_project(&cwd, false);
+                    target = cwd.canonicalize().ok().or(Some(cwd));
+                }
+            }
+        }
+        let index = target.and_then(|t| app.projects.iter().position(|p| p.path == t)).unwrap_or(0);
+        if !app.projects.is_empty() {
+            app.activate(index);
+        }
+        app
+    }
+
+    // ------------------------------------------------------------------ //
+    // Projets
+    // ------------------------------------------------------------------ //
+
+    pub fn project(&self) -> Option<&Project> {
+        self.active.map(|i| &self.projects[i])
+    }
+
+    fn project_mut(&mut self) -> Option<&mut Project> {
+        self.active.map(|i| &mut self.projects[i])
+    }
+
+    fn project_index(&self, path: &Path) -> Option<usize> {
+        self.projects.iter().position(|p| p.path == path)
+    }
+
+    pub fn add_project(&mut self, path: &Path, activate: bool) {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let index = match self.project_index(&path) {
+            Some(i) => i,
+            None => {
+                self.projects.push(Project::new(path));
+                self.projects.len() - 1
+            }
+        };
+        self.request_refresh(index, Duration::ZERO, false);
+        if activate {
+            self.activate(index);
+        }
+        self.save_state();
+    }
+
+    pub fn activate(&mut self, index: usize) {
+        if index >= self.projects.len() {
+            return;
+        }
+        self.active = Some(index);
+        self.sel_project = index;
+        self.sel_change = 0;
+        self.change_offset = 0;
+        self.sel_commit = 0;
+        self.graph_offset = 0;
+        let project = &mut self.projects[index];
+        project.activity = Activity::None;
+        if project.tabs.is_empty() {
+            let dir = project.path.clone();
+            self.new_tab(Some(dir));
+        }
+        self.request_refresh(index, Duration::ZERO, false);
+        let name = self.projects[index].name.clone();
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::SetTitle(format!("{name} — sidetty")));
+        self.reload_graph(false);
+        self.save_state();
+        self.dirty = true;
+    }
+
+    fn remove_project(&mut self, path: &Path) {
+        let Some(index) = self.project_index(path) else { return };
+        let ids: Vec<PaneId> = self.pane_project.iter().filter(|(_, p)| p.as_path() == path).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.pane_project.remove(&id);
+            self.panes.remove(&id);
+        }
+        self.projects.remove(index);
+        if self.projects.is_empty() {
+            self.active = None;
+        } else {
+            let next = index.min(self.projects.len() - 1);
+            self.active = None;
+            self.activate(next);
+        }
+        self.save_state();
+    }
+
+    fn save_state(&mut self) {
+        self.state.projects = self.projects.iter().map(|p| p.path.clone()).collect();
+        self.state.active_project = self.project().map(|p| p.path.clone());
+        self.state.sidebar_width = Some(self.sidebar_width);
+        self.state.graph_all_branches = Some(self.all_branches);
+        self.state.theme = self.theme.as_ref().map(|t| t.id.clone());
+        self.state.graph_height = self.graph_height;
+        self.state.save();
+    }
+
+    // ------------------------------------------------------------------ //
+    // Terminaux
+    // ------------------------------------------------------------------ //
+
+    fn spawn_pane(&mut self, project: &Path, cwd: &Path, size: Size) -> Option<PaneId> {
+        let id = self.next_pane;
+        self.next_pane += 1;
+        match Pane::spawn(id, cwd, size, self.tx.clone(), None) {
+            Ok(pane) => {
+                self.panes.insert(id, pane);
+                self.pane_project.insert(id, project.to_path_buf());
+                Some(id)
+            }
+            Err(e) => {
+                self.error("Terminal", &format!("Impossible de lancer le shell : {e}"));
+                None
+            }
+        }
+    }
+
+    fn content_size(&self) -> Size {
+        let area = self.hit.main_area;
+        let (w, h) = if area.width > 2 { (area.width, area.height.saturating_sub(1)) } else { (100, 30) };
+        Size { cols: w.max(10) as usize, lines: h.max(3) as usize }
+    }
+
+    pub fn new_tab(&mut self, cwd: Option<PathBuf>) {
+        let Some(index) = self.active else { return };
+        let project_path = self.projects[index].path.clone();
+        let cwd = cwd.unwrap_or_else(|| project_path.clone());
+        let size = self.content_size();
+        if let Some(id) = self.spawn_pane(&project_path, &cwd, size) {
+            let project = &mut self.projects[index];
+            project.tabs.push(Tab::Term { root: Node::Leaf(id), active: id, zoomed: false });
+            project.active_tab = project.tabs.len() - 1;
+            self.focus = Focus::Main;
+        }
+        self.dirty = true;
+    }
+
+    pub fn active_pane(&self) -> Option<PaneId> {
+        let project = self.project()?;
+        match project.tabs.get(project.active_tab)? {
+            Tab::Term { active, .. } => Some(*active),
+            Tab::Doc { .. } => None,
+        }
+    }
+
+    fn split(&mut self, dir: Dir) {
+        let Some(index) = self.active else { return };
+        let Some(target) = self.active_pane() else {
+            self.new_tab(None);
+            return;
+        };
+        let (cwd, mut size) = match self.panes.get(&target) {
+            Some(p) => (p.current_dir(), p.size),
+            None => return,
+        };
+        match dir {
+            Dir::Horizontal => size.cols = (size.cols / 2).max(10),
+            Dir::Vertical => size.lines = (size.lines / 2).max(3),
+        }
+        let project_path = self.projects[index].path.clone();
+        if let Some(id) = self.spawn_pane(&project_path, &cwd, size) {
+            let project = &mut self.projects[index];
+            if let Some(Tab::Term { root, active, zoomed }) = project.tabs.get_mut(project.active_tab) {
+                root.split(target, id, dir);
+                *active = id;
+                *zoomed = false;
+            }
+        }
+        self.focus = Focus::Main;
+        self.dirty = true;
+    }
+
+    fn close_pane(&mut self, id: PaneId, ask: bool) {
+        if ask {
+            if let Some(name) = self.panes.get(&id).and_then(|p| p.foreground_process()) {
+                self.modal = Modal::Confirm {
+                    title: "Fermer ce terminal ?".into(),
+                    body: format!("« {name} » est encore en cours d'exécution."),
+                    action: Pending::ClosePane(id),
+                };
+                return;
+            }
+        }
+        let Some(path) = self.pane_project.remove(&id) else { return };
+        self.panes.remove(&id);
+        if self.selecting == Some(id) {
+            self.selecting = None;
+        }
+        let Some(index) = self.project_index(&path) else { return };
+        let project = &mut self.projects[index];
+        let mut empty_tab = None;
+        for (t, tab) in project.tabs.iter_mut().enumerate() {
+            if let Tab::Term { root, active, zoomed } = tab {
+                if root.panes().contains(&id) {
+                    if root.remove(id) {
+                        if *active == id {
+                            *active = root.panes()[0];
+                        }
+                        *zoomed = false;
+                    } else {
+                        empty_tab = Some(t);
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(t) = empty_tab {
+            project.tabs.remove(t);
+            if project.active_tab >= project.tabs.len() {
+                project.active_tab = project.tabs.len().saturating_sub(1);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn close_current(&mut self) {
+        let Some(project) = self.project() else { return };
+        match project.tabs.get(project.active_tab) {
+            Some(Tab::Term { active, .. }) => {
+                let id = *active;
+                self.close_pane(id, true);
+            }
+            Some(Tab::Doc { .. }) => self.close_doc_tab(),
+            None => {}
+        }
+    }
+
+    fn close_doc_tab(&mut self) {
+        if let Some(project) = self.project_mut() {
+            if matches!(project.tabs.get(project.active_tab), Some(Tab::Doc { .. })) {
+                project.tabs.remove(project.active_tab);
+                if project.active_tab >= project.tabs.len() {
+                    project.active_tab = project.tabs.len().saturating_sub(1);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        if let Some(project) = self.project_mut() {
+            if index < project.tabs.len() {
+                project.active_tab = index;
+            }
+        }
+        self.focus = Focus::Main;
+        self.dirty = true;
+    }
+
+    fn cycle_tab(&mut self, step: isize) {
+        if let Some(project) = self.project_mut() {
+            let n = project.tabs.len() as isize;
+            if n > 0 {
+                project.active_tab = ((project.active_tab as isize + step).rem_euclid(n)) as usize;
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn focus_direction(&mut self, dx: i32, dy: i32) {
+        let Some(current) = self.active_pane() else { return };
+        let Some(cur) = self.hit.panes.iter().find(|(id, _)| *id == current).map(|(_, r)| *r) else { return };
+        let (cx, cy) = (cur.x as i32 + cur.width as i32 / 2, cur.y as i32 + cur.height as i32 / 2);
+        let mut best: Option<(PaneId, i32)> = None;
+        for (id, r) in &self.hit.panes {
+            if *id == current {
+                continue;
+            }
+            let (vx, vy) = (r.x as i32 + r.width as i32 / 2 - cx, r.y as i32 + r.height as i32 / 2 - cy);
+            let along = vx * dx + vy * dy;
+            if along <= 0 {
+                continue;
+            }
+            let score = along + 2 * (vx * dy - vy * dx).abs();
+            if best.is_none_or(|(_, s)| score < s) {
+                best = Some((*id, score));
+            }
+        }
+        if let Some((id, _)) = best {
+            self.set_active_pane(id);
+        }
+    }
+
+    fn set_active_pane(&mut self, id: PaneId) {
+        if let Some(project) = self.project_mut() {
+            if let Some(Tab::Term { active, .. }) = project.tabs.get_mut(project.active_tab) {
+                *active = id;
+            }
+        }
+        self.focus = Focus::Main;
+        self.dirty = true;
+    }
+
+    fn toggle_zoom(&mut self) {
+        if let Some(project) = self.project_mut() {
+            if let Some(Tab::Term { zoomed, .. }) = project.tabs.get_mut(project.active_tab) {
+                *zoomed = !*zoomed;
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn running_processes(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (id, pane) in &self.panes {
+            if let Some(name) = pane.foreground_process() {
+                let project = self.pane_project.get(id).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                names.push(format!("{name} ({project})"));
+            }
+        }
+        names.sort();
+        names
+    }
+
+    fn request_quit(&mut self) {
+        let running = self.running_processes();
+        if running.is_empty() {
+            self.quit = true;
+        } else {
+            self.modal = Modal::Confirm {
+                title: "Quitter Sidetty ?".into(),
+                body: format!("Toujours en cours d'exécution : {}.", running.join(", ")),
+                action: Pending::Quit,
+            };
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.save_state();
+        for pane in self.panes.values() {
+            pane.shutdown();
+        }
+    }
+
+    // ------------------------------------------------------------------ //
+    // Messages
+    // ------------------------------------------------------------------ //
+
+    pub fn toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), false, Instant::now()));
+        self.dirty = true;
+    }
+
+    pub fn error(&mut self, title: &str, body: &str) {
+        let mut body = body.to_string();
+        if body.contains("terminal prompts disabled") || body.contains("Permission denied") || body.contains("could not read Username") {
+            body.push_str("\n\nAuthentification requise : lance la commande une fois dans un terminal pour enregistrer tes identifiants.");
+        }
+        self.modal = Modal::Error { title: title.to_string(), body, scroll: 0 };
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------ //
+    // Git
+    // ------------------------------------------------------------------ //
+
+    fn request_refresh(&mut self, index: usize, delay: Duration, auto: bool) {
+        let now = Instant::now();
+        let project = &mut self.projects[index];
+        let mut due = now + delay;
+        if auto && project.next_auto > due {
+            due = project.next_auto;
+        }
+        project.refresh_due = Some(match project.refresh_due {
+            Some(existing) if auto => existing.min(due),
+            Some(existing) => existing.min(due),
+            None => due,
+        });
+    }
+
+    fn start_refresh(&mut self, index: usize) {
+        let project = &mut self.projects[index];
+        if project.inflight {
+            project.again = true;
+            project.refresh_due = None;
+            return;
+        }
+        project.inflight = true;
+        project.refresh_due = None;
+        project.last_poll = Instant::now();
+        let path = project.path.clone();
+        let repo = project.repo.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let start = Instant::now();
+            let repo = repo.or_else(|| Repo::discover(&path));
+            let status = repo.as_ref().map(|r| r.status());
+            let _ = tx.send(AppEvent::Git(GitMsg::Status { project: path, repo, status, cost: start.elapsed() }));
+        });
+    }
+
+    fn reload_graph(&mut self, force: bool) {
+        let all = self.all_branches;
+        let Some(index) = self.active else { return };
+        let project = &mut self.projects[index];
+        let Some(repo) = project.repo.clone() else { return };
+        let st = project.status.as_ref();
+        let key: GraphKey = (st.map(|s| s.refs_sig).unwrap_or(0), st.and_then(|s| s.oid.clone()), st.and_then(|s| s.upstream.clone()), all);
+        if !force && project.graph_key.as_ref() == Some(&key) {
+            return;
+        }
+        project.graph_key = Some(key.clone());
+        let limit = project.graph_limit;
+        let path = project.path.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let commits = repo.log(limit, all);
+            let count = commits.len();
+            let (rows, lanes) = graph::build(commits);
+            let _ = tx.send(AppEvent::Git(GitMsg::Log { project: path, key, rows, lanes, count }));
+        });
+    }
+
+    fn git_op<F>(&mut self, desc: &str, success: Option<String>, commit: bool, op: F)
+    where
+        F: FnOnce(&Repo) -> git::GitResult<String> + Send + 'static,
+    {
+        let Some(project) = self.project() else { return };
+        let Some(repo) = project.repo.clone() else {
+            self.toast("Ce dossier n'est pas un dépôt git");
+            return;
+        };
+        let path = project.path.clone();
+        let tx = self.tx.clone();
+        let desc = desc.to_string();
+        self.busy += 1;
+        self.dirty = true;
+        thread::spawn(move || {
+            let result = {
+                let _guard = GIT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+                op(&repo)
+            };
+            let _ = tx.send(AppEvent::Git(GitMsg::Done { project: path, desc, result, success, commit }));
+        });
+    }
+
+    fn init_repo(&mut self) {
+        let Some(project) = self.project() else { return };
+        let path = project.path.clone();
+        let tx = self.tx.clone();
+        self.busy += 1;
+        thread::spawn(move || {
+            let result = git::run(&path, &["init"], None).and_then(|o| {
+                if o.code == 0 { Ok(String::new()) } else { Err(String::from_utf8_lossy(&o.stderr).into_owned()) }
+            });
+            let _ = tx.send(AppEvent::Git(GitMsg::Done { project: path, desc: "Initialisation".into(), result, success: Some("Dépôt git initialisé".into()), commit: false }));
+        });
+    }
+
+    fn open_document(&mut self, key: String, title: String, subtitle: String, load: Box<dyn FnOnce() -> git::GitResult<String> + Send>) {
+        let Some(index) = self.active else { return };
+        let project = &mut self.projects[index];
+        let existing = project.tabs.iter().position(|t| matches!(t, Tab::Doc { key: k, .. } if *k == key));
+        match existing {
+            Some(i) => {
+                project.active_tab = i;
+                if let Tab::Doc { loading, .. } = &mut project.tabs[i] {
+                    *loading = true;
+                }
+            }
+            None => {
+                project.tabs.push(Tab::Doc { key: key.clone(), title, subtitle, lines: Vec::new(), scroll: 0, loading: true });
+                project.active_tab = project.tabs.len() - 1;
+            }
+        }
+        let path = project.path.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = load();
+            let _ = tx.send(AppEvent::Git(GitMsg::Document { project: path, key, result }));
+        });
+        self.focus = Focus::Main;
+        self.dirty = true;
+    }
+
+    fn open_change(&mut self, change: Change) {
+        let Some(repo) = self.project().and_then(|p| p.repo.clone()) else { return };
+        let name = Path::new(&change.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let suffix = match change.group {
+            Group::Staged => " (indexé)",
+            Group::Untracked => " (nouveau)",
+            Group::Conflict => " (conflit)",
+            Group::Unstaged => "",
+        };
+        let key = format!("diff:{:?}:{}", change.group, change.path);
+        let subtitle = format!("{} — {}", change.path, change.label());
+        self.open_document(key, format!("Δ {name}{suffix}"), subtitle, Box::new(move || repo.diff_change(&change)));
+    }
+
+    fn open_commit(&mut self, commit: Commit) {
+        let Some(repo) = self.project().and_then(|p| p.repo.clone()) else { return };
+        let short: String = commit.sha.chars().take(7).collect();
+        let subject: String = commit.subject.chars().take(24).collect();
+        let sha = commit.sha.clone();
+        self.open_document(
+            format!("commit:{sha}"),
+            format!("● {short} {subject}"),
+            format!("{short} · {} · {}", commit.author, util::relative_short(commit.date)),
+            Box::new(move || repo.show_commit(&sha)),
+        );
+    }
+
+    fn selected_change(&self) -> Option<Change> {
+        self.project()?.changes().get(self.sel_change).cloned()
+    }
+
+    fn stage_toggle(&mut self, change: Change) {
+        let paths = change.paths();
+        if change.group == Group::Staged {
+            self.git_op("Retrait de l'index", None, false, move |r| r.unstage(&paths).map(|_| String::new()));
+        } else {
+            self.git_op("Indexation", None, false, move |r| r.stage(&paths).map(|_| String::new()));
+        }
+    }
+
+    fn ask_discard(&mut self, changes: Vec<Change>) {
+        let changes: Vec<Change> = changes.into_iter().filter(|c| matches!(c.group, Group::Unstaged | Group::Untracked)).collect();
+        if changes.is_empty() {
+            self.toast("Rien à annuler ici (fichier indexé : retire-le d'abord de l'index)");
+            return;
+        }
+        let untracked = changes.iter().filter(|c| c.group == Group::Untracked).count();
+        let title = if changes.len() == 1 {
+            format!("Annuler les modifications de « {} » ?", changes[0].path)
+        } else {
+            format!("Annuler les modifications de {} fichiers ?", changes.len())
+        };
+        let mut body = "Les modifications non indexées seront perdues.".to_string();
+        if untracked > 0 {
+            body.push_str(&format!(" {untracked} fichier(s) non suivi(s) seront supprimés définitivement."));
+        }
+        self.modal = Modal::Confirm { title, body, action: Pending::Discard(changes) };
+    }
+
+    fn commit(&mut self, message: String, amend: bool, push: bool) {
+        let Some(st) = self.project().and_then(|p| p.status.clone()) else { return };
+        if !st.conflicts.is_empty() {
+            self.toast("Résous et indexe d'abord les conflits");
+            return;
+        }
+        if message.trim().is_empty() && !amend {
+            self.toast("Écris d'abord un message de commit (c)");
+            return;
+        }
+        let stage_all = st.staged.is_empty() && !amend;
+        if stage_all && st.unstaged.is_empty() && st.untracked.is_empty() {
+            self.toast("Rien à committer");
+            return;
+        }
+        let verb = if amend { "Commit modifié" } else { "Commit créé" };
+        let success = format!("{verb}{}", if push { " et poussé" } else { "" });
+        self.git_op("Commit", Some(success), true, move |r| {
+            let out = r.commit(&message, amend, stage_all)?;
+            if push {
+                r.push()?;
+            }
+            Ok(out)
+        });
+    }
+
+    fn network(&mut self, label: &'static str, which: &'static str) {
+        self.git_op(label, Some(format!("{label} terminé")), false, move |r| match which {
+            "fetch" => r.fetch(),
+            "pull" => r.pull(),
+            "push" => r.push(),
+            _ => r.sync(),
+        });
+    }
+
+    fn generate_message(&mut self) {
+        if !self.claude {
+            self.toast("Claude Code (commande claude) introuvable");
+            return;
+        }
+        let Some(project) = self.project() else { return };
+        let Some(repo) = project.repo.clone() else { return };
+        let path = project.path.clone();
+        let tx = self.tx.clone();
+        self.ai_busy = true;
+        self.toast("Claude rédige le message…");
+        thread::spawn(move || {
+            let result = git::generate_commit_message(&repo);
+            let _ = tx.send(AppEvent::Git(GitMsg::AiMessage { project: path, result }));
+        });
+    }
+
+    fn open_branches(&mut self) {
+        let Some(project) = self.project() else { return };
+        let Some(repo) = project.repo.clone() else { return };
+        let path = project.path.clone();
+        let tx = self.tx.clone();
+        self.modal = Modal::Branches { filter: TextInput::default(), list: Vec::new(), selected: 0, loading: true };
+        thread::spawn(move || {
+            let result = repo.branches();
+            let _ = tx.send(AppEvent::Git(GitMsg::Branches { project: path, result }));
+        });
+        self.dirty = true;
+    }
+
+    fn open_message(&mut self, amend: bool) {
+        let draft = self.project().map(|p| p.draft.clone()).unwrap_or_default();
+        if self.project().and_then(|p| p.repo.as_ref()).is_none() {
+            self.toast("Ce dossier n'est pas un dépôt git");
+            return;
+        }
+        self.modal = Modal::Message { input: TextInput::new(&draft), amend };
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------ //
+    // Boucle : événements reçus
+    // ------------------------------------------------------------------ //
+
+    pub fn handle(&mut self, event: AppEvent) {
+        match event {
+            AppEvent::Input(ev) => self.handle_input(ev),
+            AppEvent::Term(id, ev) => self.handle_term(id, ev),
+            AppEvent::Git(msg) => self.handle_git(msg),
+        }
+    }
+
+    fn handle_term(&mut self, id: PaneId, event: TermEvent) {
+        let Some(pane) = self.panes.get_mut(&id) else { return };
+        match event {
+            TermEvent::Wakeup => {
+                pane.pending.store(false, std::sync::atomic::Ordering::Release);
+                self.dirty = true;
+                if let Some(path) = self.pane_project.get(&id).cloned() {
+                    if let Some(index) = self.project_index(&path) {
+                        let now = Instant::now();
+                        let project = &mut self.projects[index];
+                        project.last_output = now;
+                        if Some(index) != self.active && project.activity != Activity::Bell {
+                            project.activity = Activity::Running;
+                        }
+                        // Un terminal qui écrit, c'est souvent un fichier qui change.
+                        if project.refresh_due.is_none() {
+                            self.request_refresh(index, Duration::from_secs(2), true);
+                        }
+                    }
+                }
+            }
+            TermEvent::Title(title) => {
+                pane.title = title;
+                self.dirty = true;
+            }
+            TermEvent::ResetTitle => {
+                pane.title.clear();
+                self.dirty = true;
+            }
+            TermEvent::PtyWrite(text) => pane.write(text.into_bytes()),
+            TermEvent::ColorRequest(index, format) => {
+                let rgb = match self.theme.as_ref().and_then(|t| t.color_for_index(index)) {
+                    Some((r, g, b)) => Rgb { r, g, b },
+                    None => default_color(index),
+                };
+                pane.write(format(rgb).into_bytes());
+            }
+            TermEvent::TextAreaSizeRequest(format) => {
+                let size = WindowSize { num_lines: pane.size.lines as u16, num_cols: pane.size.cols as u16, cell_width: 8, cell_height: 16 };
+                pane.write(format(size).into_bytes());
+            }
+            TermEvent::ClipboardStore(_, text) => util::copy_to_clipboard(&text, &mut self.clipboard),
+            TermEvent::Bell => {
+                let visible = self.active_pane() == Some(id) && self.focused_window;
+                if !visible {
+                    if let Some(index) = self.pane_project.get(&id).cloned().and_then(|p| self.project_index(&p)) {
+                        if Some(index) != self.active {
+                            self.projects[index].activity = Activity::Bell;
+                        }
+                    }
+                    // Relaie la sonnerie au terminal hôte (notification, icône d'urgence).
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(b"\x07");
+                    let _ = out.flush();
+                }
+                self.dirty = true;
+            }
+            TermEvent::ChildExit(_) | TermEvent::Exit => {
+                if let Some(pane) = self.panes.get_mut(&id) {
+                    pane.exited = true;
+                }
+                self.close_pane(id, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_git(&mut self, msg: GitMsg) {
+        self.dirty = true;
+        match msg {
+            GitMsg::Status { project, repo, status, cost } => {
+                let Some(index) = self.project_index(&project) else { return };
+                let p = &mut self.projects[index];
+                p.inflight = false;
+                p.repo = repo;
+                p.next_auto = Instant::now() + (cost * 6).min(Duration::from_secs(30));
+                match status {
+                    Some(Ok(st)) => p.status = Some(st),
+                    Some(Err(_)) => {
+                        p.status = None;
+                        p.repo = None; // nouvelle découverte la prochaine fois
+                    }
+                    None => p.status = None,
+                }
+                if p.again {
+                    p.again = false;
+                    self.request_refresh(index, Duration::from_millis(100), false);
+                }
+                if Some(index) == self.active {
+                    let n = self.projects[index].changes().len();
+                    if self.sel_change >= n {
+                        self.sel_change = n.saturating_sub(1);
+                    }
+                    self.reload_graph(false);
+                }
+            }
+            GitMsg::Log { project, key, rows, lanes, count } => {
+                let Some(index) = self.project_index(&project) else { return };
+                let p = &mut self.projects[index];
+                if p.graph_key.as_ref() != Some(&key) {
+                    return; // résultat périmé
+                }
+                p.graph_has_more = count >= p.graph_limit;
+                p.graph = rows;
+                p.graph_lanes = lanes;
+                if self.sel_commit >= p.graph.len() {
+                    self.sel_commit = p.graph.len().saturating_sub(1);
+                }
+            }
+            GitMsg::Done { project, desc, result, success, commit } => {
+                self.busy = self.busy.saturating_sub(1);
+                let index = self.project_index(&project);
+                match result {
+                    Ok(_) => {
+                        if commit {
+                            if let Some(i) = index {
+                                self.projects[i].draft.clear();
+                            }
+                        }
+                        if let Some(msg) = success {
+                            self.toast(msg);
+                        }
+                    }
+                    Err(e) => self.error(&format!("{desc} : échec"), &e),
+                }
+                if let Some(i) = index {
+                    if self.projects[i].repo.is_none() {
+                        self.projects[i].repo = Repo::discover(&project);
+                    }
+                    self.request_refresh(i, Duration::ZERO, false);
+                }
+            }
+            GitMsg::Branches { project, result } => {
+                if self.project().map(|p| p.path != project).unwrap_or(true) {
+                    return;
+                }
+                match result {
+                    Ok(branches) => {
+                        if let Modal::Branches { list, loading, .. } = &mut self.modal {
+                            *list = branches;
+                            *loading = false;
+                        }
+                    }
+                    Err(e) => self.error("Branches", &e),
+                }
+            }
+            GitMsg::Document { project, key, result } => {
+                let Some(index) = self.project_index(&project) else { return };
+                for tab in &mut self.projects[index].tabs {
+                    if let Tab::Doc { key: k, lines, loading, scroll, .. } = tab {
+                        if *k == key {
+                            *loading = false;
+                            *lines = match &result {
+                                Ok(text) => ui::render_diff(text),
+                                Err(e) => vec![Line::from(format!("Impossible d'afficher le diff : {e}"))],
+                            };
+                            if *scroll >= lines.len() {
+                                *scroll = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            GitMsg::AiMessage { project, result } => {
+                self.ai_busy = false;
+                match result {
+                    Ok(text) => {
+                        if let Some(index) = self.project_index(&project) {
+                            self.projects[index].draft = text.clone();
+                        }
+                        if self.project().map(|p| p.path == project).unwrap_or(false) {
+                            if let Modal::Message { input, .. } = &mut self.modal {
+                                *input = TextInput::new(&text);
+                            } else {
+                                self.modal = Modal::Message { input: TextInput::new(&text), amend: false };
+                            }
+                        }
+                        self.toast("Message généré : Entrée pour valider le commit");
+                    }
+                    Err(e) => self.error("Génération du message", &e),
+                }
+            }
+        }
+    }
+
+    /// Appelé régulièrement : rafraîchissements git, pastilles d'activité, messages.
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        if let Some(index) = self.active {
+            let p = &self.projects[index];
+            if self.focused_window && p.refresh_due.is_none() && !p.inflight && now.duration_since(p.last_poll) >= POLL_ACTIVE {
+                self.request_refresh(index, Duration::ZERO, true);
+            }
+        }
+        if self.focused_window && now.duration_since(self.last_others_poll) >= POLL_OTHERS {
+            self.last_others_poll = now;
+            for i in 0..self.projects.len() {
+                if Some(i) != self.active {
+                    self.request_refresh(i, Duration::ZERO, true);
+                }
+            }
+        }
+        // La pastille « en cours » clignote : on redessine deux fois par seconde.
+        if self.projects.iter().any(|p| p.activity == Activity::Running) {
+            self.dirty = true;
+        }
+        for i in 0..self.projects.len() {
+            if self.projects[i].refresh_due.is_some_and(|due| due <= now) {
+                self.start_refresh(i);
+            }
+            let p = &mut self.projects[i];
+            if p.activity == Activity::Running && now.duration_since(p.last_output) > QUIET_AFTER {
+                p.activity = Activity::Done;
+                self.dirty = true;
+            }
+        }
+        if let Some((_, error, at)) = &self.toast {
+            let ttl = if *error { 8 } else { 4 };
+            if now.duration_since(*at) > Duration::from_secs(ttl) {
+                self.toast = None;
+                self.dirty = true;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ //
+    // Clavier
+    // ------------------------------------------------------------------ //
+
+    fn handle_input(&mut self, event: Event) {
+        let was_dirty = self.dirty;
+        self.dirty = true;
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat => self.handle_key(key),
+            Event::Mouse(mouse) => {
+                if mouse.kind == MouseEventKind::Moved {
+                    self.dirty = was_dirty; // un simple survol ne redessine rien
+                }
+                self.handle_mouse(mouse)
+            }
+            Event::Paste(text) => self.handle_paste(&text),
+            Event::FocusGained => {
+                self.focused_window = true;
+                if let Some(i) = self.active {
+                    self.request_refresh(i, Duration::ZERO, false);
+                }
+            }
+            Event::FocusLost => self.focused_window = false,
+            _ => {}
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        match &mut self.modal {
+            Modal::Message { input, .. } => input.insert_str(text),
+            Modal::AddProject { input } => input.insert_str(text.trim()),
+            Modal::Branches { filter, .. } => filter.insert_str(text.trim()),
+            Modal::None => {
+                if self.focus == Focus::Main {
+                    if let Some(pane) = self.active_pane().and_then(|id| self.panes.get(&id)) {
+                        pane.paste(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let is_palette = ctrl && matches!(key.code, KeyCode::Char(' ') | KeyCode::Char('@'));
+        if !matches!(self.modal, Modal::None) {
+            self.handle_modal_key(key);
+            return;
+        }
+        if is_palette {
+            self.open_palette(PaletteKind::Commands);
+            return;
+        }
+        if let Some(action) = shortcut_action(&key) {
+            self.run_action(action);
+            return;
+        }
+        if self.focus == Focus::Sidebar {
+            self.handle_sidebar_key(key);
+            return;
+        }
+        let Some(project) = self.project() else {
+            if key.code == KeyCode::Char('o') {
+                self.open_add_project();
+            }
+            return;
+        };
+        match project.tabs.get(project.active_tab) {
+            Some(Tab::Term { active, .. }) => {
+                let id = *active;
+                if let Some(pane) = self.panes.get(&id) {
+                    if let Some(bytes) = keys::encode(key, pane.mode()) {
+                        pane.send_input(bytes);
+                    }
+                }
+            }
+            Some(Tab::Doc { .. }) => self.handle_doc_key(key),
+            None => {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char('t')) {
+                    self.new_tab(None);
+                }
+            }
+        }
+    }
+
+    pub fn open_palette(&mut self, kind: PaletteKind) {
+        self.modal = Modal::Palette { filter: TextInput::default(), selected: 0, kind };
+        self.dirty = true;
+    }
+
+    /// Entrées de la palette de commandes (la même liste que dans la version GTK).
+    pub fn palette_entries(&self, kind: PaletteKind) -> Vec<Entry> {
+        fn e(label: impl Into<String>, keys: &'static str, action: Action) -> Entry {
+            Entry { label: label.into(), keys, action }
+        }
+        let mut v = Vec::new();
+        if kind == PaletteKind::Themes {
+            let current = self.theme.as_ref().map(|t| t.id.clone());
+            let mark = |id: Option<&str>| if current.as_deref() == id { "✓" } else { "" };
+            v.push(e("Système (couleurs du terminal hôte)", mark(None), Action::SetTheme(None)));
+            for t in themes::all() {
+                let m = mark(Some(&t.id));
+                v.push(e(t.name.clone(), m, Action::SetTheme(Some(t.id.clone()))));
+            }
+            return v;
+        }
+        v.push(e("Terminal : nouvel onglet", "Alt+Maj+T", Action::NewTab));
+        v.push(e("Terminal : diviser à droite", "Alt+Maj+D", Action::SplitRight));
+        v.push(e("Terminal : diviser en bas", "Alt+Maj+E", Action::SplitDown));
+        v.push(e("Terminal : fermer le panneau", "Alt+Maj+W", Action::ClosePane));
+        v.push(e("Terminal : plein écran du panneau", "Alt+Maj+Z", Action::Zoom));
+        v.push(e("Terminal : égaliser les panneaux", "", Action::Equalize));
+        v.push(e("Terminal : onglet suivant", "Alt+Maj+N", Action::NextTab));
+        v.push(e("Terminal : onglet précédent", "Alt+Maj+P", Action::PrevTab));
+        v.push(e("Projet : ajouter un dossier…", "Alt+Maj+O", Action::AddProject));
+        v.push(e("Projet : suivant", "Alt+Maj+PgSuiv", Action::NextProject));
+        v.push(e("Projet : précédent", "Alt+Maj+PgPréc", Action::PrevProject));
+        for (i, p) in self.projects.iter().enumerate() {
+            v.push(e(format!("Projet : ouvrir « {} »", p.name), "", Action::OpenProject(i)));
+        }
+        v.push(e("Git : aller au panneau git", "Alt+Maj+G", Action::GitPanel));
+        v.push(e("Git : écrire le message de commit", "Alt+Maj+C", Action::CommitMessage));
+        v.push(e("Git : commit", "", Action::Commit));
+        v.push(e("Git : commit et push", "", Action::CommitPush));
+        v.push(e("Git : modifier le dernier commit (amend)", "", Action::Amend));
+        if self.claude {
+            v.push(e("Git : rédiger le message avec Claude", "", Action::Generate));
+        }
+        v.push(e("Git : synchroniser (pull puis push)", "", Action::Sync));
+        v.push(e("Git : pull", "", Action::Pull));
+        v.push(e("Git : push", "", Action::Push));
+        v.push(e("Git : fetch", "", Action::Fetch));
+        v.push(e("Git : branches…", "", Action::Branches));
+        v.push(e("Git : tout indexer", "", Action::StageAll));
+        v.push(e("Git : tout retirer de l'index", "", Action::UnstageAll));
+        v.push(e("Git : remiser les modifications (stash)", "", Action::Stash));
+        v.push(e("Git : appliquer la dernière remise (stash pop)", "", Action::StashPop));
+        v.push(e("Git : actualiser", "Alt+Maj+R", Action::Refresh));
+        v.push(e(
+            if self.all_branches { "Git : graphe, branche courante seulement" } else { "Git : graphe, toutes les branches" },
+            "",
+            Action::ToggleAllBranches,
+        ));
+        v.push(e("Affichage : barre latérale", "Alt+Maj+B", Action::ToggleSidebar));
+        v.push(e("Affichage : élargir la barre latérale", "", Action::SidebarWider));
+        v.push(e("Affichage : rétrécir la barre latérale", "", Action::SidebarNarrower));
+        v.push(e("Affichage : agrandir le graphe", "", Action::GraphBigger));
+        v.push(e("Affichage : réduire le graphe", "", Action::GraphSmaller));
+        v.push(e("Affichage : thème…", "", Action::ThemeMenu));
+        v.push(e("Aide : raccourcis clavier", "Alt+Maj+H", Action::Help));
+        v.push(e("Quitter sidetty", "Alt+Maj+Q", Action::Quit));
+        v
+    }
+
+    pub fn run_action(&mut self, action: Action) {
+        self.dirty = true;
+        match action {
+            Action::NewTab => self.new_tab(None),
+            Action::SplitRight => self.split(Dir::Horizontal),
+            Action::SplitDown => self.split(Dir::Vertical),
+            Action::ClosePane => self.close_current(),
+            Action::Zoom => self.toggle_zoom(),
+            Action::Equalize => {
+                if let Some(project) = self.project_mut() {
+                    if let Some(Tab::Term { root, .. }) = project.tabs.get_mut(project.active_tab) {
+                        root.equalize();
+                    }
+                }
+            }
+            Action::NextTab => self.cycle_tab(1),
+            Action::PrevTab => self.cycle_tab(-1),
+            Action::Focus(dx, dy) => self.focus_direction(dx, dy),
+            Action::AddProject => self.open_add_project(),
+            Action::NextProject => self.cycle_project(1),
+            Action::PrevProject => self.cycle_project(-1),
+            Action::OpenProject(i) => {
+                self.activate(i);
+                self.focus = Focus::Main;
+            }
+            Action::GitPanel => {
+                self.sidebar_visible = true;
+                self.focus = Focus::Sidebar;
+                self.section = Section::Changes;
+            }
+            Action::CommitMessage => self.open_message(false),
+            Action::Commit | Action::CommitPush => {
+                let draft = self.project().map(|p| p.draft.clone()).unwrap_or_default();
+                if draft.trim().is_empty() {
+                    self.open_message(false);
+                } else {
+                    self.commit(draft, false, matches!(action, Action::CommitPush));
+                }
+            }
+            Action::Amend => self.open_message(true),
+            Action::Generate => self.generate_message(),
+            Action::Sync => self.network("Synchronisation", "sync"),
+            Action::Pull => self.network("Pull", "pull"),
+            Action::Push => self.network("Push", "push"),
+            Action::Fetch => self.network("Fetch", "fetch"),
+            Action::Branches => self.open_branches(),
+            Action::StageAll => self.git_op("Indexation", None, false, |r| r.stage_all().map(|_| String::new())),
+            Action::UnstageAll => self.git_op("Retrait de l'index", None, false, |r| r.unstage_all().map(|_| String::new())),
+            Action::Stash => self.git_op("Remise", Some("Modifications remisées (stash)".into()), false, |r| r.stash()),
+            Action::StashPop => self.git_op("Application de la remise", Some("Remise appliquée".into()), false, |r| r.stash_pop()),
+            Action::Refresh => {
+                if let Some(i) = self.active {
+                    self.request_refresh(i, Duration::ZERO, false);
+                    self.reload_graph(true);
+                }
+            }
+            Action::ToggleAllBranches => {
+                self.all_branches = !self.all_branches;
+                self.toast(if self.all_branches { "Graphe : toutes les branches" } else { "Graphe : branche courante" });
+                self.save_state();
+                self.reload_graph(true);
+            }
+            Action::ToggleSidebar => {
+                self.sidebar_visible = !self.sidebar_visible;
+                if !self.sidebar_visible {
+                    self.focus = Focus::Main;
+                }
+            }
+            Action::SidebarWider => {
+                self.sidebar_width = (self.sidebar_width + 4).min(120);
+                self.save_state();
+            }
+            Action::SidebarNarrower => {
+                self.sidebar_width = self.sidebar_width.saturating_sub(4).max(24);
+                self.save_state();
+            }
+            Action::GraphBigger | Action::GraphSmaller => {
+                let current = self.hit.graph_area.height.max(3);
+                let next = if matches!(action, Action::GraphBigger) { current + 3 } else { current.saturating_sub(3).max(3) };
+                self.graph_height = Some(next);
+                self.save_state();
+            }
+            Action::ThemeMenu => self.open_palette(PaletteKind::Themes),
+            Action::SetTheme(id) => {
+                self.theme = id.as_deref().and_then(themes::find);
+                let name = self.theme.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| "Système".into());
+                self.toast(format!("Thème : {name}"));
+                self.save_state();
+            }
+            Action::Help => self.modal = Modal::Help,
+            Action::OpenPalette => self.open_palette(PaletteKind::Commands),
+            Action::Quit => self.request_quit(),
+        }
+    }
+
+    fn cycle_project(&mut self, step: isize) {
+        let n = self.projects.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let current = self.active.unwrap_or(0) as isize;
+        self.activate(((current + step).rem_euclid(n)) as usize);
+    }
+
+    fn open_add_project(&mut self) {
+        let start = self
+            .project()
+            .and_then(|p| p.path.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(util::home_dir);
+        let mut text = util::shorten_home(&start);
+        if !text.ends_with('/') {
+            text.push('/');
+        }
+        self.modal = Modal::AddProject { input: TextInput::new(&text) };
+    }
+
+    fn handle_doc_key(&mut self, key: KeyEvent) {
+        let height = self.hit.doc_area.map(|r| r.height as usize).unwrap_or(20);
+        let Some(project) = self.project_mut() else { return };
+        let Some(Tab::Doc { lines, scroll, .. }) = project.tabs.get_mut(project.active_tab) else { return };
+        let max = lines.len().saturating_sub(height);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(max),
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::PageDown | KeyCode::Char(' ') => *scroll = (*scroll + height.saturating_sub(2)).min(max),
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(height.saturating_sub(2)),
+            KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => *scroll = max,
+            KeyCode::Esc | KeyCode::Char('q') => self.close_doc_tab(),
+            _ => {}
+        }
+    }
+
+    fn handle_sidebar_key(&mut self, key: KeyEvent) {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        match key.code {
+            KeyCode::Esc => {
+                self.focus = Focus::Main;
+                return;
+            }
+            KeyCode::Tab => {
+                self.section = match self.section {
+                    Section::Projects => Section::Changes,
+                    Section::Changes => Section::Graph,
+                    Section::Graph => Section::Projects,
+                };
+                return;
+            }
+            KeyCode::BackTab => {
+                self.section = match self.section {
+                    Section::Projects => Section::Graph,
+                    Section::Changes => Section::Projects,
+                    Section::Graph => Section::Changes,
+                };
+                return;
+            }
+            KeyCode::Up | KeyCode::Char('k') => return self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => return self.move_selection(1),
+            KeyCode::PageUp => return self.move_selection(-10),
+            KeyCode::PageDown => return self.move_selection(10),
+            KeyCode::Home => return self.move_selection(-100_000),
+            KeyCode::End => return self.move_selection(100_000),
+            _ => {}
+        }
+        // Actions communes à toute la barre latérale.
+        match key.code {
+            KeyCode::Char('c') => return self.open_message(false),
+            KeyCode::Char('m') => return self.open_message(true),
+            KeyCode::Char('p') if !shift => return self.network("Push", "push"),
+            KeyCode::Char('P') => return self.network("Pull", "pull"),
+            KeyCode::Char('f') => return self.network("Fetch", "fetch"),
+            KeyCode::Char('y') => return self.network("Synchronisation", "sync"),
+            KeyCode::Char('b') => return self.open_branches(),
+            KeyCode::Char('z') => {
+                return self.git_op("Remise", Some("Modifications remisées (stash)".into()), false, |r| r.stash());
+            }
+            KeyCode::Char('Z') => return self.git_op("Application de la remise", Some("Remise appliquée".into()), false, |r| r.stash_pop()),
+            KeyCode::Char('g') => return self.generate_message(),
+            KeyCode::Char('o') | KeyCode::Char('+') => return self.open_add_project(),
+            KeyCode::Char('r') => {
+                if let Some(i) = self.active {
+                    self.request_refresh(i, Duration::ZERO, false);
+                    self.reload_graph(true);
+                }
+                return;
+            }
+            KeyCode::Char('i') => {
+                if self.project().is_some_and(|p| p.repo.is_none()) {
+                    self.init_repo();
+                }
+                return;
+            }
+            KeyCode::Char('O') => {
+                if let Some(op) = self.project().and_then(|p| p.status.as_ref()).and_then(|s| s.operation.clone()) {
+                    self.modal = Modal::Confirm {
+                        title: format!("Abandonner le {op} ?"),
+                        body: "Le dépôt reviendra à son état d'avant l'opération.".into(),
+                        action: Pending::AbortOperation(op),
+                    };
+                }
+                return;
+            }
+            KeyCode::Char('C') => {
+                if let Some(op) = self.project().and_then(|p| p.status.as_ref()).and_then(|s| s.operation.clone()) {
+                    if op != "merge" {
+                        self.git_op(&format!("Poursuite du {op}"), None, false, move |r| r.continue_operation(&op));
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        match self.section {
+            Section::Projects => match key.code {
+                KeyCode::Enter => {
+                    let i = self.sel_project;
+                    self.activate(i);
+                    self.focus = Focus::Main;
+                }
+                KeyCode::Delete | KeyCode::Char('x') | KeyCode::Char('d') => {
+                    if let Some(p) = self.projects.get(self.sel_project) {
+                        let path = p.path.clone();
+                        let name = p.name.clone();
+                        let running: Vec<String> = self
+                            .pane_project
+                            .iter()
+                            .filter(|(_, pp)| **pp == path)
+                            .filter_map(|(id, _)| self.panes.get(id).and_then(|pane| pane.foreground_process()))
+                            .collect();
+                        let body = if running.is_empty() {
+                            "Ses terminaux seront fermés.".to_string()
+                        } else {
+                            format!("Ses terminaux seront fermés. Toujours en cours : {}.", running.join(", "))
+                        };
+                        self.modal = Modal::Confirm { title: format!("Retirer « {name} » de la liste ?"), body, action: Pending::RemoveProject(path) };
+                    }
+                }
+                _ => {}
+            },
+            Section::Changes => {
+                let changes = self.project().map(|p| p.changes()).unwrap_or_default();
+                let selected = changes.get(self.sel_change).cloned();
+                match key.code {
+                    KeyCode::Enter => {
+                        if let Some(change) = selected {
+                            self.open_change(change);
+                        }
+                    }
+                    KeyCode::Char(' ') | KeyCode::Char('s') => {
+                        if let Some(change) = selected {
+                            self.stage_toggle(change);
+                        }
+                    }
+                    KeyCode::Char('u') => {
+                        if let Some(change) = selected.filter(|c| c.group == Group::Staged) {
+                            self.stage_toggle(change);
+                        }
+                    }
+                    KeyCode::Char('x') | KeyCode::Char('d') => {
+                        if let Some(change) = selected {
+                            self.ask_discard(vec![change]);
+                        }
+                    }
+                    KeyCode::Char('X') | KeyCode::Char('D') => {
+                        let all: Vec<Change> = changes.into_iter().filter(|c| matches!(c.group, Group::Unstaged | Group::Untracked)).collect();
+                        self.ask_discard(all);
+                    }
+                    KeyCode::Char('a') => self.git_op("Indexation", None, false, |r| r.stage_all().map(|_| String::new())),
+                    KeyCode::Char('A') => self.git_op("Retrait de l'index", None, false, |r| r.unstage_all().map(|_| String::new())),
+                    _ => {}
+                }
+            }
+            Section::Graph => match key.code {
+                KeyCode::Enter => {
+                    if let Some(commit) = self.project().and_then(|p| p.graph.get(self.sel_commit)).map(|r| r.commit.clone()) {
+                        self.open_commit(commit);
+                    }
+                }
+                KeyCode::Char('v') | KeyCode::Char('a') => {
+                    self.all_branches = !self.all_branches;
+                    self.toast(if self.all_branches { "Graphe : toutes les branches" } else { "Graphe : branche courante" });
+                    self.save_state();
+                    self.reload_graph(true);
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let clamp = |value: usize, len: usize| -> usize {
+            if len == 0 { 0 } else { (value as isize + delta).clamp(0, len as isize - 1) as usize }
+        };
+        match self.section {
+            Section::Projects => self.sel_project = clamp(self.sel_project, self.projects.len()),
+            Section::Changes => {
+                let n = self.project().map(|p| p.changes().len()).unwrap_or(0);
+                self.sel_change = clamp(self.sel_change, n);
+            }
+            Section::Graph => {
+                let n = self.project().map(|p| p.graph.len()).unwrap_or(0);
+                self.sel_commit = clamp(self.sel_commit, n);
+                self.maybe_load_more_graph();
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn maybe_load_more_graph(&mut self) {
+        let Some(index) = self.active else { return };
+        let p = &mut self.projects[index];
+        if p.graph_has_more && self.sel_commit + 20 >= p.graph.len() {
+            p.graph_has_more = false;
+            p.graph_limit += GRAPH_PAGE;
+            self.reload_graph(true);
+        }
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let modal = std::mem::replace(&mut self.modal, Modal::None);
+        match modal {
+            Modal::None => {}
+            Modal::Palette { mut filter, mut selected, kind } => {
+                let entries = filter_entries(self.palette_entries(kind), &filter.text);
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Char(' ') | KeyCode::Char('@') if ctrl => {
+                        // Ctrl+Espace deux fois : envoie Ctrl+Espace au programme.
+                        if let Some(pane) = self.active_pane().and_then(|id| self.panes.get(&id)) {
+                            pane.send_input(vec![0]);
+                        }
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(entry) = entries.into_iter().nth(selected) {
+                            self.run_action(entry.action);
+                        }
+                        return;
+                    }
+                    KeyCode::Down => selected = (selected + 1).min(entries.len().saturating_sub(1)),
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::PageDown => selected = (selected + 10).min(entries.len().saturating_sub(1)),
+                    KeyCode::PageUp => selected = selected.saturating_sub(10),
+                    _ => {
+                        if filter.edit(&key) {
+                            selected = 0;
+                        }
+                    }
+                }
+                self.modal = Modal::Palette { filter, selected, kind };
+            }
+            Modal::Help => {
+                if !matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('?')) {
+                    self.modal = Modal::Help;
+                }
+            }
+            Modal::Error { title, body, scroll } => match key.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
+                KeyCode::Down | KeyCode::Char('j') => self.modal = Modal::Error { title, body, scroll: scroll + 1 },
+                KeyCode::Up | KeyCode::Char('k') => self.modal = Modal::Error { title, body, scroll: scroll.saturating_sub(1) },
+                _ => self.modal = Modal::Error { title, body, scroll },
+            },
+            Modal::Confirm { title, body, action } => match key.code {
+                KeyCode::Enter | KeyCode::Char('o') | KeyCode::Char('O') | KeyCode::Char('y') | KeyCode::Char('Y') => self.run_pending(action),
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {}
+                _ => self.modal = Modal::Confirm { title, body, action },
+            },
+            Modal::Message { mut input, amend } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        if let Some(p) = self.project_mut() {
+                            p.draft = input.text.clone();
+                        }
+                        return;
+                    }
+                    KeyCode::Enter if alt => input.insert('\n'),
+                    KeyCode::Enter => {
+                        if let Some(p) = self.project_mut() {
+                            p.draft = input.text.clone();
+                        }
+                        self.commit(input.text.clone(), amend, false);
+                        return;
+                    }
+                    KeyCode::Char('p') if ctrl => {
+                        if let Some(p) = self.project_mut() {
+                            p.draft = input.text.clone();
+                        }
+                        self.commit(input.text.clone(), amend, true);
+                        return;
+                    }
+                    KeyCode::Char('g') if ctrl => {
+                        if let Some(p) = self.project_mut() {
+                            p.draft = input.text.clone();
+                        }
+                        self.generate_message();
+                    }
+                    KeyCode::Up => {
+                        input.home();
+                        input.left();
+                        input.home();
+                    }
+                    KeyCode::Down => {
+                        input.end();
+                        input.right();
+                    }
+                    _ => {
+                        input.edit(&key);
+                    }
+                }
+                if matches!(self.modal, Modal::None) {
+                    self.modal = Modal::Message { input, amend };
+                }
+            }
+            Modal::AddProject { mut input } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let path = util::expand_path(&input.text);
+                    if path.is_dir() {
+                        self.add_project(&path, true);
+                        self.toast(format!("Projet ajouté : {}", util::shorten_home(&path)));
+                    } else {
+                        self.toast("Ce dossier n'existe pas");
+                        self.modal = Modal::AddProject { input };
+                    }
+                }
+                KeyCode::Tab => {
+                    if let Some(completed) = util::complete_dir(&input.text) {
+                        input = TextInput::new(&completed);
+                    }
+                    self.modal = Modal::AddProject { input };
+                }
+                _ => {
+                    input.edit(&key);
+                    self.modal = Modal::AddProject { input };
+                }
+            },
+            Modal::Branches { mut filter, list, mut selected, loading } => {
+                let visible: Vec<&Branch> = filter_branches(&list, &filter.text);
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Down => selected = (selected + 1).min(visible.len().saturating_sub(1)),
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::Enter => {
+                        let name = filter.text.trim().to_string();
+                        if let Some(branch) = visible.get(selected) {
+                            if !branch.current {
+                                let b = (*branch).clone();
+                                self.switch_branch(b);
+                            }
+                        } else if !name.is_empty() {
+                            self.create_branch(name);
+                        }
+                        return;
+                    }
+                    KeyCode::Char('n') if ctrl => {
+                        let name = filter.text.trim().to_string();
+                        if !name.is_empty() {
+                            self.create_branch(name);
+                        }
+                        return;
+                    }
+                    KeyCode::Char('f') if ctrl => {
+                        if let Some(branch) = visible.get(selected).filter(|b| !b.current) {
+                            let current = self.project().and_then(|p| p.status.as_ref()).and_then(|s| s.branch.clone()).unwrap_or("HEAD".into());
+                            self.modal = Modal::Confirm {
+                                title: "Fusionner la branche ?".into(),
+                                body: format!("Fusionner « {} » dans « {current} ».", branch.name),
+                                action: Pending::Merge(branch.name.clone()),
+                            };
+                        }
+                        return;
+                    }
+                    KeyCode::Char('d') if ctrl => {
+                        if let Some(branch) = visible.get(selected).filter(|b| !b.current && !b.remote) {
+                            self.modal = Modal::Confirm {
+                                title: "Supprimer la branche ?".into(),
+                                body: format!(
+                                    "La branche locale « {} » sera supprimée{}",
+                                    branch.name,
+                                    if branch.merged { "." } else { " (git refusera si elle n'est pas fusionnée)." }
+                                ),
+                                action: Pending::DeleteBranch(branch.name.clone()),
+                            };
+                        }
+                        return;
+                    }
+                    _ => {
+                        if filter.edit(&key) {
+                            selected = 0;
+                        }
+                    }
+                }
+                self.modal = Modal::Branches { filter, list, selected, loading };
+            }
+        }
+    }
+
+    fn switch_branch(&mut self, branch: Branch) {
+        let name = branch.name.clone();
+        if branch.remote {
+            self.git_op(&format!("Basculer sur {name}"), Some(format!("Sur {name}")), false, move |r| r.switch_remote(&name));
+        } else {
+            self.git_op(&format!("Basculer sur {name}"), Some(format!("Sur {name}")), false, move |r| r.switch(&name));
+        }
+    }
+
+    fn create_branch(&mut self, name: String) {
+        let msg = format!("Branche « {name} » créée");
+        self.git_op(&format!("Créer la branche {name}"), Some(msg), false, move |r| r.create_branch(&name));
+    }
+
+    fn run_pending(&mut self, action: Pending) {
+        match action {
+            Pending::Discard(changes) => self.git_op("Annulation", None, false, move |r| r.discard(&changes).map(|_| String::new())),
+            Pending::RemoveProject(path) => self.remove_project(&path),
+            Pending::Quit => self.quit = true,
+            Pending::ClosePane(id) => self.close_pane(id, false),
+            Pending::Merge(name) => {
+                let msg = format!("« {name} » fusionnée");
+                self.git_op(&format!("Fusion de {name}"), Some(msg), false, move |r| r.merge(&name));
+            }
+            Pending::DeleteBranch(name) => {
+                let msg = format!("Branche « {name} » supprimée");
+                self.git_op(&format!("Suppression de {name}"), Some(msg), false, move |r| r.delete_branch(&name));
+            }
+            Pending::AbortOperation(op) => self.git_op(&format!("Abandon du {op}"), None, false, move |r| r.abort_operation(&op)),
+        }
+    }
+
+    // ------------------------------------------------------------------ //
+    // Souris
+    // ------------------------------------------------------------------ //
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let (x, y) = (mouse.column, mouse.row);
+        let inside = |r: &Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+        if !matches!(self.modal, Modal::None) {
+            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                if let Modal::Palette { filter, kind, .. } = &self.modal {
+                    let (filter, kind) = (filter.text.clone(), *kind);
+                    if let Some((i, _)) = self.hit.palette_items.iter().find(|(_, r)| inside(r)) {
+                        let i = *i;
+                        self.modal = Modal::None;
+                        if let Some(entry) = filter_entries(self.palette_entries(kind), &filter).into_iter().nth(i) {
+                            self.run_action(entry.action);
+                        }
+                        return;
+                    }
+                }
+                if matches!(self.modal, Modal::Help | Modal::Error { .. } | Modal::Palette { .. }) {
+                    self.modal = Modal::None;
+                }
+            }
+            if let MouseEventKind::ScrollDown | MouseEventKind::ScrollUp = mouse.kind {
+                if let Modal::Palette { selected, .. } = &mut self.modal {
+                    *selected = if matches!(mouse.kind, MouseEventKind::ScrollUp) { selected.saturating_sub(1) } else { *selected + 1 };
+                }
+            }
+            return;
+        }
+        // Bordure en cours de déplacement.
+        if let Some(drag) = self.drag.clone() {
+            match mouse.kind {
+                MouseEventKind::Drag(MouseButton::Left) => self.drag_to(&drag, x, y),
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.drag = None;
+                    self.save_state();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+            if self.hit.sidebar_border.is_some_and(|r| inside(&r)) {
+                self.drag = Some(Drag::Sidebar);
+                return;
+            }
+            if self.hit.graph_border.is_some_and(|r| inside(&r)) {
+                self.drag = Some(Drag::Graph);
+                return;
+            }
+            if let Some(sep) = self.hit.seps.iter().find(|s| inside(&s.rect)).cloned() {
+                self.drag = Some(Drag::Separator(sep));
+                return;
+            }
+            if let Some((action, _)) = self.hit.buttons.iter().find(|(_, r)| inside(r)).cloned() {
+                self.run_action(action);
+                return;
+            }
+        }
+        let pane_at = self.hit.panes.iter().find(|(_, r)| inside(r)).map(|(id, r)| (*id, *r));
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((i, _)) = self.hit.tabs.iter().find(|(_, r)| inside(r)) {
+                    let i = *i;
+                    return self.select_tab(i);
+                }
+                if self.hit.new_tab.is_some_and(|r| inside(&r)) {
+                    return self.new_tab(None);
+                }
+                if self.hit.add_project.is_some_and(|r| inside(&r)) {
+                    return self.open_add_project();
+                }
+                if let Some((i, _)) = self.hit.projects.iter().find(|(_, r)| inside(r)) {
+                    let i = *i;
+                    self.section = Section::Projects;
+                    self.activate(i);
+                    return;
+                }
+                if let Some((i, _)) = self.hit.changes.iter().find(|(_, r)| inside(r)) {
+                    self.focus = Focus::Sidebar;
+                    self.section = Section::Changes;
+                    self.sel_change = *i;
+                    if let Some(change) = self.selected_change() {
+                        self.open_change(change);
+                    }
+                    return;
+                }
+                if let Some((i, _)) = self.hit.graph.iter().find(|(_, r)| inside(r)) {
+                    self.focus = Focus::Sidebar;
+                    self.section = Section::Graph;
+                    self.sel_commit = *i;
+                    if let Some(commit) = self.project().and_then(|p| p.graph.get(*i)).map(|r| r.commit.clone()) {
+                        self.open_commit(commit);
+                    }
+                    return;
+                }
+                if self.hit.commit_box.is_some_and(|r| inside(&r)) {
+                    return self.open_message(false);
+                }
+                for (area, section) in [
+                    (self.hit.projects_area, Section::Projects),
+                    (self.hit.changes_area, Section::Changes),
+                    (self.hit.graph_area, Section::Graph),
+                ] {
+                    if inside(&area) {
+                        self.focus = Focus::Sidebar;
+                        self.section = section;
+                        return;
+                    }
+                }
+                if let Some((id, rect)) = pane_at {
+                    self.set_active_pane(id);
+                    let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                    if !shift && self.forward_mouse(id, rect, 0, false, true, x, y, mouse.modifiers) {
+                        // Le programme (ex. Claude Code) gère lui-même sélection et copie.
+                        self.mouse_target = Some((id, 0));
+                    } else if let Some(pane) = self.panes.get_mut(&id) {
+                        pane.selection_start(x - rect.x, y - rect.y);
+                        self.selecting = Some(id);
+                    }
+                }
+            }
+            MouseEventKind::Down(button) => {
+                if let Some((id, rect)) = pane_at {
+                    self.set_active_pane(id);
+                    let code = if button == MouseButton::Right { 2 } else { 1 };
+                    if !mouse.modifiers.contains(KeyModifiers::SHIFT) && self.forward_mouse(id, rect, code, false, true, x, y, mouse.modifiers) {
+                        self.mouse_target = Some((id, code));
+                    }
+                }
+            }
+            MouseEventKind::Drag(button) => {
+                if let Some((id, code)) = self.mouse_target {
+                    if let Some(rect) = self.pane_rect(id) {
+                        self.forward_mouse(id, rect, code, true, true, x, y, mouse.modifiers);
+                    }
+                } else if let (MouseButton::Left, Some(id)) = (button, self.selecting) {
+                    if let Some(rect) = self.hit.panes.iter().find(|(pid, _)| *pid == id).map(|(_, r)| *r) {
+                        let col = x.clamp(rect.x, rect.x + rect.width.saturating_sub(1)) - rect.x;
+                        let row = y.clamp(rect.y, rect.y + rect.height.saturating_sub(1)) - rect.y;
+                        if let Some(pane) = self.panes.get_mut(&id) {
+                            pane.selection_update(col, row);
+                        }
+                    }
+                }
+            }
+            MouseEventKind::Up(button) => {
+                if let Some((id, code)) = self.mouse_target.take() {
+                    if let Some(rect) = self.pane_rect(id) {
+                        self.forward_mouse(id, rect, code, false, false, x, y, mouse.modifiers);
+                    }
+                } else if let (MouseButton::Left, Some(id)) = (button, self.selecting.take()) {
+                    if let Some(text) = self.panes.get_mut(&id).and_then(|p| p.selection_end()) {
+                        util::copy_to_clipboard(&text, &mut self.clipboard);
+                        self.toast(format!("Copié ({} caractères)", text.chars().count()));
+                    }
+                }
+            }
+            MouseEventKind::Moved => {
+                if let Some((id, rect)) = pane_at {
+                    if self.panes.get(&id).is_some_and(|p| p.mode().contains(TermMode::MOUSE_MOTION)) {
+                        self.forward_mouse(id, rect, 3, true, true, x, y, mouse.modifiers);
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+                if let Some((id, rect)) = pane_at {
+                    if self.forward_mouse(id, rect, if up { 64 } else { 65 }, false, true, x, y, mouse.modifiers) {
+                        // molette transmise au programme
+                    } else if let Some(pane) = self.panes.get(&id) {
+                        let mode = pane.mode();
+                        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+                            let seq: &[u8] = match (up, mode.contains(TermMode::APP_CURSOR)) {
+                                (true, true) => b"\x1bOA",
+                                (true, false) => b"\x1b[A",
+                                (false, true) => b"\x1bOB",
+                                (false, false) => b"\x1b[B",
+                            };
+                            pane.write(seq.repeat(3));
+                        } else {
+                            pane.scroll(if up { 3 } else { -3 });
+                        }
+                    }
+                } else if self.hit.doc_area.is_some_and(|r| inside(&r)) {
+                    let height = self.hit.doc_area.map(|r| r.height as usize).unwrap_or(20);
+                    if let Some(project) = self.project_mut() {
+                        if let Some(Tab::Doc { lines, scroll, .. }) = project.tabs.get_mut(project.active_tab) {
+                            let max = lines.len().saturating_sub(height);
+                            *scroll = if up { scroll.saturating_sub(3) } else { (*scroll + 3).min(max) };
+                        }
+                    }
+                } else {
+                    for (area, section) in [
+                        (self.hit.projects_area, Section::Projects),
+                        (self.hit.changes_area, Section::Changes),
+                        (self.hit.graph_area, Section::Graph),
+                    ] {
+                        if inside(&area) {
+                            let saved = self.section;
+                            self.section = section;
+                            self.move_selection(if up { -3 } else { 3 });
+                            self.section = saved;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl App {
+    fn pane_rect(&self, id: PaneId) -> Option<Rect> {
+        self.hit.panes.iter().find(|(pid, _)| *pid == id).map(|(_, r)| *r)
+    }
+
+    /// Transmet un événement souris au programme du panneau s'il suit la souris ;
+    /// renvoie false si le programme ne la suit pas (Sidetty gère alors l'événement).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_mouse(&self, id: PaneId, rect: Rect, button: u8, motion: bool, pressed: bool, x: u16, y: u16, mods: KeyModifiers) -> bool {
+        let Some(pane) = self.panes.get(&id) else { return false };
+        let mode = pane.mode();
+        if !mode.intersects(TermMode::MOUSE_MODE) {
+            return false;
+        }
+        if motion {
+            let dragging = button < 3;
+            let wanted = mode.contains(TermMode::MOUSE_MOTION) || (dragging && mode.contains(TermMode::MOUSE_DRAG));
+            if !wanted {
+                return true;
+            }
+        }
+        let col = x.clamp(rect.x, rect.right().saturating_sub(1)) - rect.x;
+        let row = y.clamp(rect.y, rect.bottom().saturating_sub(1)) - rect.y;
+        if let Some(bytes) = keys::mouse_report(button, motion, pressed, col, row, mods, mode.contains(TermMode::SGR_MOUSE)) {
+            pane.write(bytes);
+        }
+        true
+    }
+
+    fn drag_to(&mut self, drag: &Drag, x: u16, y: u16) {
+        match drag {
+            Drag::Sidebar => {
+                let total = self.hit.sidebar_area.width + self.hit.main_area.width;
+                self.sidebar_width = (x.saturating_sub(self.hit.sidebar_area.x) + 1).clamp(24, total.saturating_sub(30).max(24));
+            }
+            Drag::Graph => {
+                let side = self.hit.sidebar_area;
+                let height = side.bottom().saturating_sub(y);
+                let max = side.height.saturating_sub(self.hit.projects_area.height + 6).max(3);
+                self.graph_height = Some(height.clamp(3, max));
+            }
+            Drag::Separator(sep) => {
+                let split_area = self.hit.split_area;
+                if let Some(project) = self.project_mut() {
+                    if let Some(Tab::Term { root, .. }) = project.tabs.get_mut(project.active_tab) {
+                        if let Some(area) = root.area_at(&sep.path, split_area) {
+                            let pos = if sep.dir == Dir::Horizontal { x } else { y };
+                            root.drag_separator(sep, area, pos);
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
+}
+
+pub fn filter_branches<'a>(list: &'a [Branch], filter: &str) -> Vec<&'a Branch> {
+    let f = filter.trim().to_lowercase();
+    list.iter().filter(|b| f.is_empty() || b.name.to_lowercase().contains(&f)).collect()
+}
+
+/// Réponses aux programmes qui demandent les couleurs du terminal (OSC 4/10/11).
+fn default_color(index: usize) -> Rgb {
+    const ANSI: [(u8, u8, u8); 16] = [
+        (0x24, 0x1f, 0x31), (0xe0, 0x1b, 0x24), (0x2e, 0xc2, 0x7e), (0xf5, 0xc2, 0x11),
+        (0x35, 0x84, 0xe4), (0xc0, 0x61, 0xcb), (0x33, 0xc7, 0xde), (0xc0, 0xbf, 0xbc),
+        (0x5e, 0x5c, 0x64), (0xf6, 0x61, 0x51), (0x57, 0xe3, 0x89), (0xf8, 0xe4, 0x5c),
+        (0x62, 0xa0, 0xea), (0xdc, 0x8a, 0xdd), (0x5b, 0xc8, 0xdd), (0xf6, 0xf5, 0xf4),
+    ];
+    let (r, g, b) = match index {
+        0..=15 => ANSI[index],
+        256 | 258 => (0xe8, 0xe6, 0xe3), // texte, curseur
+        257 => (0x1d, 0x1d, 0x20),       // fond
+        16..=231 => {
+            let i = index - 16;
+            let level = |v: usize| if v == 0 { 0 } else { (55 + v * 40) as u8 };
+            (level(i / 36), level((i / 6) % 6), level(i % 6))
+        }
+        232..=255 => {
+            let v = (8 + (index - 232) * 10) as u8;
+            (v, v, v)
+        }
+        _ => (0x80, 0x80, 0x80),
+    };
+    Rgb { r, g, b }
+}

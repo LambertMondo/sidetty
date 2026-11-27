@@ -1,0 +1,601 @@
+"""Terminaux VTE (le moteur du terminal GNOME) et onglets divisibles en panneaux."""
+
+import os
+import shlex
+import signal
+
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango, Vte
+
+from .logo import LogoArea
+
+PCRE2_UTF = 0x00080000
+PCRE2_UCP = 0x00020000
+PCRE2_MULTILINE = 0x00000400
+PCRE2_CASELESS = 0x00000008
+URL_REGEX = r"""\b(?:https?|ftp|file)://[^\s<>"'`]*[^\s<>"'`.,;:!?)\]}]"""
+
+def _rgba(spec):
+    color = Gdk.RGBA()
+    color.parse(spec)
+    return color
+
+
+class Terminal(Vte.Terminal):
+    __gtype_name__ = "SidettyTerminal"
+    __gsignals__ = {
+        "activity": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "attention": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "title-updated": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "exited": (GObject.SignalFlags.RUN_FIRST, None, ()),
+    }
+
+    def __init__(self, cwd, settings, colors, zoom=1.0):
+        super().__init__()
+        self.start_cwd = cwd
+        self.settings = settings
+        self.child_pid = -1
+        self.has_exited = False
+        self.title = ""
+        self._popover = None
+        self._menu_link = None
+
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+        self.set_scrollback_lines(int(settings.get("scrollback") or 10000))
+        self.set_mouse_autohide(True)
+        self.set_allow_hyperlink(True)
+        self.set_audible_bell(False)
+        self.set_scroll_on_keystroke(True)
+        self.set_scroll_on_output(False)
+        self.set_cursor_blink_mode(Vte.CursorBlinkMode.SYSTEM)
+        self.set_font(Pango.FontDescription.from_string(settings["font"]))
+        self.set_font_scale(zoom)
+        self.apply_theme(colors)
+
+        try:
+            regex = Vte.Regex.new_for_match(URL_REGEX, -1, PCRE2_UTF | PCRE2_UCP | PCRE2_MULTILINE | PCRE2_CASELESS)
+            tag = self.match_add_regex(regex, 0)
+            self.match_set_cursor_name(tag, "pointer")
+        except GLib.Error:
+            pass
+
+        self.connect("child-exited", self._on_child_exited)
+        self.connect("bell", lambda *_: self.emit("attention"))
+        self.connect("contents-changed", lambda *_: self.emit("activity"))
+        try:
+            self.connect("termprop-changed", self._on_termprop_changed)  # VTE ≥ 0.78
+        except TypeError:
+            self.connect("window-title-changed", self._on_window_title_changed)  # VTE plus ancien
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(keys)
+
+        click = Gtk.GestureClick(button=0)
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self._on_pressed)
+        self.add_controller(click)
+
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect("drop", self._on_drop)
+        self.add_controller(drop)
+
+        actions = Gio.SimpleActionGroup()
+        for name, callback in (
+            ("copy", lambda *_: self.copy_clipboard_format(Vte.Format.TEXT)),
+            ("paste", lambda *_: self.paste_clipboard()),
+            ("select-all", lambda *_: self.select_all()),
+            ("open-link", lambda *_: self._open_uri(self._menu_link)),
+            ("copy-link", lambda *_: self.get_clipboard().set(self._menu_link or "")),
+        ):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", callback)
+            actions.add_action(action)
+        self.insert_action_group("term", actions)
+
+    # -- processus ----------------------------------------------------------- #
+
+    def spawn(self):
+        shell = self.settings.get("shell") or Vte.get_user_shell() or os.environ.get("SHELL") or "/bin/sh"
+        cwd = self.start_cwd if os.path.isdir(self.start_cwd) else os.path.expanduser("~")
+        env = ["TERM_PROGRAM=sidetty", "COLORTERM=truecolor"]
+        self.spawn_async(
+            pty_flags=Vte.PtyFlags.DEFAULT,
+            working_directory=cwd,
+            argv=[shell],
+            envv=env,
+            spawn_flags=GLib.SpawnFlags.DEFAULT,
+            child_setup=None,
+            timeout=-1,
+            cancellable=None,
+            callback=self._on_spawned,
+        )
+
+    def _on_spawned(self, _terminal, pid, error, *_args):
+        if error is not None:
+            self.feed(f"\r\nsidetty : impossible de lancer le shell ({error.message})\r\n".encode())
+            return
+        self.child_pid = pid
+
+    def _on_child_exited(self, _terminal, _status):
+        self.has_exited = True
+        self.emit("exited")
+
+    def terminate(self):
+        if self.child_pid > 0 and not self.has_exited:
+            try:
+                os.kill(self.child_pid, signal.SIGHUP)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+    def foreground_process(self):
+        """Nom du programme au premier plan (ex. « claude »), ou None si le shell est au repos."""
+        pty = self.get_pty()
+        if pty is None or self.child_pid <= 0 or self.has_exited:
+            return None
+        try:
+            pgrp = os.tcgetpgrp(pty.get_fd())
+        except OSError:
+            return None
+        if pgrp <= 0 or pgrp == self.child_pid:
+            return None
+        try:
+            with open(f"/proc/{pgrp}/comm", encoding="utf-8") as handle:
+                return handle.read().strip() or "?"
+        except OSError:
+            return "?"
+
+    def current_dir(self):
+        try:
+            uri = self.ref_termprop_uri(Vte.TERMPROP_CURRENT_DIRECTORY_URI)
+            if uri is not None and uri.get_path():
+                return uri.get_path()
+        except (GLib.Error, TypeError, AttributeError):
+            pass
+        if self.child_pid > 0 and not self.has_exited:
+            try:
+                return os.readlink(f"/proc/{self.child_pid}/cwd")
+            except OSError:
+                pass
+        return self.start_cwd
+
+    # -- apparence ------------------------------------------------------------ #
+
+    def apply_theme(self, colors):
+        """colors : un thème de themes/themes.toml (foreground, background, palette)."""
+        self.set_colors(_rgba(colors["foreground"]), _rgba(colors["background"]), [_rgba(c) for c in colors["palette"]])
+
+    def _on_window_title_changed(self, *_args):
+        self.title = self.get_window_title() or ""
+        self.emit("title-updated")
+
+    def _on_termprop_changed(self, _terminal, name):
+        if name == Vte.TERMPROP_XTERM_TITLE:
+            value = self.get_termprop_string(name)
+            if isinstance(value, tuple):
+                value = value[0]
+            self.title = value or ""
+            self.emit("title-updated")
+
+    # -- clavier, souris, glisser-déposer -------------------------------------- #
+
+    def _on_key_pressed(self, _controller, keyval, _keycode, state):
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if mods == (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK):
+            if keyval in (Gdk.KEY_C, Gdk.KEY_c):
+                self.copy_clipboard_format(Vte.Format.TEXT)
+                return True
+            if keyval in (Gdk.KEY_V, Gdk.KEY_v):
+                self.paste_clipboard()
+                return True
+            if keyval in (Gdk.KEY_A, Gdk.KEY_a):
+                self.select_all()
+                return True
+        return False
+
+    def _link_at(self, x, y):
+        link = self.check_hyperlink_at(x, y)
+        if link:
+            return link
+        match = self.check_match_at(x, y)
+        if isinstance(match, tuple):
+            match = match[0]
+        return match or None
+
+    def _on_pressed(self, gesture, _n_press, x, y):
+        button = gesture.get_current_button()
+        state = gesture.get_current_event_state()
+        if button == 1 and state & Gdk.ModifierType.CONTROL_MASK:
+            link = self._link_at(x, y)
+            if link:
+                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+                self._open_uri(link)
+                return
+        if button == 3:
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            self.grab_focus()
+            self._show_menu(x, y)
+            return
+        gesture.set_state(Gtk.EventSequenceState.DENIED)
+
+    def _open_uri(self, uri):
+        if not uri:
+            return
+        if "://" not in uri:
+            uri = "https://" + uri
+        Gtk.UriLauncher.new(uri).launch(self.get_root(), None, None, None)
+
+    def _show_menu(self, x, y):
+        self._menu_link = self._link_at(x, y)
+        menu = Gio.Menu()
+        edit = Gio.Menu()
+        edit.append("Copier", "term.copy")
+        edit.append("Coller", "term.paste")
+        edit.append("Tout sélectionner", "term.select-all")
+        menu.append_section(None, edit)
+        if self._menu_link:
+            link = Gio.Menu()
+            link.append("Ouvrir le lien", "term.open-link")
+            link.append("Copier le lien", "term.copy-link")
+            menu.append_section(None, link)
+        layout = Gio.Menu()
+        layout.append("Diviser à droite", "win.split-right")
+        layout.append("Diviser en bas", "win.split-down")
+        layout.append("Nouvel onglet", "win.new-tab")
+        menu.append_section(None, layout)
+        close = Gio.Menu()
+        close.append("Fermer ce terminal", "win.close-pane")
+        menu.append_section(None, close)
+
+        if self._popover is not None:
+            self._popover.unparent()
+        popover = Gtk.PopoverMenu.new_from_model(menu)
+        popover.set_has_arrow(False)
+        popover.set_parent(self)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(rect)
+        popover.connect("closed", self._on_menu_closed)
+        self._popover = popover
+        popover.popup()
+
+    def _on_menu_closed(self, popover):
+        def drop():
+            if self._popover is popover:
+                popover.unparent()
+                self._popover = None
+            return False
+
+        GLib.idle_add(drop)
+
+    def do_size_allocate(self, width, height, baseline):
+        Vte.Terminal.do_size_allocate(self, width, height, baseline)
+        if self._popover is not None:
+            self._popover.present()
+
+    def _on_drop(self, _target, value, _x, _y):
+        paths = [f.get_path() for f in value.get_files() if f.get_path()]
+        if not paths:
+            return False
+        self.paste_text(" ".join(shlex.quote(p) for p in paths) + " ")
+        self.grab_focus()
+        return True
+
+
+class Pane(Gtk.Overlay):
+    """Conteneur d'un terminal : barre de défilement en surimpression, et le logo
+    en fond tant que le shell est au repos et qu'il reste de la place."""
+
+    __gtype_name__ = "SidettyPane"
+
+    def __init__(self, terminal):
+        super().__init__(hexpand=True, vexpand=True)
+        self.terminal = terminal
+        scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vscrollbar_policy=Gtk.PolicyType.AUTOMATIC)
+        scroller.set_child(terminal)
+        self.set_child(scroller)
+        self.add_css_class("terminal-pane")
+        self.logo = LogoArea(size=56, faded=True)
+        self.logo.set_visible(False)
+        self.add_overlay(self.logo)
+        self._logo_pending = False
+        terminal.connect("contents-changed", lambda *_: self._queue_logo())
+        terminal.connect("map", lambda *_: self._queue_logo(delay=400))
+        terminal.connect("notify::height-request", lambda *_: self._queue_logo())
+
+    def _queue_logo(self, delay=250):
+        if not self._logo_pending:
+            self._logo_pending = True
+            GLib.timeout_add(delay, self._update_logo)
+
+    def _update_logo(self):
+        self._logo_pending = False
+        term = self.terminal
+        height = self.get_height()
+        logo_h = self.logo.get_content_height()
+        visible = False
+        if height > logo_h + 40 and term.foreground_process() is None:
+            _col, row = term.get_cursor_position()
+            used = (row + 1) * term.get_char_height()
+            visible = used + 12 < (height - logo_h) / 2
+        self.logo.set_visible(visible)
+        return False
+
+
+class TerminalTab(Gtk.Box):
+    """Contenu d'un onglet : un terminal, ou un arbre de panneaux divisés."""
+
+    __gtype_name__ = "SidettyTerminalTab"
+    __gsignals__ = {
+        "empty": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "title-updated": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "activity": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "attention": (GObject.SignalFlags.RUN_FIRST, None, ()),
+    }
+
+    def __init__(self, factory, cwd):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
+        self.factory = factory  # callable(cwd) -> Terminal
+        self.active = None
+        self.force_close = False
+        self.zoomed = []  # widgets masqués par le plein écran d'un panneau
+        self.append(Pane(self._new_terminal(cwd)))
+
+    def _new_terminal(self, cwd):
+        terminal = self.factory(cwd)
+        terminal.connect("exited", self._on_exited)
+        terminal.connect("title-updated", self._on_title_updated)
+        terminal.connect("activity", lambda *_: self.emit("activity"))
+        terminal.connect("attention", lambda *_: self.emit("attention"))
+        focus = Gtk.EventControllerFocus()
+        focus.connect("enter", lambda *_: self._set_active(terminal))
+        terminal.add_controller(focus)
+        terminal.spawn()
+        if self.active is None:
+            self.active = terminal
+        return terminal
+
+    def _set_active(self, terminal):
+        if self.active is not terminal:
+            self.active = terminal
+            self.emit("title-updated")
+
+    def _on_title_updated(self, terminal):
+        if terminal is self.active:
+            self.emit("title-updated")
+
+    # -- requêtes -------------------------------------------------------------- #
+
+    def terminals(self):
+        found = []
+
+        def walk(widget):
+            if isinstance(widget, Pane):
+                found.append(widget.terminal)
+            elif isinstance(widget, Gtk.Paned):
+                walk(widget.get_start_child())
+                walk(widget.get_end_child())
+
+        walk(self.get_first_child())
+        return found
+
+    def title(self):
+        term = self.active
+        if term is not None and self.zoomed:
+            return f"⛶ {term.title or os.path.basename(term.current_dir().rstrip('/'))}"
+        if term is not None and term.title:
+            return term.title
+        if term is not None:
+            return os.path.basename(term.current_dir().rstrip("/")) or "/"
+        return "Terminal"
+
+    def running_processes(self):
+        return [name for name in (t.foreground_process() for t in self.terminals()) if name]
+
+    def focus_active(self):
+        if self.active is not None:
+            self.active.grab_focus()
+        return False
+
+    # -- division / fermeture ---------------------------------------------- #
+
+    def _replace(self, old, new):
+        parent = old.get_parent()
+        if parent is self:
+            self.remove(old)
+            self.append(new)
+        elif isinstance(parent, Gtk.Paned):
+            if parent.get_start_child() is old:
+                parent.set_start_child(None)
+                parent.set_start_child(new)
+            else:
+                parent.set_end_child(None)
+                parent.set_end_child(new)
+
+    def toggle_zoom(self):
+        """Plein écran du panneau actif dans l'onglet (et retour)."""
+        if self.zoomed:
+            self.unzoom()
+            return
+        if self.active is None or len(self.terminals()) < 2:
+            return
+        widget = self._pane_of(self.active)
+        while widget is not None and widget is not self:
+            parent = widget.get_parent()
+            if isinstance(parent, Gtk.Paned):
+                other = parent.get_end_child() if parent.get_start_child() is widget else parent.get_start_child()
+                if other is not None and other.get_visible():
+                    other.set_visible(False)
+                    self.zoomed.append(other)
+            widget = parent
+        self.emit("title-updated")
+        GLib.idle_add(self.focus_active)
+
+    def unzoom(self):
+        for widget in self.zoomed:
+            widget.set_visible(True)
+        self.zoomed = []
+        self.queue_rebalance(focus=self.active)
+        self.emit("title-updated")
+
+    def split(self, orientation, terminal=None):
+        if self.zoomed:
+            self.unzoom()
+        terminal = terminal or self.active
+        if terminal is None:
+            return None
+        pane = self._pane_of(terminal)
+        new_terminal = self._new_terminal(terminal.current_dir())
+        new_pane = Pane(new_terminal)
+        paned = Gtk.Paned(orientation=orientation, wide_handle=False, hexpand=True, vexpand=True)
+        paned.add_css_class("terminal-split")
+        paned.set_resize_start_child(True)
+        paned.set_resize_end_child(True)
+        paned.set_shrink_start_child(False)
+        paned.set_shrink_end_child(False)
+        # Sans cela, GTK rend le focus à l'ancien terminal quand il est réinséré.
+        root = self.get_root()
+        if root is not None:
+            root.set_focus(None)
+        self._replace(pane, paned)
+        paned.set_start_child(pane)
+        paned.set_end_child(new_pane)
+        self._set_active(new_terminal)
+        self.queue_rebalance(focus=new_terminal)
+        return new_terminal
+
+    # -- tailles égales ------------------------------------------------------ #
+
+    @staticmethod
+    def _units(widget, orientation):
+        """Nombre de panneaux alignés dans `orientation` sous ce widget."""
+        if isinstance(widget, Gtk.Paned) and widget.get_orientation() == orientation:
+            return TerminalTab._units(widget.get_start_child(), orientation) + TerminalTab._units(
+                widget.get_end_child(), orientation
+            )
+        return 1
+
+    def _apply_sizes(self, widget, width, height):
+        if not isinstance(widget, Gtk.Paned):
+            return
+        orientation = widget.get_orientation()
+        start, end = widget.get_start_child(), widget.get_end_child()
+        a, b = self._units(start, orientation), self._units(end, orientation)
+        size = width if orientation == Gtk.Orientation.HORIZONTAL else height
+        position = round(size * a / (a + b))
+        widget.set_position(position)
+        if orientation == Gtk.Orientation.HORIZONTAL:
+            self._apply_sizes(start, position, height)
+            self._apply_sizes(end, width - position, height)
+        else:
+            self._apply_sizes(start, width, position)
+            self._apply_sizes(end, width, height - position)
+
+    def rebalance(self):
+        """Donne la même taille à tous les panneaux d'une même direction
+        (trois terminaux côte à côte = un tiers chacun)."""
+        width, height = self.get_width(), self.get_height()
+        if width <= 1 or height <= 1:
+            return False
+        self._apply_sizes(self.get_first_child(), width, height)
+        return True
+
+    def queue_rebalance(self, focus=None, passes=6):
+        # Un passage par frame : quand un panneau parent change de taille, GTK
+        # redistribue proportionnellement la position de ses enfants ; chaque
+        # passage fixe donc un niveau de plus, une fois le précédent alloué.
+        # Les « tick callbacks » n'arrivent que quand l'onglet est affiché.
+        remaining = passes
+        if focus is not None:
+            focus.grab_focus()
+
+        def tick(_widget, _clock):
+            nonlocal remaining, focus
+            if focus is not None and focus.get_mapped():
+                if focus is self.active:
+                    focus.grab_focus()
+                focus = None
+            if self.rebalance():
+                remaining -= 1
+            return GLib.SOURCE_CONTINUE if remaining > 0 else GLib.SOURCE_REMOVE
+
+        self.add_tick_callback(tick)
+
+    @staticmethod
+    def _pane_of(terminal):
+        widget = terminal.get_parent()
+        while widget is not None and not isinstance(widget, Pane):
+            widget = widget.get_parent()
+        return widget
+
+    def _is_attached(self, terminal):
+        pane = self._pane_of(terminal)
+        return pane is not None and pane.get_parent() is not None
+
+    def close_terminal(self, terminal):
+        if self.zoomed:
+            self.unzoom()
+        terminal.terminate()
+        if not self._is_attached(terminal):
+            return  # déjà retiré (le signal de sortie du shell arrive après la fermeture)
+        pane = self._pane_of(terminal)
+        parent = pane.get_parent()
+        if parent is self:
+            self.active = None
+            self.emit("empty")
+            return
+        sibling = parent.get_end_child() if parent.get_start_child() is pane else parent.get_start_child()
+        # Sortir le focus du panneau avant de le démonter (sinon GTK avertit).
+        root = self.get_root()
+        if root is not None:
+            root.set_focus(None)
+        parent.set_start_child(None)
+        parent.set_end_child(None)
+        self._replace(parent, sibling)
+        # Le focus passe au voisin du panneau fermé.
+        neighbour = sibling
+        while isinstance(neighbour, Gtk.Paned):
+            neighbour = neighbour.get_start_child()
+        self.active = neighbour.terminal if isinstance(neighbour, Pane) else None
+        if self.active is not None:
+            self.active.grab_focus()
+            self.queue_rebalance(focus=self.active)
+            self.emit("title-updated")
+
+    def _on_exited(self, terminal):
+        if self._is_attached(terminal):
+            if len(self.terminals()) == 1:
+                self.force_close = True
+            self.close_terminal(terminal)
+
+    def terminate_all(self):
+        for terminal in self.terminals():
+            terminal.terminate()
+
+    def focus_direction(self, dx, dy):
+        current = self.active
+        if current is None:
+            return
+        ok, rect = current.compute_bounds(self)
+        if not ok:
+            return
+        cx = rect.get_x() + rect.get_width() / 2
+        cy = rect.get_y() + rect.get_height() / 2
+        best, best_score = None, None
+        for terminal in self.terminals():
+            if terminal is current:
+                continue
+            ok, other = terminal.compute_bounds(self)
+            if not ok:
+                continue
+            vx = other.get_x() + other.get_width() / 2 - cx
+            vy = other.get_y() + other.get_height() / 2 - cy
+            along = vx * dx + vy * dy
+            if along <= 0:
+                continue
+            score = along + 2 * abs(vx * dy - vy * dx)
+            if best_score is None or score < best_score:
+                best, best_score = terminal, score
+        if best is not None:
+            best.grab_focus()

@@ -1,0 +1,63 @@
+"""Point d'entrée : `python3 -m sidetty [DOSSIER…]`."""
+
+import os
+import sys
+
+# Variables héritées d'une session d'outil (Claude Code, Cursor, VS Code…) qui
+# perturberaient les shells ouverts dans Sidetty : par exemple `claude` refuse
+# de démarrer s'il croit tourner dans une autre session Claude Code.
+_SCRUB_EXACT = {
+    "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_EXECPATH",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "ELECTRON_RUN_AS_NODE",
+}
+_SCRUB_PREFIXES = ("VSCODE_", "CURSOR_")
+
+
+def _scrub_environment():
+    for key in list(os.environ):
+        if key in _SCRUB_EXACT or key.startswith(_SCRUB_PREFIXES):
+            del os.environ[key]
+    askpass = os.environ.get("GIT_ASKPASS", "").lower()
+    if any(word in askpass for word in ("vscode", "cursor", "code")):
+        del os.environ["GIT_ASKPASS"]
+
+
+def main():
+    _scrub_environment()
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        gi.require_version("Adw", "1")
+        gi.require_version("Vte", "3.91")
+        gi.require_version("Graphene", "1.0")
+        gi.require_version("Pango", "1.0")
+        gi.require_version("PangoCairo", "1.0")
+    except (ImportError, ValueError) as exc:
+        sys.stderr.write(
+            f"sidetty : dépendance manquante ({exc}).\n"
+            "Sur Ubuntu/Debian : sudo apt install python3-gi gir1.2-gtk-4.0 "
+            "gir1.2-adw-1 gir1.2-vte-3.91\n"
+        )
+        return 1
+
+    from .app import SidettyApp
+
+    return SidettyApp().run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

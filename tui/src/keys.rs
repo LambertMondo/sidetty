@@ -1,0 +1,132 @@
+//! Traduction des touches (lues par crossterm) en octets pour le programme du terminal.
+
+use alacritty_terminal::term::TermMode;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+fn modifier_param(mods: KeyModifiers) -> u8 {
+    1 + mods.contains(KeyModifiers::SHIFT) as u8
+        + 2 * mods.contains(KeyModifiers::ALT) as u8
+        + 4 * mods.contains(KeyModifiers::CONTROL) as u8
+}
+
+fn csi_key(final_byte: char, mods: KeyModifiers, app_cursor: bool) -> Vec<u8> {
+    let m = modifier_param(mods);
+    if m > 1 {
+        format!("\x1b[1;{m}{final_byte}").into_bytes()
+    } else if app_cursor {
+        format!("\x1bO{final_byte}").into_bytes()
+    } else {
+        format!("\x1b[{final_byte}").into_bytes()
+    }
+}
+
+fn tilde_key(code: u8, mods: KeyModifiers) -> Vec<u8> {
+    let m = modifier_param(mods);
+    if m > 1 { format!("\x1b[{code};{m}~").into_bytes() } else { format!("\x1b[{code}~").into_bytes() }
+}
+
+fn ctrl_char(c: char) -> Option<u8> {
+    let c = c.to_ascii_lowercase();
+    Some(match c {
+        'a'..='z' => c as u8 - b'a' + 1,
+        '@' | ' ' | '2' => 0,
+        '[' | '3' => 0x1b,
+        '\\' | '4' => 0x1c,
+        ']' | '5' => 0x1d,
+        '^' | '6' => 0x1e,
+        '_' | '-' | '7' => 0x1f,
+        '?' | '8' => 0x7f,
+        _ => return None,
+    })
+}
+
+pub fn encode(key: KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
+    let mods = key.modifiers;
+    let alt = mods.contains(KeyModifiers::ALT);
+    let ctrl = mods.contains(KeyModifiers::CONTROL);
+    let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    let with_alt = |mut bytes: Vec<u8>| {
+        if alt {
+            bytes.insert(0, 0x1b);
+        }
+        bytes
+    };
+    let bytes = match key.code {
+        KeyCode::Char(c) => {
+            if ctrl {
+                with_alt(vec![ctrl_char(c)?])
+            } else {
+                let mut b = [0u8; 4];
+                with_alt(c.encode_utf8(&mut b).as_bytes().to_vec())
+            }
+        }
+        KeyCode::Enter => with_alt(vec![b'\r']),
+        KeyCode::Tab => with_alt(vec![b'\t']),
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Backspace => {
+            if ctrl {
+                with_alt(vec![0x08])
+            } else {
+                with_alt(vec![0x7f])
+            }
+        }
+        KeyCode::Esc => vec![0x1b],
+        KeyCode::Up => csi_key('A', mods, app_cursor),
+        KeyCode::Down => csi_key('B', mods, app_cursor),
+        KeyCode::Right => csi_key('C', mods, app_cursor),
+        KeyCode::Left => csi_key('D', mods, app_cursor),
+        KeyCode::Home => csi_key('H', mods, app_cursor),
+        KeyCode::End => csi_key('F', mods, app_cursor),
+        KeyCode::Insert => tilde_key(2, mods),
+        KeyCode::Delete => tilde_key(3, mods),
+        KeyCode::PageUp => tilde_key(5, mods),
+        KeyCode::PageDown => tilde_key(6, mods),
+        KeyCode::F(n) => match n {
+            1..=4 => {
+                let c = (b'P' + n - 1) as char;
+                let m = modifier_param(mods);
+                if m > 1 { format!("\x1b[1;{m}{c}").into_bytes() } else { format!("\x1bO{c}").into_bytes() }
+            }
+            5 => tilde_key(15, mods),
+            6 => tilde_key(17, mods),
+            7 => tilde_key(18, mods),
+            8 => tilde_key(19, mods),
+            9 => tilde_key(20, mods),
+            10 => tilde_key(21, mods),
+            11 => tilde_key(23, mods),
+            12 => tilde_key(24, mods),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(bytes)
+}
+
+/// Événement souris pour un programme qui suit la souris (vim, htop, Claude Code…).
+/// `button` : 0 gauche, 1 milieu, 2 droit, 3 aucun (déplacement), 64/65 molette.
+pub fn mouse_report(button: u8, motion: bool, pressed: bool, col: u16, row: u16, mods: KeyModifiers, sgr: bool) -> Option<Vec<u8>> {
+    let mut code = button as u32;
+    if motion {
+        code += 32;
+    }
+    if mods.contains(KeyModifiers::SHIFT) {
+        code += 4;
+    }
+    if mods.contains(KeyModifiers::ALT) {
+        code += 8;
+    }
+    if mods.contains(KeyModifiers::CONTROL) {
+        code += 16;
+    }
+    if sgr {
+        return Some(format!("\x1b[<{};{};{}{}", code, col + 1, row + 1, if pressed { 'M' } else { 'm' }).into_bytes());
+    }
+    // Ancien format (X10) : le relâchement s'écrit « bouton 3 », coordonnées limitées à 223.
+    if !pressed && button < 64 {
+        code = (code & !3) | 3;
+    }
+    if col > 222 || row > 222 {
+        return None;
+    }
+    Some(vec![0x1b, b'[', b'M', (32 + code) as u8, (33 + col) as u8, (33 + row) as u8])
+}

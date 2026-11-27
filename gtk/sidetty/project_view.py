@@ -1,0 +1,230 @@
+"""Zone principale d'un projet : ses onglets de terminaux et de diffs."""
+
+import os
+
+from gi.repository import Adw, Gio, GLib, Gtk
+
+from .diff_view import DiffView
+from .logo import LogoArea
+from .terminal import Terminal, TerminalTab
+
+TAB_SHORTCUTS = (
+    Adw.TabViewShortcuts.CONTROL_TAB
+    | Adw.TabViewShortcuts.CONTROL_SHIFT_TAB
+    | Adw.TabViewShortcuts.CONTROL_PAGE_UP
+    | Adw.TabViewShortcuts.CONTROL_PAGE_DOWN
+    | Adw.TabViewShortcuts.CONTROL_SHIFT_PAGE_UP
+    | Adw.TabViewShortcuts.CONTROL_SHIFT_PAGE_DOWN
+    | Adw.TabViewShortcuts.ALT_DIGITS
+    | Adw.TabViewShortcuts.ALT_ZERO
+)
+
+
+class ProjectView(Gtk.Box):
+    __gtype_name__ = "SidettyProjectView"
+
+    def __init__(self, window, project):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
+        self.window = window
+        self.project = project
+        self.special_pages = {}  # clé -> Adw.TabPage (diffs, commits)
+
+        self.tab_view = Adw.TabView(vexpand=True)
+        self.tab_view.set_shortcuts(Adw.TabViewShortcuts.NONE)
+        self.tab_view.connect("close-page", self._on_close_page)
+        self.tab_view.connect("notify::selected-page", self._on_selected_page)
+        self.tab_view.connect("notify::n-pages", self._on_n_pages)
+        self.tab_view.connect("create-window", lambda *_: None)
+
+        self.tab_bar = Adw.TabBar(view=self.tab_view, autohide=False)
+        new_button = Gtk.Button(icon_name="tab-new-symbolic", tooltip_text="Nouveau terminal (Ctrl+Maj+T)")
+        new_button.add_css_class("flat")
+        new_button.connect("clicked", lambda *_: self.new_tab())
+        self.tab_bar.set_end_action_widget(new_button)
+
+        tabs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        tabs.append(self.tab_bar)
+        tabs.append(self.tab_view)
+
+        empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER)
+        empty.append(LogoArea(size=72))
+        title = Gtk.Label(label=f"Aucun terminal ouvert dans {project.name}")
+        title.add_css_class("title-3")
+        hint = Gtk.Label(label="Alt+Maj+T : nouveau terminal  ·  Ctrl+Espace : commandes")
+        hint.add_css_class("dim-label")
+        button = Gtk.Button(label="Nouveau terminal", halign=Gtk.Align.CENTER)
+        button.add_css_class("pill")
+        button.add_css_class("suggested-action")
+        button.connect("clicked", lambda *_: self.new_tab())
+        for widget in (title, hint, button):
+            empty.append(widget)
+
+        self.stack = Gtk.Stack(vexpand=True)
+        self.stack.add_named(tabs, "tabs")
+        self.stack.add_named(empty, "empty")
+        self.append(self.stack)
+
+    # -- terminaux --------------------------------------------------------- #
+
+    def _make_terminal(self, cwd):
+        return Terminal(cwd, self.window.settings, self.window.terminal_colors(), zoom=self.window.zoom)
+
+    def new_tab(self, cwd=None):
+        tab = TerminalTab(self._make_terminal, cwd or self.project.path)
+        page = self.tab_view.append(tab)
+        page.set_icon(Gio.ThemedIcon.new("utilities-terminal-symbolic"))
+        page.set_title(tab.title())
+        tab.connect("title-updated", lambda t: self._update_page_title(page, t))
+        tab.connect("activity", lambda *_: self.window.on_terminal_activity(self.project, "output"))
+        tab.connect("attention", lambda *_: self._on_attention(page))
+        tab.connect("empty", lambda *_: self.tab_view.close_page(page))
+        self.tab_view.set_selected_page(page)
+        GLib.idle_add(tab.focus_active)
+        return tab
+
+    def _update_page_title(self, page, tab):
+        page.set_title(tab.title())
+        if tab.active is not None:
+            page.set_tooltip(tab.active.current_dir())
+
+    def _on_attention(self, page):
+        if self.tab_view.get_selected_page() is not page or not self.window.is_project_visible(self.project):
+            page.set_needs_attention(True)
+        self.window.on_terminal_activity(self.project, "bell")
+
+    def current_tab(self):
+        page = self.tab_view.get_selected_page()
+        child = page.get_child() if page else None
+        return child if isinstance(child, TerminalTab) else None
+
+    def current_terminal(self):
+        tab = self.current_tab()
+        return tab.active if tab else None
+
+    def terminal_tabs(self):
+        tabs = []
+        for i in range(self.tab_view.get_n_pages()):
+            child = self.tab_view.get_nth_page(i).get_child()
+            if isinstance(child, TerminalTab):
+                tabs.append(child)
+        return tabs
+
+    def terminals(self):
+        return [t for tab in self.terminal_tabs() for t in tab.terminals()]
+
+    def running_processes(self):
+        return [name for tab in self.terminal_tabs() for name in tab.running_processes()]
+
+    def terminate_all(self):
+        for tab in self.terminal_tabs():
+            tab.terminate_all()
+
+    def split(self, orientation):
+        tab = self.current_tab()
+        if tab is None:
+            self.new_tab()
+            return
+        tab.split(orientation)
+
+    def toggle_zoom(self):
+        tab = self.current_tab()
+        if tab is not None:
+            tab.toggle_zoom()
+
+    def equalize(self):
+        tab = self.current_tab()
+        if tab is not None:
+            if tab.zoomed:
+                tab.unzoom()
+            tab.queue_rebalance(focus=tab.active)
+
+    def close_current_pane(self):
+        page = self.tab_view.get_selected_page()
+        if page is None:
+            return
+        child = page.get_child()
+        if isinstance(child, TerminalTab) and child.active is not None and len(child.terminals()) > 1:
+            name = child.active.foreground_process()
+            if name:
+                self.window.confirm(
+                    "Fermer ce terminal ?",
+                    f"« {name} » est encore en cours d'exécution dans ce terminal.",
+                    "Fermer",
+                    lambda: child.close_terminal(child.active),
+                )
+            else:
+                child.close_terminal(child.active)
+        else:
+            self.tab_view.close_page(page)
+
+    def focus_current(self):
+        page = self.tab_view.get_selected_page()
+        child = page.get_child() if page else None
+        if isinstance(child, TerminalTab):
+            child.focus_active()
+        return False
+
+    def set_active(self, active):
+        self.tab_view.set_shortcuts(TAB_SHORTCUTS if active else Adw.TabViewShortcuts.NONE)
+
+    # -- diffs et commits -------------------------------------------------- #
+
+    def open_document(self, key, title, subtitle, loader, icon="document-edit-symbolic"):
+        page = self.special_pages.get(key)
+        if page is not None:
+            page.get_child().reload()
+            self.tab_view.set_selected_page(page)
+            return
+        view = DiffView(loader, subtitle)
+        page = self.tab_view.append(view)
+        page.set_title(title)
+        page.set_tooltip(subtitle)
+        page.set_icon(Gio.ThemedIcon.new(icon))
+        view.page_key = key
+        self.special_pages[key] = page
+        self.tab_view.set_selected_page(page)
+
+    # -- signaux ----------------------------------------------------------- #
+
+    def _on_close_page(self, view, page):
+        child = page.get_child()
+        if isinstance(child, TerminalTab) and not child.force_close:
+            running = child.running_processes()
+            if running:
+                names = ", ".join(sorted(set(running)))
+
+                def confirmed():
+                    child.force_close = True
+                    child.terminate_all()
+                    view.close_page_finish(page, True)
+
+                self.window.confirm(
+                    "Fermer cet onglet ?",
+                    f"Toujours en cours d'exécution : {names}.",
+                    "Fermer",
+                    confirmed,
+                    on_cancel=lambda: view.close_page_finish(page, False),
+                )
+                return True
+            child.terminate_all()
+        elif isinstance(child, TerminalTab):
+            child.terminate_all()
+        elif isinstance(child, DiffView):
+            self.special_pages.pop(getattr(child, "page_key", None), None)
+        view.close_page_finish(page, True)
+        return True
+
+    def _on_selected_page(self, *_args):
+        page = self.tab_view.get_selected_page()
+        if page is None:
+            return
+        page.set_needs_attention(False)
+        child = page.get_child()
+        if isinstance(child, TerminalTab):
+            GLib.idle_add(child.focus_active)
+
+    def _on_n_pages(self, *_args):
+        self.stack.set_visible_child_name("tabs" if self.tab_view.get_n_pages() else "empty")
+
+    def project_dir(self):
+        return self.project.path if os.path.isdir(self.project.path) else os.path.expanduser("~")
