@@ -128,11 +128,13 @@ pub struct Pane {
 impl Pane {
     pub fn spawn(
         id: PaneId,
+        project: &Path,
         cwd: &Path,
         size: Size,
         tx: Sender<AppEvent>,
         shell: Option<String>,
         scrollback: usize,
+        agents_enabled: bool,
     ) -> std::io::Result<Pane> {
         let pending = Arc::new(AtomicBool::new(false));
         let listener = Listener { id, tx, pending: pending.clone() };
@@ -143,6 +145,12 @@ impl Pane {
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "sidetty".to_string());
+        if agents_enabled {
+            env.insert("SIDETTY".to_string(), env!("CARGO_PKG_VERSION").to_string());
+            env.insert("SIDETTY_PROJECT".to_string(), project.to_string_lossy().into_owned());
+            env.insert("SIDETTY_AGENTS_DIR".to_string(), crate::agents::agents_dir().to_string_lossy().into_owned());
+            env.insert("SIDETTY_AGENT_CMD".to_string(), crate::agents::agent_cmd());
+        }
         let options = tty::Options {
             shell: shell.map(|s| tty::Shell::new(s, Vec::new())),
             working_directory: Some(if cwd.is_dir() { cwd.to_path_buf() } else { crate::util::home_dir() }),

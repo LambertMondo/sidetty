@@ -1,0 +1,9 @@
+{
+  "protocol": 2,
+  "id": "20261127T193500Z-f60102",
+  "name": "Protocole futur",
+  "project": "{ROOT}/proj",
+  "started_at": "2026-11-27T19:35:00Z",
+  "state": "running",
+  "log": "output.log"
+}

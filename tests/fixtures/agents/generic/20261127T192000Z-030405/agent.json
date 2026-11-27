@@ -1,0 +1,9 @@
+{
+  "protocol": 1,
+  "id": "20261127T192000Z-030405",
+  "name": "Chemin absolu malveillant",
+  "project": "{ROOT}/proj",
+  "started_at": "2026-11-27T19:20:00Z",
+  "state": "succeeded",
+  "log": "/etc/passwd"
+}

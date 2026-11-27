@@ -1,0 +1,18 @@
+{
+  "protocol": 1,
+  "id": "20261127T194000Z-e5f601",
+  "name": "Processus mort",
+  "tool": "codex",
+  "model": null,
+  "project": "{ROOT}/proj",
+  "cwd": "{ROOT}/proj",
+  "command": ["codex"],
+  "pid": 99999999,
+  "pid_start": 42,
+  "started_at": "2026-11-27T19:40:00Z",
+  "state": "running",
+  "ended_at": null,
+  "exit_code": null,
+  "log": "output.log",
+  "log_format": "text"
+}

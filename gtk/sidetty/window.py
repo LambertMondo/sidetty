@@ -5,6 +5,8 @@ import time
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk
 
+from . import agents as agent_mod
+from .agents_panel import AgentsPanel
 from .git_panel import GitPanel
 from .gitrepo import Repo
 from .i18n import tr
@@ -31,6 +33,65 @@ class Project:
         self.draft = ""
         self.graph_key = None
         self.next_auto_refresh = 0.0
+        self.agents = []
+        self.last_active_agent = None
+        self.active_agents = 0
+
+
+class AgentsController:
+    """Balaye les agents hors du fil GTK (1 s projet actif, 5 s tous les projets, nettoyage horaire)."""
+
+    def __init__(self, window):
+        self.window = window
+        self._inflight = False
+        self._tick_count = 0
+        if not window.settings.get("agents", True):
+            return
+        self._run_cleanup()
+        GLib.timeout_add_seconds(1, self._tick)
+        GLib.timeout_add_seconds(3600, self._run_cleanup)
+
+    def _run_cleanup(self):
+        if not self.window.settings.get("agents", True):
+            return False
+        directory = agent_mod.agents_dir()
+        retention = self.window.settings.get("agents_retention_days", 7)
+        run_async(lambda: agent_mod.cleanup_agents(directory, retention))
+        return True
+
+    def _tick(self):
+        if not self.window.settings.get("agents", True):
+            return False
+        self._tick_count += 1
+        all_projects = self._tick_count == 1 or (self._tick_count % 5 == 0)
+        self.scan(all_projects=all_projects)
+        return True
+
+    def scan(self, all_projects=False):
+        if self._inflight or not self.window.settings.get("agents", True) or not self.window.projects:
+            return
+        if all_projects:
+            paths = [p.path for p in self.window.projects]
+        elif self.window.active is not None:
+            paths = [self.window.active.path]
+        else:
+            return
+        self._inflight = True
+        claude_dir = agent_mod.claude_config_dir()
+        generic_dir = agent_mod.agents_dir()
+
+        everything = [p.path for p in self.window.projects]
+
+        def work():
+            return agent_mod.scan_all(claude_dir, generic_dir, paths, all_projects=everything)
+
+        def done(result, error):
+            self._inflight = False
+            if error is not None or result is None:
+                return
+            self.window.on_agents_scanned(result)
+
+        run_async(work, done)
 
 
 class GitController:
@@ -161,6 +222,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._install_actions()
         self.apply_color_scheme()
         self.git_ctl = GitController(self)
+        self.agents_ctl = AgentsController(self)
         self.connect("close-request", self._on_close_request)
         self.connect("notify::is-active", self._on_active_changed)
         Adw.StyleManager.get_default().connect("notify::dark", self._on_theme_changed)
@@ -233,8 +295,13 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.sidebar.set_size_request(250, -1)
         self.sidebar.add_css_class("sidetty-sidebar")
         self.projects_panel = ProjectsPanel(self)
+        self.agents_panel = AgentsPanel(self)
         self.git_panel = GitPanel(self)
         self.sidebar.append(self.projects_panel)
+        agents_sep = Gtk.Separator()
+        self.sidebar.append(agents_sep)
+        self.sidebar.append(self.agents_panel)
+        self.agents_panel.bind_separator(agents_sep)
         self.sidebar.append(Gtk.Separator())
         self.sidebar.append(self.git_panel)
         self.sidebar_button.bind_property(
@@ -299,6 +366,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("equalize", lambda: self._with_view(lambda v: v.equalize())),
             ("next-tab", lambda: self._with_view(lambda v: v.tab_view.select_next_page())),
             ("prev-tab", lambda: self._with_view(lambda v: v.tab_view.select_previous_page())),
+            ("agents", self._focus_agents),
             ("git-panel", self._focus_git_panel),
             ("sidebar-wider", lambda: self._adjust_sidebar(40)),
             ("sidebar-narrower", lambda: self._adjust_sidebar(-40)),
@@ -334,6 +402,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             return
         if self.active is not None and self.active.path in self.views:
             self.views[self.active.path].set_active(False)
+        previous = self.active
         self.active = project
         view = self.views.get(project.path)
         if view is None:
@@ -344,12 +413,16 @@ class SidettyWindow(Adw.ApplicationWindow):
         view.set_active(True)
         self.main_stack.set_visible_child(view)
         project.activity = None
+        if previous is not None:
+            self.projects_panel.update(previous)
         self.projects_panel.update(project)
         self.projects_panel.select(project)
+        self.agents_panel.update(project)
         self.git_panel.set_project(project)
         self._update_title()
         self.git_ctl.watch(project)
         self.git_ctl.request(project, 0)
+        self.agents_ctl.scan(all_projects=False)
         GLib.idle_add(view.focus_current)
         self.save_state()
 
@@ -371,6 +444,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                     self.activate_project(self.projects[min(index, len(self.projects) - 1)])
                 else:
                     self.main_stack.set_visible_child_name("__welcome__")
+                    self.agents_panel.update(None)
                     self.git_panel.set_project(None)
                     self._update_title()
             self.save_state()
@@ -468,6 +542,41 @@ class SidettyWindow(Adw.ApplicationWindow):
 
     def open_document(self, key, title, subtitle, loader, icon="document-edit-symbolic"):
         self._with_view(lambda v: v.open_document(key, title, subtitle, loader, icon))
+
+    def open_agent(self, agent):
+        self._with_view(lambda v: v.open_agent(agent))
+
+    def on_agents_scanned(self, by_project):
+        now = int(time.time())
+        by_path = {p.path: p for p in self.projects}
+        for path, items in by_project.items():
+            project = by_path.get(path)
+            if project is None:
+                continue
+            project.agents = items
+            n = agent_mod.active_count(items)
+            if n > 0:
+                project.last_active_agent = now
+            elif project.last_active_agent is not None and now - project.last_active_agent >= agent_mod.GRACE_SECS:
+                project.last_active_agent = None
+            if project.active_agents != n:
+                project.active_agents = n
+                self.projects_panel.update(project)
+            view = self.views.get(path)
+            if view is not None:
+                view.refresh_agents(items)
+        if self.active is not None:
+            self.agents_panel.update(self.active)
+
+    def _focus_agents(self):
+        if not self.settings.get("agents", True):
+            return
+        if self.agents_panel.get_visible() and self.agents_panel.visible_agents:
+            if not self.sidebar_button.get_active():
+                self.sidebar_button.set_active(True)
+            self.agents_panel.focus_list()
+        else:
+            self.show_agent_history()
 
     def _update_title(self):
         project = self.active
@@ -569,6 +678,11 @@ class SidettyWindow(Adw.ApplicationWindow):
         ]
         for project in self.projects:
             entries.append((tr("Projet : ouvrir « {name} »", name=project.name), "", lambda p=project: self.activate_project(p)))
+        if self.settings.get("agents", True):
+            for agent in self.agents_panel.visible_agents:
+                entries.append((tr("Agents : {name}", name=agent.name), "", lambda a=agent: self.open_agent(a)))
+            entries.append((tr("Agents : historique du projet"), tr("Alt+Maj+A"), self.show_agent_history))
+            entries.append((tr("Agents : instructions pour les IA"), "", self.show_agent_instructions))
         entries += [
             (tr("Git : aller au panneau git"), tr("Alt+Maj+G"), act("win.git-panel")),
             (tr("Git : écrire le message de commit"), tr("Alt+Maj+C"), act("win.focus-commit")),
@@ -614,6 +728,113 @@ class SidettyWindow(Adw.ApplicationWindow):
         for theme_id, theme in self.themes.items():
             entries.append((theme.get("name", theme_id), mark(theme_id), lambda t=theme_id: self.set_theme(t)))
         CommandPalette(entries, title=tr("Thème"), placeholder=tr("Filtrer les thèmes")).present(self)
+
+    def show_agent_history(self):
+        if not self.settings.get("agents", True):
+            return
+        now = int(time.time())
+        symbols = {
+            "running": "⠹",
+            "succeeded": "✓",
+            "failed": "✗",
+            "cancelled": "■",
+            "interrupted": "?",
+            "stale": "?",
+        }
+        entries = []
+        if self.active is not None:
+            for agent in agent_mod.history_agents(self.active.agents):
+                sym = symbols.get(agent.state, "?")
+                dur = agent_mod.format_duration(agent.duration_secs(now))
+                meta = f"{agent.tool} · {dur}" if agent.tool else dur
+                entries.append((f"{sym} {agent.name}", meta, lambda a=agent: self.open_agent(a)))
+        CommandPalette(
+            entries,
+            title=tr("Agents — historique"),
+            placeholder=tr("Filtrer l'historique des agents"),
+            empty_label=tr("Aucun agent récent pour ce projet"),
+        ).present(self)
+
+    def show_agent_instructions(self):
+        dialog = Adw.Dialog(title=tr("Instructions pour les IA"), content_width=640, content_height=460)
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            margin_top=12,
+            margin_bottom=12,
+            margin_start=14,
+            margin_end=14,
+        )
+
+        buf = Gtk.TextBuffer()
+        buf.set_text(agent_mod.INSTRUCTIONS_TEXT)
+        view = Gtk.TextView(
+            buffer=buf,
+            editable=False,
+            monospace=True,
+            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            top_margin=8,
+            bottom_margin=8,
+            left_margin=10,
+            right_margin=10,
+        )
+        view.add_css_class("diff-view")
+        scroller = Gtk.ScrolledWindow(vexpand=True)
+        scroller.set_child(view)
+        box.append(scroller)
+
+        copy_btn = Gtk.Button(label=tr("Copier"), halign=Gtk.Align.START)
+        copy_btn.add_css_class("suggested-action")
+
+        def on_copy(*_args):
+            self.get_clipboard().set(agent_mod.INSTRUCTIONS_TEXT)
+            self.toast(tr("Instructions copiées"))
+
+        copy_btn.connect("clicked", on_copy)
+        box.append(copy_btn)
+
+        targets = agent_mod.existing_instruction_files()
+        add_title = Gtk.Label(label=tr("Ajouter à…"), xalign=0)
+        add_title.add_css_class("heading")
+        box.append(add_title)
+
+        if not targets:
+            none_label = Gtk.Label(label=tr("Aucun fichier d'instructions existant détecté"), xalign=0)
+            none_label.add_css_class("dim-label")
+            box.append(none_label)
+        else:
+            for label, path in targets:
+                shown = shorten_home(str(path))
+                btn = Gtk.Button(label=f"{label} — {shown}", halign=Gtk.Align.START)
+
+                def on_add(_b, target_path=path, display_path=shown):
+                    def do_write():
+                        try:
+                            outcome = agent_mod.upsert_instructions(target_path)
+                        except OSError as exc:
+                            self.show_error(tr("Instructions pour les IA"), str(exc))
+                            return
+                        if outcome == "replaced":
+                            self.toast(tr("Instructions mises à jour dans {path}", path=display_path))
+                        else:
+                            self.toast(tr("Instructions ajoutées à {path}", path=display_path))
+
+                    self.confirm(
+                        tr("Ajouter les instructions ?"),
+                        tr("Ajouter ou mettre à jour le bloc sidetty dans « {path} ».", path=display_path),
+                        tr("Ajouter"),
+                        do_write,
+                        destructive=False,
+                    )
+
+                btn.connect("clicked", on_add)
+                box.append(btn)
+
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        toolbar.set_content(box)
+        dialog.set_child(toolbar)
+        dialog.present(self)
 
     def _zoom(self, direction):
         if direction == 0:
@@ -686,6 +907,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 (tr("Onglet suivant / précédent"), "<Alt><Shift>n <Alt><Shift>p"),
                 (tr("Projet suivant / précédent"), "<Alt><Shift>Page_Down <Alt><Shift>Page_Up"),
                 (tr("Ajouter un projet"), "<Alt><Shift>o"),
+                (tr("Carré des agents (ou historique)"), "<Alt><Shift>a"),
                 (tr("Panneau git / message de commit"), "<Alt><Shift>g <Alt><Shift>c"),
                 (tr("Barre latérale / actualiser git"), "<Alt><Shift>b <Alt><Shift>r"),
                 (tr("Aide / quitter"), "<Alt><Shift>h <Alt><Shift>q"),

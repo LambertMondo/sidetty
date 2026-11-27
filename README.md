@@ -64,9 +64,23 @@ It comes in two flavours with the same features:
 **Projects**
 - A list of folders at the top of the sidebar. Each project keeps its own
   terminals, which keep running when you switch to another project.
-- Per project: current branch, number of changed files, and an activity dot. Blue
-  and pulsing: a terminal is writing (your agent is working). Green: new output
-  you have not seen. Orange: a terminal rang its bell.
+- Per project: current branch, number of changed files, an `⚙ N` badge when an
+  inactive project has active AI agents, and an activity dot. Blue and pulsing:
+  a terminal is writing (your agent is working). Green: new output you have not
+  seen. Orange: a terminal rang its bell.
+
+**Agents**
+- A live **Agents** panel appears between Projects and Git whenever AI agents
+  are working on the active project, and stays visible for 30 s after the last
+  one finishes.
+- **Claude Code sub-agents** are detected automatically with zero setup. Any
+  other background CLI (`agy`, `codex exec`, `claude -p`…) can register via the
+  built-in launcher (`$SIDETTY_AGENT_CMD --name "…" -- <command>`) or the
+  file-based protocol.
+- Click an agent to follow its formatted log live in a `◆ <name>` tab. Use
+  **Alt+Shift+A** to jump to the panel (or open the project's agent history when
+  idle), and the command palette to copy or install the AI instructions snippet.
+- Full specification: [docs/agents.md](docs/agents.md).
 
 **Git** (the source-control panel)
 - Current branch and branch picker: search, create, switch to remote branches,
@@ -130,6 +144,7 @@ sidetty                 # desktop app: reopens your projects
 sidetty .               # adds (or reopens) the current folder
 sidetty-tui             # terminal flavour: the current folder becomes the active project
 sidetty-tui ~/a ~/b     # several projects at once
+sidetty agent --name "Review" -- <cmd>       # wrap a background agent (or sidetty-tui agent)
 ```
 
 ### Shortcuts (both flavours)
@@ -144,6 +159,7 @@ sidetty-tui ~/a ~/b     # several projects at once
 | Next / previous tab | Alt+Shift+N / Alt+Shift+P |
 | Next / previous project | Alt+Shift+PgDn / Alt+Shift+PgUp |
 | Add a project | Alt+Shift+O |
+| Agents panel (or history) | Alt+Shift+A |
 | Git panel / commit message | Alt+Shift+G / Alt+Shift+C |
 | Sidebar / refresh git | Alt+Shift+B / Alt+Shift+R |
 | Help / quit | Alt+Shift+H / Alt+Shift+Q |
@@ -169,7 +185,8 @@ In the git panel (Alt+Shift+G, Esc to go back to the terminal):
 
 Optional `~/.config/sidetty/config.toml` (shared by both flavours; `font` and
 `theme` apply to the desktop app only, while `scrollback`, `shell`, `language`,
-`poll_interval` and `commit_message_command` apply to both):
+`poll_interval`, `commit_message_command`, `agents` and `agents_retention_days`
+apply to both):
 
 ```toml
 font = "JetBrains Mono 12"     # desktop app only; default: your system monospace font
@@ -178,6 +195,8 @@ shell = "/usr/bin/zsh"         # both flavours; default: your login shell
 theme = "system"               # desktop app only: "system", "dark" or "light"
 language = "auto"              # both flavours: "auto" (system), "fr" or "en"
 poll_interval = 3              # both flavours; seconds between two git polls while focused (min: 1)
+agents = true                  # both flavours; false disables the Agents panel, scanning and env vars
+agents_retention_days = 7      # both flavours; days to keep finished generic agent logs (min: 1)
 # Both flavours: command (string or list of strings) that receives instructions + diff on stdin
 # and prints a commit message:
 # commit_message_command = "codex exec -"

@@ -1,0 +1,3 @@
+text|Démarrage de la tâche
+text|Étape 3
+text|Suite normale

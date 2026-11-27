@@ -1,0 +1,18 @@
+{
+  "protocol": 1,
+  "id": "20261127T195500Z-b2c3d4",
+  "name": "Tests complets",
+  "tool": "codex",
+  "model": null,
+  "project": "{ROOT}/proj",
+  "cwd": "{ROOT}/proj",
+  "command": ["codex", "exec", "test"],
+  "pid": 99999991,
+  "pid_start": 100,
+  "started_at": "2026-11-27T19:55:00Z",
+  "state": "succeeded",
+  "ended_at": "2026-11-27T19:57:00Z",
+  "exit_code": 0,
+  "log": "output.log",
+  "log_format": "text"
+}

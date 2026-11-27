@@ -1,0 +1,18 @@
+{
+  "protocol": 1,
+  "id": "20261127T200000Z-a1b2c3",
+  "name": "Relecture du parseur",
+  "tool": "codex",
+  "model": "example-model",
+  "project": "{ROOT}/proj",
+  "cwd": "{ROOT}/proj",
+  "command": ["codex", "exec", "relire"],
+  "pid": {ALIVE_PID},
+  "pid_start": {ALIVE_PID_START},
+  "started_at": "2026-11-27T20:00:00Z",
+  "state": "running",
+  "ended_at": null,
+  "exit_code": null,
+  "log": "output.log",
+  "log_format": "text"
+}

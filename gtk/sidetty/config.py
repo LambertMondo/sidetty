@@ -51,6 +51,10 @@ DEFAULT_SETTINGS = {
     # Commande qui reçoit sur l'entrée standard le diff et renvoie un message de
     # commit. Vide = `claude -p` (si Claude Code est installé).
     "commit_message_command": "",
+    # Affichage du carré « Agents », balayage et variables d'environnement des agents.
+    "agents": True,
+    # Rétention (jours, >= 1) des dossiers d'agents terminés avant nettoyage automatique.
+    "agents_retention_days": 7,
 }
 
 
@@ -89,6 +93,11 @@ def load_settings():
     else:
         print(tr("sidetty : language invalide : utilisation de « auto »"), file=sys.stderr)
         settings["language"] = "auto"
+    if not isinstance(settings.get("agents"), bool):
+        settings["agents"] = DEFAULT_SETTINGS["agents"]
+    raw_retention = settings.get("agents_retention_days")
+    if isinstance(raw_retention, bool) or not isinstance(raw_retention, int) or raw_retention < 1:
+        settings["agents_retention_days"] = DEFAULT_SETTINGS["agents_retention_days"]
     if not settings.get("font"):
         settings["font"] = system_monospace_font()
     return settings

@@ -32,9 +32,10 @@ class Terminal(Vte.Terminal):
         "exited": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
-    def __init__(self, cwd, settings, colors, zoom=1.0):
+    def __init__(self, cwd, settings, colors, zoom=1.0, project_path=None):
         super().__init__()
         self.start_cwd = cwd
+        self.project_path = project_path or cwd
         self.settings = settings
         self.child_pid = -1
         self.has_exited = False
@@ -105,6 +106,15 @@ class Terminal(Vte.Terminal):
         shell = self.settings.get("shell") or Vte.get_user_shell() or os.environ.get("SHELL") or "/bin/sh"
         cwd = self.start_cwd if os.path.isdir(self.start_cwd) else os.path.expanduser("~")
         env = ["TERM_PROGRAM=sidetty", "COLORTERM=truecolor"]
+        if self.settings.get("agents", True):
+            from . import __version__, agents
+
+            env += [
+                f"SIDETTY={__version__}",
+                f"SIDETTY_PROJECT={self.project_path}",
+                f"SIDETTY_AGENTS_DIR={agents.agents_dir()}",
+                f"SIDETTY_AGENT_CMD={agents.agent_cmd()}",
+            ]
         self.spawn_async(
             pty_flags=Vte.PtyFlags.DEFAULT,
             working_directory=cwd,

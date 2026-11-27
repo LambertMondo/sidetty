@@ -1,0 +1,18 @@
+{
+  "protocol": 1,
+  "id": "20261127T194500Z-d4e5f6",
+  "name": "Tâche annulée",
+  "tool": "codex",
+  "model": null,
+  "project": "{ROOT}/proj",
+  "cwd": "{ROOT}/proj",
+  "command": ["codex"],
+  "pid": 99999993,
+  "pid_start": 102,
+  "started_at": "2026-11-27T19:45:00Z",
+  "state": "cancelled",
+  "ended_at": "2026-11-27T19:46:00Z",
+  "exit_code": 143,
+  "log": "output.log",
+  "log_format": "text"
+}

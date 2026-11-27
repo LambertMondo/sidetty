@@ -1,0 +1,9 @@
+{
+  "protocol": 1,
+  "id": "20261127T192500Z-020304",
+  "name": "Chemin relatif malveillant",
+  "project": "{ROOT}/proj",
+  "started_at": "2026-11-27T19:25:00Z",
+  "state": "succeeded",
+  "log": "../escape.log"
+}

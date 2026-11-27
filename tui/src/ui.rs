@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::agents::{self, AgentState, LogKind, LogLine};
 use crate::app::{filter_branches, filter_entries, Action, Activity, App, Focus, HitMap, Modal, PaletteKind, Section, Tab, TextInput};
 use crate::git::{Group, RefKind};
 use crate::i18n;
@@ -24,6 +25,49 @@ const MESSAGE_SIZE: (u16, u16) = (76, 14);
 const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
 const HELP_SIZE: (u16, u16) = (94, 34);
+const INSTRUCTIONS_SIZE: (u16, u16) = (92, 24);
+
+/// Symbole d'état d'un agent (indicateur animé quand actif, comme les onglets).
+pub fn agent_state_symbol(state: AgentState) -> &'static str {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    match state {
+        AgentState::Running => {
+            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            SPINNER[(ms / 120) as usize % SPINNER.len()]
+        }
+        AgentState::Succeeded => "✓",
+        AgentState::Failed => "✗",
+        AgentState::Cancelled => "■",
+        AgentState::Interrupted | AgentState::Stale => "?",
+    }
+}
+
+fn agent_state_style(state: AgentState) -> Style {
+    match state {
+        AgentState::Running => Style::new().fg(ACCENT),
+        AgentState::Succeeded => Style::new().fg(Color::Green),
+        AgentState::Failed => Style::new().fg(Color::Red),
+        AgentState::Cancelled => Style::new().fg(Color::Yellow),
+        AgentState::Interrupted | AgentState::Stale => Style::new().fg(Color::Yellow),
+    }
+}
+
+fn style_log_line(line: &LogLine, state: AgentState) -> Line<'static> {
+    let style = match line.kind {
+        LogKind::Prompt => Style::new().fg(ACCENT).add_modifier(Modifier::BOLD),
+        LogKind::Text => Style::new(),
+        LogKind::Thinking => dim().add_modifier(Modifier::ITALIC),
+        LogKind::Tool => Style::new().fg(Color::Yellow),
+        LogKind::Result => Style::new().fg(Color::Gray),
+        LogKind::Error => Style::new().fg(Color::Red),
+        LogKind::End => match state {
+            AgentState::Succeeded => Style::new().fg(Color::Green).add_modifier(Modifier::BOLD),
+            AgentState::Failed => Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+            _ => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        },
+    };
+    Line::from(Span::styled(line.text.clone(), style))
+}
 
 fn dim() -> Style {
     Style::new().fg(DIM)
@@ -170,6 +214,7 @@ impl App {
                     (Some(state), name)
                 }
                 Tab::Doc { title, .. } => (None, fit(title, 28)),
+                Tab::Agent { agent, .. } => (None, fit(&format!("◆ {}", agent.name), 28)),
             };
             let is_active = i == project.active_tab;
             let base = if is_active {
@@ -229,6 +274,43 @@ impl App {
                 let visible: Vec<Line> = lines.iter().skip(*scroll).take(text.height as usize).cloned().collect();
                 f.render_widget(Paragraph::new(visible), text);
                 self.hit.doc_area = Some(text);
+            }
+            Some(Tab::Agent { agent, lines, scroll, follow, .. }) => {
+                let [head, text] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);
+                let now = util::now_secs();
+                let mut meta_parts = Vec::new();
+                if !agent.tool.is_empty() {
+                    if let Some(ref kind) = agent.agent_type {
+                        meta_parts.push(format!("{} ({kind})", agent.tool));
+                    } else {
+                        meta_parts.push(agent.tool.clone());
+                    }
+                }
+                if let Some(ref model) = agent.model {
+                    meta_parts.push(model.clone());
+                }
+                meta_parts.push(agents::state_label(agent, now));
+                meta_parts.push(agents::format_duration(agent.duration_secs(now)));
+                let info = meta_parts.join(" · ");
+                if head.width > 1 {
+                    let max_w = (head.width as usize).saturating_sub(1);
+                    f.buffer_mut().set_stringn(head.x + 1, head.y, fit(&info, max_w), max_w, dim());
+                }
+                let height = text.height as usize;
+                let effective_scroll = if *follow {
+                    lines.len().saturating_sub(height)
+                } else {
+                    (*scroll).min(lines.len().saturating_sub(height))
+                };
+                let state = agent.state;
+                let visible: Vec<Line> = lines
+                    .iter()
+                    .skip(effective_scroll)
+                    .take(height)
+                    .map(|l| style_log_line(l, state))
+                    .collect();
+                f.render_widget(Paragraph::new(visible), text);
+                self.hit.agent_log_area = Some(text);
             }
             Some(Tab::Term { root, active, zoomed }) => {
                 let active = *active;
@@ -300,18 +382,89 @@ impl App {
 
     fn render_sidebar(&mut self, f: &mut Frame, area: Rect) {
         let projects_h = (self.projects.len().clamp(1, 8) as u16) + 2;
-        let rest = area.height.saturating_sub(projects_h);
+        let now = util::now_secs();
+        let visible_agents_len = if self.agents_panel_visible() {
+            self.project().map(|p| p.visible_agents(now).len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let agents_h = if visible_agents_len > 0 {
+            (visible_agents_len.clamp(1, agents::MAX_PANEL_ROWS) as u16) + 2
+        } else {
+            0
+        };
+        let rest = area.height.saturating_sub(projects_h + agents_h);
         let default_graph = (rest * 2 / 5).max(5);
         let graph_h = self.graph_height.unwrap_or(default_graph).clamp(3, rest.saturating_sub(5).max(3));
-        let [projects, git_area, graph_area] =
-            Layout::vertical([Constraint::Length(projects_h), Constraint::Min(4), Constraint::Length(graph_h)]).areas(area);
+        let [projects, agents_area, git_area, graph_area] = Layout::vertical([
+            Constraint::Length(projects_h),
+            Constraint::Length(agents_h),
+            Constraint::Min(4),
+            Constraint::Length(graph_h),
+        ])
+        .areas(area);
         self.render_projects(f, projects);
+        if agents_h > 0 {
+            self.render_agents(f, agents_area);
+        }
         self.render_git(f, git_area);
         if graph_area.height >= 3 {
             self.render_graph(f, graph_area);
             // Bordure haute du graphe : se déplace à la souris pour agrandir l'un ou l'autre.
             self.hit.graph_border = Some(Rect::new(graph_area.x, graph_area.y, graph_area.width.saturating_sub(1), 1));
         }
+    }
+
+    fn render_agents(&mut self, f: &mut Frame, area: Rect) {
+        let focused = self.focus == Focus::Sidebar && self.section == Section::Agents;
+        self.hit.agents_area = area;
+        let now = util::now_secs();
+        let (active_n, items) = match self.project() {
+            Some(p) => (
+                p.active_agents_count(),
+                p.visible_agents(now).into_iter().cloned().collect::<Vec<_>>(),
+            ),
+            None => (0, Vec::new()),
+        };
+        let title = if active_n > 0 {
+            i18n::trf("Agents ({n})", &[("n", &active_n.to_string())])
+        } else {
+            i18n::tr("Agents").to_string()
+        };
+        let b = block(&title, focused);
+        let inner = b.inner(area);
+        f.render_widget(b, area);
+        let height = inner.height as usize;
+        if height == 0 || items.is_empty() {
+            return;
+        }
+        let sel = self.sel_agent.min(items.len().saturating_sub(1));
+        if sel < self.agent_offset {
+            self.agent_offset = sel;
+        } else if sel >= self.agent_offset + height {
+            self.agent_offset = (sel + 1).saturating_sub(height);
+        }
+        self.agent_offset = self.agent_offset.min(items.len().saturating_sub(height));
+        let width = inner.width as usize;
+        let mut lines = Vec::new();
+        for (i, agent) in items.iter().enumerate().skip(self.agent_offset).take(height) {
+            let sym = agent_state_symbol(agent.state);
+            let sym_style = agent_state_style(agent.state);
+            let mut right = Vec::new();
+            if !agent.tool.is_empty() {
+                right.push(Span::styled(format!("{} ", fit(&agent.tool, 8)), dim()));
+            }
+            right.push(Span::styled(agents::format_duration(agent.duration_secs(now)), dim()));
+            let selected = focused && i == sel;
+            lines.push(list_line(
+                vec![Span::styled(sym.to_string(), sym_style), Span::raw(" "), Span::raw(agent.name.clone())],
+                right,
+                width,
+                selected,
+            ));
+            self.hit.agents.push((i, Rect::new(inner.x, inner.y + (i - self.agent_offset) as u16, inner.width, 1)));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     fn render_projects(&mut self, f: &mut Frame, area: Rect) {
@@ -336,6 +489,12 @@ impl App {
             };
             let name_style = if is_active { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
             let mut right = Vec::new();
+            if !is_active {
+                let n = p.active_agents_count();
+                if n > 0 {
+                    right.push(Span::styled(format!("⚙ {n} "), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
+                }
+            }
             match (p.discovered, &p.repo, &p.status) {
                 (false, _, _) => right.push(Span::styled("…", dim())),
                 (true, None, _) => right.push(Span::styled(i18n::tr("sans git"), dim())),
@@ -580,16 +739,21 @@ impl App {
     }
 
     fn render_status(&mut self, f: &mut Frame, area: Rect) {
-        let in_doc = self.project().is_some_and(|p| matches!(p.tabs.get(p.active_tab), Some(Tab::Doc { .. })));
+        let active_tab = self.project().and_then(|p| p.tabs.get(p.active_tab));
+        let in_doc = matches!(active_tab, Some(Tab::Doc { .. }));
+        let in_agent = matches!(active_tab, Some(Tab::Agent { .. }));
         let (badge, color, hints) = if self.focus == Focus::Sidebar {
             let hints = match self.section {
                 Section::Projects => i18n::tr("⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Ctrl+Espace commandes"),
+                Section::Agents => i18n::tr("⏎ ouvrir · Tab section · Échap terminal · Alt+Maj+A historique · Ctrl+Espace commandes"),
                 Section::Changes => i18n::tr("⏎ diff · espace indexer · x annuler · a tout indexer · c message · p push · b branches · Échap terminal"),
                 Section::Graph => i18n::tr("⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Ctrl+Espace commandes"),
             };
             (" GIT ", Color::Magenta, hints)
         } else if in_doc {
             (" DIFF ", Color::Blue, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
+        } else if in_agent {
+            (" AGENT ", ACCENT, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
         } else {
             (
                 " TERMINAL ",
@@ -622,7 +786,11 @@ impl App {
                 let entries = filter_entries(self.palette_entries(*kind), &filter.text);
                 let rect = centered(area, PALETTE_SIZE.0, PALETTE_SIZE.1);
                 f.render_widget(Clear, rect);
-                let title = if *kind == PaletteKind::Themes { i18n::tr("Thème") } else { i18n::tr("Commandes") };
+                let title = match *kind {
+                    PaletteKind::Themes => i18n::tr("Thème"),
+                    PaletteKind::AgentHistory => i18n::tr("Agents — historique"),
+                    PaletteKind::Commands => i18n::tr("Commandes"),
+                };
                 let b = block(title, true)
                     .title_bottom(Line::from(Span::styled(palette_footer(), dim())).right_aligned());
                 let inner = b.inner(rect);
@@ -643,7 +811,12 @@ impl App {
                 let offset = selected.saturating_sub(height.saturating_sub(1));
                 let mut lines = Vec::new();
                 if entries.is_empty() {
-                    lines.push(Line::from(Span::styled(i18n::tr("Aucune commande ne correspond"), dim())));
+                    let empty_msg = if *kind == PaletteKind::AgentHistory {
+                        i18n::tr("Aucun agent récent pour ce projet")
+                    } else {
+                        i18n::tr("Aucune commande ne correspond")
+                    };
+                    lines.push(Line::from(Span::styled(empty_msg, dim())));
                 }
                 for (i, entry) in entries.iter().enumerate().skip(offset).take(height) {
                     lines.push(list_line(
@@ -787,6 +960,34 @@ impl App {
                 f.render_widget(b, rect);
                 f.render_widget(Paragraph::new(help_lines()), inner);
             }
+            Modal::Instructions { targets, selected } => {
+                let rect = centered(area, INSTRUCTIONS_SIZE.0, INSTRUCTIONS_SIZE.1);
+                f.render_widget(Clear, rect);
+                let b = block(i18n::tr("Instructions pour les IA"), true)
+                    .title_bottom(Line::from(Span::styled(format!(" {} ", instructions_footer()), dim())).right_aligned());
+                let inner = b.inner(rect);
+                f.render_widget(b, rect);
+                let target_rows = (targets.len().max(1) as u16) + 2;
+                let [body_area, targets_area] = Layout::vertical([Constraint::Min(4), Constraint::Length(target_rows)]).areas(inner);
+                let text_lines: Vec<Line> = agents::INSTRUCTIONS_TEXT.lines().map(|l| Line::from(l.to_string())).collect();
+                f.render_widget(Paragraph::new(text_lines).wrap(Wrap { trim: false }), body_area);
+                let mut tlines = vec![Line::from(""), Line::from(Span::styled(i18n::tr("Ajouter à…"), Style::new().add_modifier(Modifier::BOLD)))];
+                if targets.is_empty() {
+                    tlines.push(Line::from(Span::styled(i18n::tr("Aucun fichier d'instructions existant détecté"), dim())));
+                } else {
+                    let w = targets_area.width as usize;
+                    for (i, target) in targets.iter().enumerate() {
+                        let shown = util::shorten_home(&target.path);
+                        tlines.push(list_line(
+                            vec![Span::raw(format!("  {} — {shown}", target.label))],
+                            vec![],
+                            w,
+                            i == *selected,
+                        ));
+                    }
+                }
+                f.render_widget(Paragraph::new(tlines), targets_area);
+            }
         }
     }
 }
@@ -834,11 +1035,15 @@ fn palette_footer() -> String {
 }
 
 fn palette_hint(kind: PaletteKind) -> &'static str {
-    if kind == PaletteKind::Themes {
-        i18n::tr("filtrer les thèmes")
-    } else {
-        i18n::tr("tape pour filtrer : diviser, commit, thème, projet…")
+    match kind {
+        PaletteKind::Themes => i18n::tr("filtrer les thèmes"),
+        PaletteKind::AgentHistory => i18n::tr("filtrer l'historique des agents"),
+        PaletteKind::Commands => i18n::tr("tape pour filtrer : diviser, commit, thème, projet…"),
     }
+}
+
+fn instructions_footer() -> &'static str {
+    i18n::tr("c : copier · ↑↓ choisir · Entrée : ajouter · Échap : fermer")
 }
 
 fn message_help_lines(ai_busy: bool) -> Vec<Line<'static>> {
@@ -889,6 +1094,7 @@ fn help_lines() -> Vec<Line<'static>> {
         key(i18n::tr("Alt+Maj+N · Alt+Maj+P"), i18n::tr("onglet suivant · précédent")),
         key(i18n::tr("Alt+Maj+PgSuiv · PgPréc"), i18n::tr("projet suivant · précédent")),
         key(i18n::tr("Alt+Maj+O"), i18n::tr("ajouter un projet (dossier)")),
+        key(i18n::tr("Alt+Maj+A"), i18n::tr("carré des agents (ou historique)")),
         key(i18n::tr("Alt+Maj+G · Alt+Maj+C"), i18n::tr("panneau git · message de commit")),
         key(i18n::tr("Alt+Maj+B · Alt+Maj+R"), i18n::tr("barre latérale · actualiser git")),
         key(i18n::tr("Alt+Maj+H · Alt+Maj+Q"), i18n::tr("cette aide · quitter")),
@@ -1023,9 +1229,11 @@ mod tests {
                 // Palette : pied de cadre et indices de saisie (champ = inner_w - 2 pour « › »).
                 let pal_inner_w = (PALETTE_SIZE.0 - 2) as usize;
                 assert!(palette_footer().width() <= pal_inner_w, "{lang:?} pied de palette trop large");
-                for kind in [PaletteKind::Commands, PaletteKind::Themes] {
+                for kind in [PaletteKind::Commands, PaletteKind::Themes, PaletteKind::AgentHistory] {
                     assert!(palette_hint(kind).width() <= pal_inner_w - 2, "{lang:?} indice palette trop large");
                 }
+                let instr_inner_w = (INSTRUCTIONS_SIZE.0 - 2) as usize;
+                assert!(instructions_footer().width() + 2 <= instr_inner_w, "{lang:?} pied instructions trop large");
 
                 // Message de commit : 2 lignes d'aide sans retour à la ligne.
                 let msg_inner_w = (MESSAGE_SIZE.0 - 2) as usize;

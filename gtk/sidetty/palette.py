@@ -33,7 +33,7 @@ class PaletteRow(Gtk.ListBoxRow):
 class CommandPalette(Adw.Dialog):
     __gtype_name__ = "SidettyCommandPalette"
 
-    def __init__(self, entries, title=None, placeholder=None):
+    def __init__(self, entries, title=None, placeholder=None, empty_label=None):
         if title is None:
             title = tr("Commandes")
         if placeholder is None:
@@ -50,6 +50,10 @@ class CommandPalette(Adw.Dialog):
         self.list.add_css_class("navigation-sidebar")
         self.list.set_filter_func(self._filter)
         self.list.connect("row-activated", lambda _l, row: self._run(row))
+        if empty_label:
+            empty = Gtk.Label(label=empty_label, margin_top=16, margin_bottom=16)
+            empty.add_css_class("dim-label")
+            self.list.set_placeholder(empty)
         for label, keys_text, callback in entries:
             self.list.append(PaletteRow(label, keys_text, callback))
 

@@ -1,5 +1,7 @@
 #!/bin/sh
 # Lanceur de Sidetty : utilise le Python du système, où PyGObject (gi) est
 # installé, même si un virtualenv est actif dans le shell courant.
-HERE="$(dirname "$(readlink -f "$0")")"
+SELF="$(readlink -f "$0")"
+HERE="$(dirname "$SELF")"
+export SIDETTY_LAUNCHER="$SELF"
 exec /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from sidetty.__main__ import main; sys.exit(main())' "$HERE/.." "$@"

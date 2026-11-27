@@ -65,9 +65,22 @@ Il existe en deux versions qui ont les mêmes fonctions :
 **Projets**
 - Une liste de dossiers en haut de la barre latérale. Chaque projet garde ses
   propres terminaux, qui continuent de tourner quand tu passes à un autre projet.
-- Pour chaque projet : la branche, le nombre de fichiers modifiés et une pastille
-  d'activité. Bleue clignotante : un terminal écrit (ton agent travaille). Verte :
-  nouvelle sortie non vue. Orange : un terminal a sonné.
+- Pour chaque projet : la branche, le nombre de fichiers modifiés, un badge `⚙ N`
+  quand un projet non actif a des agents IA en cours, et une pastille d'activité.
+  Bleue clignotante : un terminal écrit (ton agent travaille). Verte : nouvelle
+  sortie non vue. Orange : un terminal a sonné.
+
+**Agents**
+- Un carré **Agents** apparaît entre Projets et Git dès que des agents IA
+  travaillent pour le projet actif, et reste visible 30 s après la fin du dernier.
+- Les **sous-agents de Claude Code** sont détectés automatiquement sans réglage.
+  Tout autre outil en arrière-plan (`agy`, `codex exec`, `claude -p`…) peut
+  s'enregistrer avec le lanceur intégré (`$SIDETTY_AGENT_CMD --name "…" -- <cmd>`)
+  ou via le protocole fichiers.
+- Un clic sur un agent ouvre son journal en direct dans un onglet `◆ <nom>`.
+  **Alt+Maj+A** va au carré des agents (ou ouvre l'historique du projet), et la
+  palette permet de copier ou d'ajouter les instructions pour les IA.
+- Spécification complète : [docs/agents.fr.md](docs/agents.fr.md).
 
 **Git** (le panneau « contrôle de source »)
 - Branche courante et sélecteur de branches : recherche, création, branches
@@ -134,6 +147,7 @@ sidetty                 # application de bureau : rouvre tes projets
 sidetty .               # ajoute (ou rouvre) le dossier courant
 sidetty-tui             # version terminal : le dossier courant devient le projet actif
 sidetty-tui ~/a ~/b     # plusieurs projets d'un coup
+sidetty agent --name "Relecture" -- <cmd>    # lance un agent suivi (ou sidetty-tui agent)
 ```
 
 ### Raccourcis (les deux versions)
@@ -148,6 +162,7 @@ sidetty-tui ~/a ~/b     # plusieurs projets d'un coup
 | Onglet suivant / précédent | Alt+Maj+N / Alt+Maj+P |
 | Projet suivant / précédent | Alt+Maj+PgSuiv / Alt+Maj+PgPréc |
 | Ajouter un projet | Alt+Maj+O |
+| Carré des agents (ou historique) | Alt+Maj+A |
 | Panneau git / message de commit | Alt+Maj+G / Alt+Maj+C |
 | Barre latérale / actualiser git | Alt+Maj+B / Alt+Maj+R |
 | Aide / quitter | Alt+Maj+H / Alt+Maj+Q |
@@ -174,8 +189,8 @@ Dans le panneau git (Alt+Maj+G, Échap pour revenir au terminal) :
 
 Facultatif : `~/.config/sidetty/config.toml` (partagé par les deux versions ;
 `font` et `theme` ne valent que pour l'application de bureau, tandis que
-`scrollback`, `shell`, `language`, `poll_interval` et `commit_message_command`
-valent pour les deux) :
+`scrollback`, `shell`, `language`, `poll_interval`, `commit_message_command`,
+`agents` et `agents_retention_days` valent pour les deux) :
 
 ```toml
 font = "JetBrains Mono 12"     # application de bureau seulement ; défaut : police à chasse fixe du système
@@ -184,6 +199,8 @@ shell = "/usr/bin/zsh"         # les deux versions ; défaut : ton shell de conn
 theme = "system"               # application de bureau seulement : "system", "dark" ou "light"
 language = "auto"              # les deux versions : "auto" (système), "fr" ou "en"
 poll_interval = 3              # les deux versions ; secondes entre deux sondages git avec le focus (min : 1)
+agents = true                  # les deux versions ; false désactive le carré Agents, le balayage et les variables
+agents_retention_days = 7      # les deux versions ; jours de rétention des journaux d'agents terminés (min : 1)
 # Les deux versions : commande (chaîne ou tableau de chaînes) qui reçoit consigne + diff sur stdin
 # et renvoie un message de commit :
 # commit_message_command = "codex exec -"

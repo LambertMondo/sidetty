@@ -21,6 +21,7 @@ ACCELS = {
     "win.prev-tab": ["<Alt><Shift>p"],
     "win.add-project": ["<Ctrl><Shift>o", "<Alt><Shift>o"],
     "win.toggle-sidebar": ["<Ctrl><Shift>b", "<Alt><Shift>b"],
+    "win.agents": ["<Alt><Shift>a"],
     "win.git-panel": ["<Ctrl><Shift>g", "<Alt><Shift>g"],
     "win.focus-commit": ["<Alt><Shift>c"],
     "win.refresh-git": ["<Ctrl><Shift>r", "<Alt><Shift>r"],

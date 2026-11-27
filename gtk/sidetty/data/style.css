@@ -194,3 +194,18 @@ textview.diff-view > text {
   background-color: @view_bg_color;
   background-color: var(--view-bg-color);
 }
+
+/* Carré et vue Agents */
+.agent-state {
+  font-weight: 800;
+  min-width: 14px;
+}
+
+.agent-state-ok { color: #26a269; }
+.agent-state-err { color: #e01b24; }
+.agent-state-warn { color: #d4a00a; }
+
+.agents-badge {
+  color: #3584e4;
+  background-color: alpha(#3584e4, 0.16);
+}

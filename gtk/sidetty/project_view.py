@@ -4,6 +4,7 @@ import os
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
+from .agent_view import AgentView
 from .diff_view import DiffView
 from .i18n import tr
 from .logo import LogoArea
@@ -72,7 +73,13 @@ class ProjectView(Gtk.Box):
     # -- terminaux --------------------------------------------------------- #
 
     def _make_terminal(self, cwd):
-        return Terminal(cwd, self.window.settings, self.window.terminal_colors(), zoom=self.window.zoom)
+        return Terminal(
+            cwd,
+            self.window.settings,
+            self.window.terminal_colors(),
+            zoom=self.window.zoom,
+            project_path=self.project.path,
+        )
 
     def new_tab(self, cwd=None):
         tab = TerminalTab(self._make_terminal, cwd or self.project.path)
@@ -137,6 +144,10 @@ class ProjectView(Gtk.Box):
     def terminate_all(self):
         for tab in self.terminal_tabs():
             tab.terminate_all()
+        for page in list(self.special_pages.values()):
+            child = page.get_child()
+            if isinstance(child, AgentView):
+                child.stop()
 
     def split(self, orientation):
         tab = self.current_tab()
@@ -208,6 +219,30 @@ class ProjectView(Gtk.Box):
         self.special_pages[key] = page
         self.tab_view.set_selected_page(page)
 
+    def open_agent(self, agent):
+        key = f"agent:{agent.key}"
+        page = self.special_pages.get(key)
+        if page is not None:
+            child = page.get_child()
+            if isinstance(child, AgentView):
+                child.update_agent(agent)
+            self.tab_view.set_selected_page(page)
+            return
+        view = AgentView(agent)
+        page = self.tab_view.append(view)
+        page.set_title(f"◆ {agent.name}")
+        page.set_tooltip(agent.name)
+        page.set_icon(Gio.ThemedIcon.new("system-run-symbolic"))
+        self.special_pages[key] = page
+        self.tab_view.set_selected_page(page)
+
+    def refresh_agents(self, agents_list):
+        by_key = {f"agent:{a.key}": a for a in agents_list}
+        for key, page in list(self.special_pages.items()):
+            child = page.get_child()
+            if isinstance(child, AgentView) and key in by_key:
+                child.update_agent(by_key[key])
+
     # -- signaux ----------------------------------------------------------- #
 
     def _on_close_page(self, view, page):
@@ -237,6 +272,9 @@ class ProjectView(Gtk.Box):
             child.closed = True
             child.terminate_all()
         elif isinstance(child, DiffView):
+            self.special_pages.pop(getattr(child, "page_key", None), None)
+        elif isinstance(child, AgentView):
+            child.stop()
             self.special_pages.pop(getattr(child, "page_key", None), None)
         view.close_page_finish(page, True)
         return True

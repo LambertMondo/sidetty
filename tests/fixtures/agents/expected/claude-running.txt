@@ -1,0 +1,27 @@
+prompt|▶ Consigne
+text|Vérifie la sécurité du dépôt.
+text|Signale tout problème.
+thinking|· réflexion
+text|Je commence par inspecter les fichiers.
+tool|⚙ Bash git status -s
+tool|⚙ Read src/main.rs
+tool|⚙ Grep unsafe
+tool|⚙ WebFetch https://example.com/doc
+tool|⚙ Agent Explorer les tests
+tool|⚙ CustomTool {"a":"ok","b":2}
+result|↳ L1
+result|  L2
+result|  L3
+result|  L4
+result|  L5
+result|  L6
+result|  L7
+result|  L8
+result|  L9
+result|  L10
+result|  L11
+result|  L12
+result|  … (3 lignes de plus)
+error|↳ Commande introuvable
+error|  Code 127
+text|Analyse terminée.

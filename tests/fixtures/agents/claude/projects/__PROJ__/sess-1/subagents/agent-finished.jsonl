@@ -1,0 +1,2 @@
+{"type":"user","timestamp":"2026-11-27T19:58:00Z","cwd":"{ROOT}/proj/sub","sessionId":"sess-1","agentId":"finished","message":{"role":"user","content":"Lis le README."}}
+{"type":"assistant","timestamp":"2026-11-27T19:58:30Z","cwd":"{ROOT}/proj/sub","sessionId":"sess-1","agentId":"finished","message":{"role":"assistant","content":[{"type":"text","text":"README lu."}]}}

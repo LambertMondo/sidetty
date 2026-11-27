@@ -1,0 +1,3 @@
+prompt|▶ Consigne
+text|Lis le README.
+text|README lu.

@@ -15,6 +15,7 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
+use crate::agents::{self, Agent, InstructionTarget, LogLine, LogTailer};
 use crate::config::Settings;
 use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
 use crate::graph::{self, GraphRow};
@@ -31,11 +32,31 @@ const POLL_OTHERS: Duration = Duration::from_secs(30);
 const QUIET_AFTER: Duration = Duration::from_secs(4);
 const GRAPH_PAGE: usize = 300;
 const GIT_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+const AGENTS_POLL_ACTIVE: Duration = Duration::from_secs(1);
+const AGENTS_POLL_ALL: Duration = Duration::from_secs(5);
+const AGENTS_CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
+const AGENT_LOG_POLL: Duration = Duration::from_millis(350);
+/// Cadence de redessin pendant qu'un agent tourne (indicateur animé, durées) : pas 60 images/s.
+const AGENTS_ANIM: Duration = Duration::from_millis(250);
+/// Lignes gardées par onglet d'agent : les plus anciennes sont retirées au-delà.
+const AGENT_TAB_MAX_LINES: usize = 20_000;
 
 pub enum AppEvent {
     Input(Event),
     Term(PaneId, TermEvent),
     Git(GitMsg),
+    Agents(AgentsMsg),
+}
+
+pub enum AgentsMsg {
+    Scanned { by_project: HashMap<PathBuf, Vec<Agent>> },
+    LogChunk {
+        project: PathBuf,
+        key: String,
+        lines: Vec<LogLine>,
+        tailer: LogTailer,
+        end_line: Option<LogLine>,
+    },
 }
 
 pub enum GitMsg {
@@ -68,6 +89,17 @@ pub enum Activity {
 pub enum Tab {
     Term { root: Node, active: PaneId, zoomed: bool },
     Doc { key: String, title: String, subtitle: String, lines: Vec<Line<'static>>, scroll: usize, loading: bool },
+    Agent {
+        key: String,
+        agent: Agent,
+        lines: Vec<LogLine>,
+        scroll: usize,
+        follow: bool,
+        tailer: LogTailer,
+        inflight: bool,
+        last_poll: Instant,
+        end_appended: bool,
+    },
 }
 
 pub struct Project {
@@ -86,6 +118,8 @@ pub struct Project {
     pub graph_key: Option<GraphKey>,
     pub graph_limit: usize,
     pub graph_has_more: bool,
+    pub agents: Vec<Agent>,
+    pub last_active_agent: Option<i64>,
     /// Sérialise les écritures git de ce dépôt sans bloquer les autres projets.
     write_lock: Arc<Mutex<()>>,
     inflight: bool,
@@ -115,6 +149,8 @@ impl Project {
             graph_key: None,
             graph_limit: GRAPH_PAGE,
             graph_has_more: false,
+            agents: Vec::new(),
+            last_active_agent: None,
             write_lock: Arc::new(Mutex::new(())),
             inflight: false,
             again: false,
@@ -122,6 +158,14 @@ impl Project {
             next_auto: now,
             last_poll: now,
         }
+    }
+
+    pub fn active_agents_count(&self) -> usize {
+        agents::active_count(&self.agents)
+    }
+
+    pub fn visible_agents(&self, now: i64) -> Vec<&Agent> {
+        agents::panel_agents(&self.agents, self.last_active_agent, now)
     }
 
     pub fn changes(&self) -> Vec<Change> {
@@ -141,6 +185,7 @@ pub enum Focus {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
     Projects,
+    Agents,
     Changes,
     Graph,
 }
@@ -220,6 +265,7 @@ pub enum Pending {
     Merge(String),
     DeleteBranch(String),
     AbortOperation(String),
+    WriteInstructions(PathBuf),
 }
 
 pub enum Modal {
@@ -230,6 +276,7 @@ pub enum Modal {
     Confirm { title: String, body: String, action: Pending },
     Error { title: String, body: String, scroll: u16 },
     Help,
+    Instructions { targets: Vec<InstructionTarget>, selected: usize },
     Palette { filter: TextInput, selected: usize, kind: PaletteKind },
 }
 
@@ -237,6 +284,7 @@ pub enum Modal {
 pub enum PaletteKind {
     Commands,
     Themes,
+    AgentHistory,
 }
 
 /// Une action de l'interface : déclenchée par la palette, un raccourci ou un bouton.
@@ -256,6 +304,10 @@ pub enum Action {
     NextProject,
     PrevProject,
     OpenProject(usize),
+    AgentsFocus,
+    OpenAgent(String),
+    AgentHistory,
+    AgentInstructions,
     GitPanel,
     CommitMessage,
     Commit,
@@ -287,7 +339,7 @@ pub enum Action {
 
 pub struct Entry {
     pub label: String,
-    pub keys: &'static str,
+    pub keys: String,
     pub action: Action,
 }
 
@@ -301,6 +353,7 @@ fn shortcut_action(key: &KeyEvent) -> Option<Action> {
     match key.code {
         KeyCode::Char(c) if c.is_ascii_uppercase() || (shift && c.is_ascii_alphabetic()) => {
             Some(match c.to_ascii_uppercase() {
+                'A' => Action::AgentsFocus,
                 'T' => Action::NewTab,
                 'W' => Action::ClosePane,
                 'D' => Action::SplitRight,
@@ -368,14 +421,17 @@ pub struct HitMap {
     pub new_tab: Option<Rect>,
     pub projects: Vec<(usize, Rect)>,
     pub add_project: Option<Rect>,
+    pub agents: Vec<(usize, Rect)>,
     pub changes: Vec<(usize, Rect)>,
     pub graph: Vec<(usize, Rect)>,
     pub projects_area: Rect,
+    pub agents_area: Rect,
     pub changes_area: Rect,
     pub graph_area: Rect,
     pub commit_box: Option<Rect>,
     pub commit_button: Option<Rect>,
     pub doc_area: Option<Rect>,
+    pub agent_log_area: Option<Rect>,
     pub main_area: Rect,
     pub sidebar_area: Rect,
     pub sidebar_border: Option<Rect>,
@@ -396,8 +452,10 @@ pub struct App {
     pub focus: Focus,
     pub section: Section,
     pub sel_project: usize,
+    pub sel_agent: usize,
     pub sel_change: usize,
     pub sel_commit: usize,
+    pub agent_offset: usize,
     pub change_offset: usize,
     pub graph_offset: usize,
     pub modal: Modal,
@@ -425,12 +483,20 @@ pub struct App {
     last_git_watch: Instant,
     /// Dernière empreinte (git_dir, mtime de git_dir, mtime de refs/heads) du projet actif.
     git_watch_state: Option<(PathBuf, Option<SystemTime>, Option<SystemTime>)>,
+    agents_inflight: bool,
+    last_agents_poll: Instant,
+    last_agents_all_poll: Instant,
+    last_agents_cleanup: Instant,
+    last_agents_anim: Instant,
 }
 
 impl App {
     pub fn new(tx: Sender<AppEvent>, args: Vec<PathBuf>, settings: Settings, config_warning: Option<String>) -> App {
         let state = State::load();
         let ai_available = settings.commit_message_command.is_some() || git::claude_available();
+        let agents_enabled = settings.agents;
+        let retention = settings.agents_retention_days;
+        let now = Instant::now();
         let mut app = App {
             tx,
             projects: Vec::new(),
@@ -441,8 +507,10 @@ impl App {
             focus: Focus::Main,
             section: Section::Changes,
             sel_project: 0,
+            sel_agent: 0,
             sel_change: 0,
             sel_commit: 0,
+            agent_offset: 0,
             change_offset: 0,
             graph_offset: 0,
             modal: Modal::None,
@@ -465,10 +533,21 @@ impl App {
             state: state.clone(),
             quit: false,
             dirty: true,
-            last_others_poll: Instant::now(),
-            last_git_watch: Instant::now() - Duration::from_secs(1),
+            last_others_poll: now,
+            last_git_watch: now - Duration::from_secs(1),
             git_watch_state: None,
+            agents_inflight: false,
+            last_agents_poll: now - AGENTS_POLL_ACTIVE,
+            last_agents_all_poll: now - AGENTS_POLL_ALL,
+            last_agents_cleanup: now,
+            last_agents_anim: now,
         };
+        if agents_enabled {
+            let dir = agents::agents_dir();
+            thread::spawn(move || {
+                agents::cleanup_agents(&dir, retention, util::now_secs());
+            });
+        }
         for path in &state.projects {
             if path.is_dir() {
                 app.add_project(path, false);
@@ -539,10 +618,15 @@ impl App {
         self.active = Some(index);
         self.git_watch_state = None;
         self.sel_project = index;
+        self.sel_agent = 0;
+        self.agent_offset = 0;
         self.sel_change = 0;
         self.change_offset = 0;
         self.sel_commit = 0;
         self.graph_offset = 0;
+        if self.section == Section::Agents && !self.agents_panel_visible() {
+            self.section = Section::Changes;
+        }
         let project = &mut self.projects[index];
         project.activity = Activity::None;
         if project.tabs.is_empty() {
@@ -592,7 +676,16 @@ impl App {
     fn spawn_pane(&mut self, project: &Path, cwd: &Path, size: Size) -> Option<PaneId> {
         let id = self.next_pane;
         self.next_pane += 1;
-        match Pane::spawn(id, cwd, size, self.tx.clone(), self.settings.shell.clone(), self.settings.scrollback) {
+        match Pane::spawn(
+            id,
+            project,
+            cwd,
+            size,
+            self.tx.clone(),
+            self.settings.shell.clone(),
+            self.settings.scrollback,
+            self.settings.agents,
+        ) {
             Ok(pane) => {
                 self.panes.insert(id, pane);
                 self.pane_project.insert(id, project.to_path_buf());
@@ -629,7 +722,7 @@ impl App {
         let project = self.project()?;
         match project.tabs.get(project.active_tab)? {
             Tab::Term { active, .. } => Some(*active),
-            Tab::Doc { .. } => None,
+            Tab::Doc { .. } | Tab::Agent { .. } => None,
         }
     }
 
@@ -710,7 +803,7 @@ impl App {
                 let id = *active;
                 self.close_pane(id, true);
             }
-            Some(Tab::Doc { .. }) => self.close_doc_tab(),
+            Some(Tab::Doc { .. } | Tab::Agent { .. }) => self.close_doc_tab(),
             None => {}
         }
     }
@@ -720,7 +813,7 @@ impl App {
         let Some(project) = self.project() else { return };
         match project.tabs.get(index) {
             None => {}
-            Some(Tab::Doc { .. }) => {
+            Some(Tab::Doc { .. } | Tab::Agent { .. }) => {
                 if let Some(project) = self.project_mut() {
                     project.tabs.remove(index);
                     if project.active_tab >= project.tabs.len() {
@@ -758,7 +851,7 @@ impl App {
 
     fn close_doc_tab(&mut self) {
         if let Some(project) = self.project_mut() {
-            if matches!(project.tabs.get(project.active_tab), Some(Tab::Doc { .. })) {
+            if matches!(project.tabs.get(project.active_tab), Some(Tab::Doc { .. } | Tab::Agent { .. })) {
                 project.tabs.remove(project.active_tab);
                 if project.active_tab >= project.tabs.len() {
                     project.active_tab = project.tabs.len().saturating_sub(1);
@@ -1183,6 +1276,187 @@ impl App {
     }
 
     // ------------------------------------------------------------------ //
+    // Agents
+    // ------------------------------------------------------------------ //
+
+    pub fn agents_panel_visible(&self) -> bool {
+        if !self.settings.agents {
+            return false;
+        }
+        let now = util::now_secs();
+        self.project().is_some_and(|p| !p.visible_agents(now).is_empty())
+    }
+
+    pub fn open_agent(&mut self, agent: Agent) {
+        let Some(index) = self.active else { return };
+        let project_path = self.projects[index].path.clone();
+        let key = agent.key.clone();
+        let existing = self.projects[index].tabs.iter().position(|t| matches!(t, Tab::Agent { key: k, .. } if *k == key));
+        match existing {
+            Some(i) => {
+                self.projects[index].active_tab = i;
+                if let Tab::Agent { agent: existing_agent, .. } = &mut self.projects[index].tabs[i] {
+                    *existing_agent = agent;
+                }
+            }
+            None => {
+                let tailer = LogTailer::new(agent.log_path.clone(), agent.log_format);
+                self.projects[index].tabs.push(Tab::Agent {
+                    key: key.clone(),
+                    agent,
+                    lines: Vec::new(),
+                    scroll: 0,
+                    follow: true,
+                    tailer,
+                    inflight: false,
+                    last_poll: Instant::now() - AGENT_LOG_POLL,
+                    end_appended: false,
+                });
+                self.projects[index].active_tab = self.projects[index].tabs.len() - 1;
+            }
+        }
+        self.poll_agent_tab(index, &project_path, &key);
+        self.focus = Focus::Main;
+        self.dirty = true;
+    }
+
+    fn poll_agent_tab(&mut self, proj_index: usize, project_path: &Path, key: &str) {
+        let Some(tab) = self.projects[proj_index]
+            .tabs
+            .iter_mut()
+            .find(|t| matches!(t, Tab::Agent { key: k, .. } if k == key))
+        else {
+            return;
+        };
+        let Tab::Agent { agent, tailer, inflight, last_poll, end_appended, .. } = tab else {
+            return;
+        };
+        if *inflight {
+            return;
+        }
+        *inflight = true;
+        *last_poll = Instant::now();
+        let mut tailer_clone = tailer.clone();
+        let agent_clone = agent.clone();
+        let eof_flush = !agent.state.is_active();
+        let need_end = !agent.state.is_active() && !*end_appended;
+        let project = project_path.to_path_buf();
+        let key = key.to_string();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let lines = tailer_clone.read_next(eof_flush);
+            let end_line = if need_end { agents::end_line(&agent_clone, util::now_secs()) } else { None };
+            let _ = tx.send(AppEvent::Agents(AgentsMsg::LogChunk {
+                project,
+                key,
+                lines,
+                tailer: tailer_clone,
+                end_line,
+            }));
+        });
+    }
+
+    fn start_agents_scan(&mut self, all_projects: bool) {
+        if !self.settings.agents || self.agents_inflight || self.projects.is_empty() {
+            return;
+        }
+        let targets: Vec<PathBuf> = if all_projects {
+            agents::unique_projects(&self.projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>())
+        } else {
+            match self.project() {
+                Some(p) => vec![p.path.clone()],
+                None => return,
+            }
+        };
+        let all = agents::unique_projects(&self.projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>());
+        self.agents_inflight = true;
+        let claude_dir = agents::claude_config_dir();
+        let generic_dir = agents::agents_dir();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let by_project = agents::scan_all(&claude_dir, &generic_dir, &targets, &all, util::now_secs());
+            let _ = tx.send(AppEvent::Agents(AgentsMsg::Scanned { by_project }));
+        });
+    }
+
+    fn handle_agents(&mut self, msg: AgentsMsg) {
+        match msg {
+            AgentsMsg::Scanned { by_project } => {
+                self.agents_inflight = false;
+                let now = util::now_secs();
+                let mut changed = false;
+                for (path, list) in by_project {
+                    let Some(index) = self.project_index(&path) else { continue };
+                    let p = &mut self.projects[index];
+                    if p.agents != list {
+                        p.agents = list;
+                        changed = true;
+                    }
+                    if agents::active_count(&p.agents) > 0 {
+                        p.last_active_agent = Some(now);
+                    }
+                    // Met à jour les métadonnées des onglets d'agent ouverts.
+                    for tab in &mut p.tabs {
+                        if let Tab::Agent { key, agent, .. } = tab {
+                            if let Some(fresh) = p.agents.iter().find(|a| &a.key == key) {
+                                if agent != fresh {
+                                    *agent = fresh.clone();
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = self.project() {
+                    let n = p.visible_agents(now).len();
+                    if self.sel_agent >= n {
+                        self.sel_agent = n.saturating_sub(1);
+                    }
+                }
+                if self.section == Section::Agents && !self.agents_panel_visible() {
+                    self.section = Section::Changes;
+                    changed = true;
+                }
+                if changed {
+                    self.dirty = true;
+                }
+            }
+            AgentsMsg::LogChunk { project, key, lines, tailer, end_line } => {
+                let Some(index) = self.project_index(&project) else { return };
+                let height = self.hit.agent_log_area.map(|r| r.height as usize).unwrap_or(20);
+                for tab in &mut self.projects[index].tabs {
+                    if let Tab::Agent { key: k, lines: buf, scroll, follow, tailer: cur, inflight, end_appended, .. } = tab {
+                        if *k == key {
+                            *inflight = false;
+                            *cur = tailer;
+                            let had_new = !lines.is_empty() || (end_line.is_some() && !*end_appended);
+                            buf.extend(lines);
+                            if let Some(end) = end_line {
+                                if !*end_appended {
+                                    buf.push(end);
+                                    *end_appended = true;
+                                }
+                            }
+                            if buf.len() > AGENT_TAB_MAX_LINES {
+                                let excess = buf.len() - AGENT_TAB_MAX_LINES;
+                                buf.drain(..excess);
+                                *scroll = scroll.saturating_sub(excess);
+                            }
+                            if *follow {
+                                *scroll = buf.len().saturating_sub(height);
+                            }
+                            if had_new {
+                                self.dirty = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ //
     // Boucle : événements reçus
     // ------------------------------------------------------------------ //
 
@@ -1191,6 +1465,7 @@ impl App {
             AppEvent::Input(ev) => self.handle_input(ev),
             AppEvent::Term(id, ev) => self.handle_term(id, ev),
             AppEvent::Git(msg) => self.handle_git(msg),
+            AppEvent::Agents(msg) => self.handle_agents(msg),
         }
     }
 
@@ -1440,6 +1715,64 @@ impl App {
                 self.dirty = true;
             }
         }
+        // Balayage des agents (1 s pour le projet actif, 5 s pour tous les projets) et nettoyage horaire.
+        if self.settings.agents {
+            if now.duration_since(self.last_agents_cleanup) >= AGENTS_CLEANUP_INTERVAL {
+                self.last_agents_cleanup = now;
+                let dir = agents::agents_dir();
+                let retention = self.settings.agents_retention_days;
+                thread::spawn(move || {
+                    agents::cleanup_agents(&dir, retention, util::now_secs());
+                });
+            }
+            if !self.agents_inflight {
+                if now.duration_since(self.last_agents_all_poll) >= AGENTS_POLL_ALL {
+                    self.last_agents_all_poll = now;
+                    self.last_agents_poll = now;
+                    self.start_agents_scan(true);
+                } else if now.duration_since(self.last_agents_poll) >= AGENTS_POLL_ACTIVE {
+                    self.last_agents_poll = now;
+                    self.start_agents_scan(false);
+                }
+            }
+            // Animation de l'indicateur du carré des agents et disparition après 30 s de grâce.
+            if let Some(p) = self.project() {
+                if p.active_agents_count() > 0 {
+                    if now.duration_since(self.last_agents_anim) >= AGENTS_ANIM {
+                        self.last_agents_anim = now;
+                        self.dirty = true;
+                    }
+                } else if p.last_active_agent.is_some() {
+                    let unix_now = util::now_secs();
+                    if p.last_active_agent.is_some_and(|t| unix_now - t >= agents::GRACE_SECS) {
+                        if let Some(p_mut) = self.project_mut() {
+                            p_mut.last_active_agent = None;
+                        }
+                        if self.section == Section::Agents {
+                            self.section = Section::Changes;
+                        }
+                        self.dirty = true;
+                    }
+                }
+            }
+            // Lecture incrémentale des journaux uniquement pour les onglets d'agent ouverts.
+            let mut due_tabs: Vec<(usize, PathBuf, String)> = Vec::new();
+            for (idx, p) in self.projects.iter().enumerate() {
+                for tab in &p.tabs {
+                    if let Tab::Agent { key, agent, tailer, inflight, last_poll, end_appended, .. } = tab {
+                        if !*inflight
+                            && now.duration_since(*last_poll) >= AGENT_LOG_POLL
+                            && (!tailer.initialized || agent.state.is_active() || !*end_appended)
+                        {
+                            due_tabs.push((idx, p.path.clone(), key.clone()));
+                        }
+                    }
+                }
+            }
+            for (idx, path, key) in due_tabs {
+                self.poll_agent_tab(idx, &path, &key);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ //
@@ -1520,6 +1853,7 @@ impl App {
                 }
             }
             Some(Tab::Doc { .. }) => self.handle_doc_key(key),
+            Some(Tab::Agent { .. }) => self.handle_agent_tab_key(key),
             None => {
                 if matches!(key.code, KeyCode::Enter | KeyCode::Char('t')) {
                     self.new_tab(None);
@@ -1535,8 +1869,8 @@ impl App {
 
     /// Entrées de la palette de commandes (la même liste que dans la version GTK).
     pub fn palette_entries(&self, kind: PaletteKind) -> Vec<Entry> {
-        fn e(label: impl Into<String>, keys: &'static str, action: Action) -> Entry {
-            Entry { label: label.into(), keys, action }
+        fn e(label: impl Into<String>, keys: impl Into<String>, action: Action) -> Entry {
+            Entry { label: label.into(), keys: keys.into(), action }
         }
         let mut v = Vec::new();
         if kind == PaletteKind::Themes {
@@ -1546,6 +1880,21 @@ impl App {
             for t in themes::all() {
                 let m = mark(Some(&t.id));
                 v.push(e(t.name.clone(), m, Action::SetTheme(Some(t.id.clone()))));
+            }
+            return v;
+        }
+        if kind == PaletteKind::AgentHistory {
+            let now = util::now_secs();
+            if let Some(p) = self.project() {
+                for agent in agents::history_agents(&p.agents) {
+                    let sym = ui::agent_state_symbol(agent.state);
+                    let meta = if agent.tool.is_empty() {
+                        agents::format_duration(agent.duration_secs(now))
+                    } else {
+                        format!("{} · {}", agent.tool, agents::format_duration(agent.duration_secs(now)))
+                    };
+                    v.push(e(format!("{sym} {}", agent.name), meta, Action::OpenAgent(agent.key.clone())));
+                }
             }
             return v;
         }
@@ -1563,6 +1912,20 @@ impl App {
         v.push(e(i18n::tr("Projet : précédent"), i18n::tr("Alt+Maj+PgPréc"), Action::PrevProject));
         for (i, p) in self.projects.iter().enumerate() {
             v.push(e(i18n::trf("Projet : ouvrir « {name} »", &[("name", &p.name)]), "", Action::OpenProject(i)));
+        }
+        if self.settings.agents {
+            let now = util::now_secs();
+            if let Some(p) = self.project() {
+                for agent in p.visible_agents(now) {
+                    v.push(e(
+                        i18n::trf("Agents : {name}", &[("name", &agent.name)]),
+                        "",
+                        Action::OpenAgent(agent.key.clone()),
+                    ));
+                }
+            }
+            v.push(e(i18n::tr("Agents : historique du projet"), i18n::tr("Alt+Maj+A"), Action::AgentHistory));
+            v.push(e(i18n::tr("Agents : instructions pour les IA"), "", Action::AgentInstructions));
         }
         v.push(e(i18n::tr("Git : aller au panneau git"), i18n::tr("Alt+Maj+G"), Action::GitPanel));
         v.push(e(i18n::tr("Git : écrire le message de commit"), i18n::tr("Alt+Maj+C"), Action::CommitMessage));
@@ -1631,6 +1994,32 @@ impl App {
             Action::OpenProject(i) => {
                 self.activate(i);
                 self.focus = Focus::Main;
+            }
+            Action::AgentsFocus => {
+                if !self.settings.agents {
+                    return;
+                }
+                if self.agents_panel_visible() {
+                    self.sidebar_visible = true;
+                    self.focus = Focus::Sidebar;
+                    self.section = Section::Agents;
+                } else {
+                    self.open_palette(PaletteKind::AgentHistory);
+                }
+            }
+            Action::OpenAgent(key) => {
+                if let Some(agent) = self.project().and_then(|p| p.agents.iter().find(|a| a.key == key).cloned()) {
+                    self.open_agent(agent);
+                }
+            }
+            Action::AgentHistory => {
+                if self.settings.agents {
+                    self.open_palette(PaletteKind::AgentHistory);
+                }
+            }
+            Action::AgentInstructions => {
+                let targets = agents::existing_instruction_files(&util::home_dir());
+                self.modal = Modal::Instructions { targets, selected: 0 };
             }
             Action::GitPanel => {
                 self.sidebar_visible = true;
@@ -1740,6 +2129,44 @@ impl App {
         }
     }
 
+    fn handle_agent_tab_key(&mut self, key: KeyEvent) {
+        let height = self.hit.agent_log_area.map(|r| r.height as usize).unwrap_or(20);
+        let Some(project) = self.project_mut() else { return };
+        let Some(Tab::Agent { lines, scroll, follow, .. }) = project.tabs.get_mut(project.active_tab) else { return };
+        let max = lines.len().saturating_sub(height);
+        if *follow {
+            *scroll = max;
+        }
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = (*scroll + 1).min(max);
+                *follow = *scroll >= max;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                *scroll = scroll.saturating_sub(1);
+                *follow = false;
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                *scroll = (*scroll + height.saturating_sub(2)).min(max);
+                *follow = *scroll >= max;
+            }
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(height.saturating_sub(2));
+                *follow = false;
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                *scroll = 0;
+                *follow = false;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                *scroll = max;
+                *follow = true;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.close_doc_tab(),
+            _ => {}
+        }
+    }
+
     fn handle_sidebar_key(&mut self, key: KeyEvent) {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         match key.code {
@@ -1748,17 +2175,21 @@ impl App {
                 return;
             }
             KeyCode::Tab => {
+                let has_agents = self.agents_panel_visible();
                 self.section = match self.section {
-                    Section::Projects => Section::Changes,
+                    Section::Projects => if has_agents { Section::Agents } else { Section::Changes },
+                    Section::Agents => Section::Changes,
                     Section::Changes => Section::Graph,
                     Section::Graph => Section::Projects,
                 };
                 return;
             }
             KeyCode::BackTab => {
+                let has_agents = self.agents_panel_visible();
                 self.section = match self.section {
                     Section::Projects => Section::Graph,
-                    Section::Changes => Section::Projects,
+                    Section::Agents => Section::Projects,
+                    Section::Changes => if has_agents { Section::Agents } else { Section::Projects },
                     Section::Graph => Section::Changes,
                 };
                 return;
@@ -1852,6 +2283,15 @@ impl App {
                 }
                 _ => {}
             },
+            Section::Agents => {
+                if key.code == KeyCode::Enter {
+                    let now = util::now_secs();
+                    let chosen = self.project().and_then(|p| p.visible_agents(now).get(self.sel_agent).cloned().cloned());
+                    if let Some(agent) = chosen {
+                        self.open_agent(agent);
+                    }
+                }
+            }
             Section::Changes => {
                 let changes = self.project().map(|p| p.changes()).unwrap_or_default();
                 let selected = changes.get(self.sel_change).cloned();
@@ -1908,6 +2348,11 @@ impl App {
         };
         match self.section {
             Section::Projects => self.sel_project = clamp(self.sel_project, self.projects.len()),
+            Section::Agents => {
+                let now = util::now_secs();
+                let n = self.project().map(|p| p.visible_agents(now).len()).unwrap_or(0);
+                self.sel_agent = clamp(self.sel_agent, n);
+            }
             Section::Changes => {
                 let n = self.project().map(|p| p.changes().len()).unwrap_or(0);
                 self.sel_change = clamp(self.sel_change, n);
@@ -1971,6 +2416,35 @@ impl App {
                     self.modal = Modal::Help;
                 }
             }
+            Modal::Instructions { targets, mut selected } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    util::copy_to_clipboard(agents::INSTRUCTIONS_TEXT, &mut self.clipboard);
+                    self.toast(i18n::tr("Instructions copiées"));
+                    self.modal = Modal::Instructions { targets, selected };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    selected = (selected + 1).min(targets.len().saturating_sub(1));
+                    self.modal = Modal::Instructions { targets, selected };
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    selected = selected.saturating_sub(1);
+                    self.modal = Modal::Instructions { targets, selected };
+                }
+                KeyCode::Enter | KeyCode::Char('a') | KeyCode::Char('A') => {
+                    if let Some(target) = targets.get(selected) {
+                        let shown = util::shorten_home(&target.path);
+                        self.modal = Modal::Confirm {
+                            title: i18n::tr("Ajouter les instructions ?").into(),
+                            body: i18n::trf("Ajouter ou mettre à jour le bloc sidetty dans « {path} ».", &[("path", &shown)]),
+                            action: Pending::WriteInstructions(target.path.clone()),
+                        };
+                    } else {
+                        self.modal = Modal::Instructions { targets, selected };
+                    }
+                }
+                _ => self.modal = Modal::Instructions { targets, selected },
+            },
             Modal::Error { title, body, scroll } => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
                 KeyCode::Down | KeyCode::Char('j') => self.modal = Modal::Error { title, body, scroll: scroll + 1 },
@@ -2154,6 +2628,20 @@ impl App {
                 let desc = i18n::trf("Abandon du {op}", &[("op", &op)]);
                 self.git_op(&desc, None, false, move |r| r.abort_operation(&op));
             }
+            Pending::WriteInstructions(path) => {
+                let shown = util::shorten_home(&path);
+                match agents::upsert_instructions(&path) {
+                    Ok(agents::UpsertOutcome::Replaced) => {
+                        self.toast(i18n::trf("Instructions mises à jour dans {path}", &[("path", &shown)]));
+                    }
+                    Ok(agents::UpsertOutcome::Appended) => {
+                        self.toast(i18n::trf("Instructions ajoutées à {path}", &[("path", &shown)]));
+                    }
+                    Err(e) => {
+                        self.error(i18n::tr("Instructions pour les IA"), &e.to_string());
+                    }
+                }
+            }
         }
     }
 
@@ -2260,6 +2748,18 @@ impl App {
                     self.activate(i);
                     return;
                 }
+                if let Some((i, _)) = self.hit.agents.iter().find(|(_, r)| inside(r)) {
+                    let i = *i;
+                    self.focus = Focus::Sidebar;
+                    self.section = Section::Agents;
+                    self.sel_agent = i;
+                    let now = util::now_secs();
+                    let chosen = self.project().and_then(|p| p.visible_agents(now).get(i).cloned().cloned());
+                    if let Some(agent) = chosen {
+                        self.open_agent(agent);
+                    }
+                    return;
+                }
                 if let Some((i, _)) = self.hit.changes.iter().find(|(_, r)| inside(r)) {
                     self.focus = Focus::Sidebar;
                     self.section = Section::Changes;
@@ -2286,6 +2786,7 @@ impl App {
                 }
                 for (area, section) in [
                     (self.hit.projects_area, Section::Projects),
+                    (self.hit.agents_area, Section::Agents),
                     (self.hit.changes_area, Section::Changes),
                     (self.hit.graph_area, Section::Graph),
                 ] {
@@ -2377,9 +2878,27 @@ impl App {
                             *scroll = if up { scroll.saturating_sub(3) } else { (*scroll + 3).min(max) };
                         }
                     }
+                } else if self.hit.agent_log_area.is_some_and(|r| inside(&r)) {
+                    let height = self.hit.agent_log_area.map(|r| r.height as usize).unwrap_or(20);
+                    if let Some(project) = self.project_mut() {
+                        if let Some(Tab::Agent { lines, scroll, follow, .. }) = project.tabs.get_mut(project.active_tab) {
+                            let max = lines.len().saturating_sub(height);
+                            if *follow {
+                                *scroll = max;
+                            }
+                            if up {
+                                *scroll = scroll.saturating_sub(3);
+                                *follow = false;
+                            } else {
+                                *scroll = (*scroll + 3).min(max);
+                                *follow = *scroll >= max;
+                            }
+                        }
+                    }
                 } else {
                     for (area, section) in [
                         (self.hit.projects_area, Section::Projects),
+                        (self.hit.agents_area, Section::Agents),
                         (self.hit.changes_area, Section::Changes),
                         (self.hit.graph_area, Section::Graph),
                     ] {
@@ -2435,7 +2954,7 @@ impl App {
             Drag::Graph => {
                 let side = self.hit.sidebar_area;
                 let height = side.bottom().saturating_sub(y);
-                let max = side.height.saturating_sub(self.hit.projects_area.height + 6).max(3);
+                let max = side.height.saturating_sub(self.hit.projects_area.height + self.hit.agents_area.height + 6).max(3);
                 self.graph_height = Some(height.clamp(3, max));
             }
             Drag::Separator(sep) => {
@@ -2504,9 +3023,9 @@ mod tests {
     fn filter_entries_matches_words_ignoring_accents_and_case() {
         let entries = || {
             vec![
-                Entry { label: "Affichage : thème…".into(), keys: "", action: Action::ThemeMenu },
-                Entry { label: "Git : créer un commit".into(), keys: "", action: Action::Commit },
-                Entry { label: "Terminal : diviser à droite".into(), keys: "", action: Action::SplitRight },
+                Entry { label: "Affichage : thème…".into(), keys: String::new(), action: Action::ThemeMenu },
+                Entry { label: "Git : créer un commit".into(), keys: String::new(), action: Action::Commit },
+                Entry { label: "Terminal : diviser à droite".into(), keys: String::new(), action: Action::SplitRight },
             ]
         };
         assert_eq!(filter_entries(entries(), "").len(), 3);

@@ -1,6 +1,8 @@
 //! Sidetty dans le terminal : projets, arbre git et terminaux intégrés,
 //! sans fenêtre graphique.
 
+mod agent_cli;
+mod agents;
 mod app;
 mod config;
 mod git;
@@ -44,6 +46,11 @@ fn main() -> std::io::Result<()> {
     i18n::init(i18n::detect(settings.language.as_deref(), env));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("agent") {
+        // Traité avant `-h/--help`, avant `scrub_environment()` et sans initialiser le terminal :
+        // l'environnement de la commande enveloppée reste intact.
+        std::process::exit(agent_cli::run(&args[1..]));
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{}", i18n::tr(USAGE));
         return Ok(());

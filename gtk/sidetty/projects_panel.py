@@ -33,6 +33,9 @@ class ProjectRow(Gtk.ListBoxRow):
 
         self.dot = Gtk.Box(valign=Gtk.Align.CENTER, visible=False)
         self.dot.add_css_class("activity-dot")
+        self.agents_badge = Gtk.Label(valign=Gtk.Align.CENTER, visible=False)
+        self.agents_badge.add_css_class("count-badge")
+        self.agents_badge.add_css_class("agents-badge")
         self.count = Gtk.Label(valign=Gtk.Align.CENTER, visible=False)
         self.count.add_css_class("count-badge")
 
@@ -42,8 +45,9 @@ class ProjectRow(Gtk.ListBoxRow):
         close.add_css_class("row-close")
         close.connect("clicked", lambda *_: panel.window.remove_project(project))
 
-        for widget in (icon, texts, self.dot, self.count, close):
+        for widget in (icon, texts, self.dot, self.agents_badge, self.count, close):
             box.append(widget)
+        self.panel = panel
         self.set_child(box)
         self.set_tooltip_text(shorten_home(project.path))
         self.refresh()
@@ -68,6 +72,13 @@ class ProjectRow(Gtk.ListBoxRow):
         self.count.set_visible(total > 0)
         self.count.set_label(str(total))
         self.count.set_tooltip_text(tr_n("{n} fichier modifié", "{n} fichiers modifiés", total))
+
+        active_agents = getattr(project, "active_agents", 0)
+        show_badge = active_agents > 0 and self.panel.window.active is not project
+        self.agents_badge.set_visible(show_badge)
+        if show_badge:
+            self.agents_badge.set_label(f"⚙ {active_agents}")
+            self.agents_badge.set_tooltip_text(tr_n("{n} agent actif", "{n} agents actifs", active_agents))
 
         for css, _tip in ACTIVITY_CLASSES.values():
             self.dot.remove_css_class(css)

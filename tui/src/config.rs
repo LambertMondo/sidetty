@@ -7,6 +7,7 @@ use crate::util::config_dir;
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
 const DEFAULT_POLL_SECS: u64 = 3;
+const DEFAULT_AGENTS_RETENTION_DAYS: u64 = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -15,6 +16,8 @@ pub struct Settings {
     pub poll_interval: Duration,
     pub commit_message_command: Option<Vec<String>>,
     pub language: Option<String>,
+    pub agents: bool,
+    pub agents_retention_days: u64,
 }
 
 impl Default for Settings {
@@ -25,6 +28,8 @@ impl Default for Settings {
             poll_interval: Duration::from_secs(DEFAULT_POLL_SECS),
             commit_message_command: None,
             language: None,
+            agents: true,
+            agents_retention_days: DEFAULT_AGENTS_RETENTION_DAYS,
         }
     }
 }
@@ -158,6 +163,16 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
             }
         }
         _ => {}
+    }
+
+    if let Some(b) = table.get("agents").and_then(|v| v.as_bool()) {
+        settings.agents = b;
+    }
+
+    if let Some(n) = table.get("agents_retention_days").and_then(|v| v.as_integer()) {
+        if let Ok(days @ 1..) = u64::try_from(n) {
+            settings.agents_retention_days = days;
+        }
     }
 
     let warning = (!warnings.is_empty()).then(|| warnings.join(" ; "));
@@ -304,5 +319,25 @@ mod tests {
         let (s, w) = parse("language = 42").unwrap();
         assert_eq!(s.language, None);
         assert!(w.is_some_and(|m| m.contains("language")));
+    }
+
+    #[test]
+    fn agents_keys_defaults_valid_and_invalid() {
+        let (s, w) = parse("").unwrap();
+        assert_eq!(w, None);
+        assert!(s.agents);
+        assert_eq!(s.agents_retention_days, 7);
+
+        let (s, _) = parse("agents = false\nagents_retention_days = 14").unwrap();
+        assert!(!s.agents);
+        assert_eq!(s.agents_retention_days, 14);
+
+        // Valeurs invalides ou hors bornes : gardent les défauts.
+        let (s, _) = parse("agents = \"oui\"\nagents_retention_days = 0").unwrap();
+        assert!(s.agents);
+        assert_eq!(s.agents_retention_days, 7);
+
+        let (s, _) = parse("agents_retention_days = -3").unwrap();
+        assert_eq!(s.agents_retention_days, 7);
     }
 }
