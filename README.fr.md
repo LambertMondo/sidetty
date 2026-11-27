@@ -114,7 +114,13 @@ Il existe en deux versions qui ont les mêmes fonctions :
 - Un clic (ou Entrée) sur un fichier ouvre une **colonne d'aperçu** à droite des
   terminaux (rendu Markdown CommonMark/GFM ou texte brut), qui se recharge toute
   seule dès que le fichier change sur le disque en gardant ta position de
-  défilement. Redimensionnable à la souris, **Alt+Maj+F** ouvre l'arborescence.
+  défilement, et qui suit la fin si tu y étais déjà : tu vois un agent écrire
+  son plan ou son rapport en direct. Un fichier supprimé est marqué
+  « (supprimé) » et son dernier contenu reste affiché.
+- Chaque projet garde son fichier ouvert. La colonne se redimensionne à la
+  souris (sa largeur est mémorisée) ; dans un terminal étroit, elle occupe toute
+  la zone principale. **Alt+Maj+F** ouvre l'arborescence, **Alt+Maj+→ / ←**
+  passe des terminaux à l'aperçu et inversement, **Échap** ou **q** le ferme.
 
 **Partout**
 - **Palette de commandes** (Ctrl+Espace) : toutes les actions, avec recherche et
@@ -199,6 +205,16 @@ Dans le panneau git (Alt+Maj+G, Échap pour revenir au terminal) :
 | p · P · f · y | push · pull · fetch · synchroniser |
 | b · z · Z | branches · remiser (stash) · appliquer la remise |
 
+Dans la colonne d'aperçu (Alt+Maj+→ depuis le terminal le plus à droite, ou un clic) :
+
+| Touche | Action |
+|---|---|
+| ↑ ↓ · j k | défiler d'une ligne |
+| PgPréc · PgSuiv · Espace | défiler d'une page |
+| Début · Fin · g G | haut · bas (la fin est alors suivie quand le fichier grandit) |
+| Échap · q | fermer l'aperçu |
+| Alt+Maj+← | revenir au terminal |
+
 ## Réglages
 
 Facultatif : `~/.config/sidetty/config.toml` (partagé par les deux versions ;
@@ -231,6 +247,11 @@ Le thème choisi, les projets et la taille des panneaux sont mémorisés.
 - **Linux uniquement.** Les portages macOS et Windows sont des contributions
   bienvenues : la version terminal s'appuie sur des bibliothèques qui gèrent déjà
   les deux, voir [CONTRIBUTING.md](CONTRIBUTING.md).
+- L'aperçu est en **lecture seule** : sidetty n'est toujours pas un éditeur. Le
+  Markdown suit CommonMark avec les tables, cases à cocher et texte barré de
+  GitHub, plus les métadonnées YAML en première ligne. Les images affichent leur
+  texte alternatif et leur adresse, les liens ne sont pas cliquables. Les
+  fichiers de plus de 2 Mio et les fichiers binaires ne sont pas affichés.
 - Push et pull utilisent les identifiants déjà en place (agent ssh, gestionnaire
   d'identifiants git). sidetty ne demande jamais de mot de passe.
 - La version terminal n'affiche pas d'images dans les panneaux (sixel, protocole
@@ -244,7 +265,8 @@ gtk/      application de bureau (Python, GTK 4, libadwaita, VTE)
 tui/      version terminal (Rust, ratatui, alacritty_terminal)
 themes/   thèmes de couleurs partagés par les deux
 i18n/     traductions partagées par les deux
-docs/     guides de compilation, captures, logo
+tests/    données de test partagées par les deux (journaux d'agents, documents Markdown et leur modèle attendu)
+docs/     guides de compilation, protocole des agents, captures, logo
 ```
 
 ## Licence

@@ -16,6 +16,23 @@ Thanks for your interest! Issues and pull requests are welcome.
    Both flavours read those files. Every user-visible string must go through `tr`
    (`i18n::tr` / `trf` / `tr_n` / `n_` in Rust, `i18n.tr` / `tr_n` / `N_` in Python).
 
+## Shared test data (parity)
+
+When both flavours must behave exactly the same, they are checked against the
+same files in `tests/fixtures/`:
+
+- `tests/fixtures/agents/`: Claude Code transcripts and generic agent records,
+  with the expected formatted log in `expected/`.
+- `tests/fixtures/markdown/`: Markdown documents (`<case>.md`) and the document
+  model both flavours must produce (`<case>.json`). The terminal flavour uses
+  pulldown-cmark and is the reference; the desktop app has its own small parser
+  (standard library only) that must give the same model.
+
+To add a Markdown case, write `<case>.md`, produce `<case>.json` from the Rust
+parser, **read it by hand** to make sure it is right, then run both test suites:
+they go through every case of the folder. Keep personal data (home paths, names,
+tokens) out of fixtures.
+
 ## Translations
 
 French is the source language; `i18n/en.toml` holds the English catalog shared by
@@ -74,6 +91,24 @@ Merci de ton intérêt ! Les tickets et les pull requests sont les bienvenus.
 3. **Thèmes et traductions partagés** sont dans `themes/themes.toml` et `i18n/`,
    lus par les deux versions. Tout texte visible par l'utilisateur passe par `tr`
    (`i18n::tr` / `trf` / `tr_n` / `n_` en Rust, `i18n.tr` / `tr_n` / `N_` en Python).
+
+## Données de test partagées (parité)
+
+Quand les deux versions doivent se comporter exactement de la même façon, elles
+sont vérifiées sur les mêmes fichiers, dans `tests/fixtures/` :
+
+- `tests/fixtures/agents/` : journaux de Claude Code et fiches d'agents
+  génériques, avec le journal mis en forme attendu dans `expected/`.
+- `tests/fixtures/markdown/` : documents Markdown (`<cas>.md`) et le modèle de
+  document que les deux versions doivent produire (`<cas>.json`). La version
+  terminal utilise pulldown-cmark et sert de référence ; l'application de bureau
+  a son propre petit analyseur (bibliothèque standard seulement), qui doit donner
+  le même modèle.
+
+Pour ajouter un cas Markdown, écris `<cas>.md`, produis `<cas>.json` avec
+l'analyseur Rust, **relis-le à la main** pour t'assurer qu'il est juste, puis lance
+les deux séries de tests : elles parcourent tous les cas du dossier. Ne mets pas de
+données personnelles (chemins personnels, noms, jetons) dans les fixtures.
 
 ## Traductions
 

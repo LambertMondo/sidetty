@@ -111,7 +111,13 @@ It comes in two flavours with the same features:
 - Clicking (or pressing Enter on) a file opens a **preview column** to the right
   of the terminals (rendered CommonMark/GFM Markdown or plain text) that reloads
   automatically whenever the file changes on disk while preserving your scroll
-  position. Resizable with the mouse; **Alt+Shift+F** jumps to the file tree.
+  position, and keeps following the end when you are already there: you can
+  watch an agent write its plan or report live. A deleted file is marked
+  "(deleted)" and its last content stays on screen.
+- Each project remembers its open file. Resize the column with the mouse (its
+  width is remembered); in a narrow terminal it takes the whole main area.
+  **Alt+Shift+F** jumps to the file tree, **Alt+Shift+→ / ←** moves between the
+  terminals and the preview, **Esc** or **q** closes it.
 
 **Everywhere**
 - **Command palette** (Ctrl+Space): every action, searchable, with its shortcut.
@@ -194,6 +200,16 @@ In the git panel (Alt+Shift+G, Esc to go back to the terminal):
 | p · P · f · y | push · pull · fetch · sync |
 | b · z · Z | branches · stash · stash pop |
 
+In the preview column (Alt+Shift+→ from the rightmost terminal, or a click):
+
+| Key | Action |
+|---|---|
+| ↑ ↓ · j k | scroll by one line |
+| PgUp · PgDn · Space | scroll by one page |
+| Home · End · g G | top · bottom (the end is then followed as the file grows) |
+| Esc · q | close the preview |
+| Alt+Shift+← | back to the terminal |
+
 ## Configuration
 
 Optional `~/.config/sidetty/config.toml` (shared by both flavours; `font` and
@@ -225,6 +241,10 @@ The chosen theme, the projects and the panel sizes are remembered.
 - **Linux only.** macOS and Windows ports are welcome contributions: the terminal
   flavour relies on crates that already support both, see
   [CONTRIBUTING.md](CONTRIBUTING.md).
+- The preview is **read-only**: sidetty is still not an editor. Markdown follows
+  CommonMark with GitHub tables, task lists and strikethrough, plus YAML front
+  matter on the first line. Images show their alt text and address, links are
+  not clickable. Files over 2 MiB and binary files are not previewed.
 - Push and pull use the credentials you already have (ssh agent, git credential
   helper). sidetty never asks for a password.
 - The terminal flavour does not display images inside panes (sixel or kitty
@@ -238,7 +258,8 @@ gtk/      desktop app (Python, GTK 4, libadwaita, VTE)
 tui/      terminal flavour (Rust, ratatui, alacritty_terminal)
 themes/   colour themes shared by both
 i18n/     translations shared by both
-docs/     build guides, screenshots, logo
+tests/    test data shared by both (agent logs, Markdown documents and their expected model)
+docs/     build guides, agents protocol, screenshots, logo
 ```
 
 ## License
