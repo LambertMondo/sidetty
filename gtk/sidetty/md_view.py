@@ -590,6 +590,27 @@ class PreviewPanel(Gtk.Box):
         if keyval in (Gdk.KEY_Escape, Gdk.KEY_q):
             self.close_preview()
             return True
+        # Mêmes touches de défilement que dans la version terminal.
+        adj = self.scroller.get_vadjustment()
+        bottom = max(0.0, adj.get_upper() - adj.get_page_size())
+        line = adj.get_step_increment() or 20.0
+        page = max(line, adj.get_page_size() - 2 * line)
+        targets = {
+            Gdk.KEY_Down: adj.get_value() + line,
+            Gdk.KEY_j: adj.get_value() + line,
+            Gdk.KEY_Up: adj.get_value() - line,
+            Gdk.KEY_k: adj.get_value() - line,
+            Gdk.KEY_Page_Down: adj.get_value() + page,
+            Gdk.KEY_space: adj.get_value() + page,
+            Gdk.KEY_Page_Up: adj.get_value() - page,
+            Gdk.KEY_Home: 0.0,
+            Gdk.KEY_g: 0.0,
+            Gdk.KEY_End: bottom,
+            Gdk.KEY_G: bottom,
+        }
+        if keyval in targets:
+            adj.set_value(min(max(0.0, targets[keyval]), bottom))
+            return True
         return False
 
     # -- chargement asynchrone et rechargement automatique ------------------- #
