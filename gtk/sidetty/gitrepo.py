@@ -194,12 +194,22 @@ def parse_status(data):
             elif key == "branch.upstream":
                 st.upstream = value
             elif key == "branch.ab":
-                ahead, behind = value.split()
-                st.ahead, st.behind = int(ahead), abs(int(behind))
+                ab = value.split()
+                if len(ab) >= 2:
+                    try:
+                        st.ahead, st.behind = int(ab[0]), abs(int(ab[1]))
+                    except ValueError:
+                        pass
             elif key == "stash":
-                st.stash_count = int(value)
+                try:
+                    st.stash_count = int(value)
+                except ValueError:
+                    pass
         elif kind in "12":
-            fields = rec.split(" ", 8 if kind == "1" else 9)
+            n = 9 if kind == "1" else 10
+            fields = rec.split(" ", n - 1)
+            if len(fields) < n or len(fields[1]) < 2:
+                continue
             xy, path = fields[1], fields[-1]
             orig = None
             if kind == "2":
@@ -212,10 +222,13 @@ def parse_status(data):
                 st.unstaged.append(Change(path, y, "unstaged"))
         elif kind == "u":
             fields = rec.split(" ", 10)
+            if len(fields) < 11:
+                continue
             xy = fields[1]
             st.conflicts.append(Change(fields[-1], "!", "conflict", conflict_kind=CONFLICT_KINDS.get(xy, xy)))
         elif kind == "?":
-            st.untracked.append(Change(rec[2:], "U", "untracked"))
+            if rec.startswith("? ") and len(rec) > 2:
+                st.untracked.append(Change(rec[2:], "U", "untracked"))
     for group in (st.staged, st.unstaged, st.untracked, st.conflicts):
         group.sort(key=lambda c: c.path.lower())
     return st
@@ -351,9 +364,6 @@ class Repo:
         if amend:
             return self.git(*args, "--no-edit", timeout=300)
         raise GitError("Le message de commit est vide.")
-
-    def last_message(self):
-        return self.git("log", "-1", "--format=%B", check=False).strip()
 
     def recent_subjects(self, count=12):
         if not self.has_head():

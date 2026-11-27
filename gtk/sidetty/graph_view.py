@@ -7,7 +7,7 @@ import cairo
 
 from .graph import BOTTOM, MID, TOP, build_graph
 from .logo import LogoArea
-from .util import format_date, relative_time, run_async, safe_text
+from .util import clear_box, format_date, relative_time, run_async, safe_text
 
 PAGE = 300
 LANE_W = 11
@@ -230,11 +230,7 @@ class GraphView(Gtk.Box):
         widget.area.set_content_width(PAD * 2 + (self.lanes - 1) * LANE_W)
         widget.area.queue_draw()
 
-        child = widget.refs.get_first_child()
-        while child is not None:
-            nxt = child.get_next_sibling()
-            widget.refs.remove(child)
-            child = nxt
+        clear_box(widget.refs)
         refs = commit.refs
         for kind, name in refs[:2]:
             badge = Gtk.Label(label=safe_text(name), ellipsize=Pango.EllipsizeMode.END, max_width_chars=16)

@@ -10,7 +10,7 @@ from gi.repository import Adw, Gdk, Gio, Gtk, Pango
 from .gitrepo import GitError
 from .graph_view import GraphView
 from .logo import LogoArea
-from .util import relative_time, run_async, safe_text
+from .util import clear_box, relative_time, run_async, safe_text
 
 MAX_ROWS_PER_SECTION = 800
 OPERATION_LABELS = {
@@ -210,15 +210,13 @@ class BranchPopover(Gtk.Popover):
         repo = project.repo
 
         def done(branches, error):
+            if self.panel.project is not project:
+                return
             if error is not None:
                 self.panel.window.show_error("Branches", str(error))
                 return
             self.branches = branches
-            child = self.list.get_first_child()
-            while child is not None:
-                nxt = child.get_next_sibling()
-                self.list.remove(child)
-                child = nxt
+            clear_box(self.list)
             ordered = sorted(branches, key=lambda b: (b.remote, not b.current))
             for branch in ordered:
                 self.list.append(BranchRow(branch, self))
@@ -530,7 +528,8 @@ class GitPanel(Gtk.Box):
             self.sync_button.set_visible(True)
             self.sync_content.set_icon_name("send-to-symbolic")
             self.sync_content.set_label("Publier")
-            self.sync_button.set_tooltip_text(f"Publier la branche sur {st.remotes[0] if len(st.remotes) == 1 else 'origin'}")
+            remote = "origin" if "origin" in st.remotes else st.remotes[0]
+            self.sync_button.set_tooltip_text(f"Publier la branche sur {remote}")
         else:
             self.sync_button.set_visible(True)
             self.sync_content.set_icon_name("view-refresh-symbolic")
@@ -565,11 +564,7 @@ class GitPanel(Gtk.Box):
 
     def _rebuild_changes(self, st):
         box = self.changes_box
-        child = box.get_first_child()
-        while child is not None:
-            nxt = child.get_next_sibling()
-            box.remove(child)
-            child = nxt
+        clear_box(box)
         if st.conflicts:
             box.append(ChangeSection(self, "conflicts", "Conflits de fusion", st.conflicts, [
                 _mini_button("list-add-symbolic", "Tout marquer comme résolu", lambda: self.stage(st.conflicts)),
@@ -653,10 +648,11 @@ class GitPanel(Gtk.Box):
         project = self.project
         if project is None:
             return
+        repo = project.repo
         self._set_busy(1)
 
         def work():
-            with project.repo.lock:
+            with repo.lock:
                 return func()
 
         def done(result, error):
@@ -673,18 +669,30 @@ class GitPanel(Gtk.Box):
         run_async(work, done)
 
     def stage(self, changes):
+        if self.project is None:
+            return
+        repo = self.project.repo
         paths = [p for c in changes for p in c.paths]
-        self.run_git("Indexation", lambda: self.project.repo.stage(paths))
+        self.run_git("Indexation", lambda: repo.stage(paths))
 
     def unstage(self, changes):
+        if self.project is None:
+            return
+        repo = self.project.repo
         paths = [p for c in changes for p in c.paths]
-        self.run_git("Retrait de l'index", lambda: self.project.repo.unstage(paths))
+        self.run_git("Retrait de l'index", lambda: repo.unstage(paths))
 
     def stage_all(self):
-        self.run_git("Indexation", self.project.repo.stage_all)
+        if self.project is None:
+            return
+        repo = self.project.repo
+        self.run_git("Indexation", repo.stage_all)
 
     def unstage_all(self):
-        self.run_git("Retrait de l'index", self.project.repo.unstage_all)
+        if self.project is None:
+            return
+        repo = self.project.repo
+        self.run_git("Retrait de l'index", repo.unstage_all)
 
     def discard(self, changes):
         changes = [c for c in changes if c.group in ("unstaged", "untracked")]
