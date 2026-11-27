@@ -3,15 +3,19 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub type GitResult<T> = Result<T, String>;
 
 const MAX_OUTPUT: usize = 3_000_000;
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(180);
+const MESSAGE_TIMEOUT: Duration = Duration::from_secs(180);
 
 fn base_command(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
@@ -26,17 +30,7 @@ fn base_command(cwd: &Path, args: &[&str]) -> Command {
         .env("GIT_MERGE_AUTOEDIT", "no")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    // Nouvelle session sans terminal de contrôle : ssh ou gpg ne peuvent pas
-    // écrire dans l'interface ni y attendre un mot de passe.
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+        .env_remove("GIT_INDEX_FILE");
     cmd
 }
 
@@ -46,17 +40,97 @@ pub struct Output {
     pub stderr: Vec<u8>,
 }
 
-pub fn run(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> GitResult<Output> {
-    let mut cmd = base_command(cwd, args);
-    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
-    let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer git : {e}"))?;
-    if let Some(data) = input {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(data);
-        }
+/// Exécute `cmd` en nouvelle session avec un délai limite ; tue tout le groupe de
+/// processus si l'échéance est dépassée.
+pub fn run_command(mut cmd: Command, input: Option<&[u8]>, timeout: Duration, label: &str) -> GitResult<Output> {
+    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Nouvelle session sans terminal de contrôle : ssh ou gpg ne peuvent pas
+    // bloquer l'interface, et -pid permet de tuer tout le groupe en cas de délai dépassé.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
     }
-    let out = child.wait_with_output().map_err(|e| format!("git : {e}"))?;
-    Ok(Output { code: out.status.code().unwrap_or(-1), stdout: out.stdout, stderr: out.stderr })
+    let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer {label} : {e}"))?;
+    let stdin_thread = input.map(|data| {
+        let data = data.to_vec();
+        let mut stdin = child.stdin.take();
+        thread::spawn(move || {
+            if let Some(mut pipe) = stdin.take() {
+                let _ = pipe.write_all(&data);
+            }
+        })
+    });
+    let mut stdout_pipe = child.stdout.take();
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe.take() {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let pid = child.id() as i32;
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                    if let Some(t) = stdin_thread {
+                        let _ = t.join();
+                    }
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!("{label} : délai dépassé ({} s).", timeout.as_secs()));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                thread::sleep(remaining.min(Duration::from_millis(15)));
+            }
+            Err(e) => {
+                if let Some(t) = stdin_thread {
+                    let _ = t.join();
+                }
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(format!("{label} : {e}"));
+            }
+        }
+    };
+    if let Some(t) = stdin_thread {
+        let _ = t.join();
+    }
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(Output { code: status.code().unwrap_or(-1), stdout, stderr })
+}
+
+pub fn run_t(cwd: &Path, args: &[&str], input: Option<&[u8]>, timeout: Duration) -> GitResult<Output> {
+    let label = match args.first() {
+        Some(sub) => format!("git {sub}"),
+        None => "git".into(),
+    };
+    run_command(base_command(cwd, args), input, timeout, &label)
+}
+
+pub fn run(cwd: &Path, args: &[&str], input: Option<&[u8]>) -> GitResult<Output> {
+    run_t(cwd, args, input, DEFAULT_TIMEOUT)
 }
 
 fn text(data: &[u8]) -> String {
@@ -307,7 +381,7 @@ pub struct Repo {
 
 impl Repo {
     pub fn discover(path: &Path) -> Option<Repo> {
-        let out = run(path, &["rev-parse", "--show-toplevel", "--absolute-git-dir"], None).ok()?;
+        let out = run_t(path, &["rev-parse", "--show-toplevel", "--absolute-git-dir"], None, Duration::from_secs(10)).ok()?;
         if out.code != 0 {
             return None;
         }
@@ -317,18 +391,23 @@ impl Repo {
     }
 
     fn git(&self, args: &[&str]) -> GitResult<String> {
-        check(run(&self.root, args, None)?, args.first().copied().unwrap_or("git"))
+        self.git_t(args, DEFAULT_TIMEOUT)
     }
 
-    fn git_input(&self, args: &[&str], input: &str) -> GitResult<String> {
-        check(run(&self.root, args, Some(input.as_bytes()))?, args.first().copied().unwrap_or("git"))
+    fn git_t(&self, args: &[&str], timeout: Duration) -> GitResult<String> {
+        check(run_t(&self.root, args, None, timeout)?, args.first().copied().unwrap_or("git"))
+    }
+
+    fn git_input_t(&self, args: &[&str], input: &str, timeout: Duration) -> GitResult<String> {
+        check(run_t(&self.root, args, Some(input.as_bytes()), timeout)?, args.first().copied().unwrap_or("git"))
     }
 
     pub fn status(&self) -> GitResult<Status> {
-        let out = run(
+        let out = run_t(
             &self.root,
             &["status", "--porcelain=v2", "--branch", "--show-stash", "-z", "--untracked-files=all"],
             None,
+            Duration::from_secs(60),
         )?;
         if out.code != 0 {
             return Err(text(&out.stderr).trim().to_string());
@@ -418,10 +497,10 @@ impl Repo {
         }
         if !message.trim().is_empty() {
             args.extend(["-F", "-"]);
-            self.git_input(&args, message)
+            self.git_input_t(&args, message, Duration::from_secs(300))
         } else if amend {
             args.push("--no-edit");
-            self.git(&args)
+            self.git_t(&args, Duration::from_secs(300))
         } else {
             Err("Le message de commit est vide.".into())
         }
@@ -439,11 +518,11 @@ impl Repo {
     // -- réseau ---------------------------------------------------------------- //
 
     pub fn fetch(&self) -> GitResult<String> {
-        self.git(&["fetch", "--all", "--prune"])
+        self.git_t(&["fetch", "--all", "--prune"], NETWORK_TIMEOUT)
     }
 
     pub fn pull(&self) -> GitResult<String> {
-        self.git(&["pull"])
+        self.git_t(&["pull"], NETWORK_TIMEOUT)
     }
 
     pub fn push(&self) -> GitResult<String> {
@@ -452,14 +531,14 @@ impl Repo {
             return Err("HEAD détachée : place-toi sur une branche avant de pousser.".into());
         };
         if st.upstream.is_some() {
-            return self.git(&["push"]);
+            return self.git_t(&["push"], NETWORK_TIMEOUT);
         }
         let remotes = self.remotes();
         let remote = if remotes.iter().any(|r| r == "origin") { Some("origin".to_string()) } else { remotes.first().cloned() };
         let Some(remote) = remote else {
             return Err("Aucun dépôt distant configuré (git remote add origin <url>).".into());
         };
-        self.git(&["push", "-u", &remote, &branch])
+        self.git_t(&["push", "-u", &remote, &branch], NETWORK_TIMEOUT)
     }
 
     pub fn sync(&self) -> GitResult<String> {
@@ -535,7 +614,7 @@ impl Repo {
     }
 
     pub fn merge(&self, name: &str) -> GitResult<String> {
-        self.git(&["merge", "--no-edit", name])
+        self.git_t(&["merge", "--no-edit", name], Duration::from_secs(120))
     }
 
     pub fn abort_operation(&self, op: &str) -> GitResult<String> {
@@ -543,7 +622,7 @@ impl Repo {
     }
 
     pub fn continue_operation(&self, op: &str) -> GitResult<String> {
-        self.git(&["-c", "core.editor=true", op, "--continue"])
+        self.git_t(&["-c", "core.editor=true", op, "--continue"], Duration::from_secs(120))
     }
 
     // -- historique ---------------------------------------------------------- //
@@ -558,10 +637,10 @@ impl Repo {
             args.extend(["HEAD", "@{upstream}"]);
         }
         args.push("--");
-        let mut out = run(&self.root, &args, None);
+        let mut out = run_t(&self.root, &args, None, Duration::from_secs(60));
         if !all_branches && out.as_ref().map(|o| o.code != 0).unwrap_or(true) {
             let base = vec!["log", "--topo-order", &max, "--decorate=full", fmt, "HEAD", "--"];
-            out = run(&self.root, &base, None);
+            out = run_t(&self.root, &base, None, Duration::from_secs(60));
         }
         let Ok(out) = out else { return Vec::new() };
         if out.code != 0 {
@@ -673,22 +752,9 @@ pub fn generate_commit_message(repo: &Repo) -> GitResult<String> {
     let mut cmd = Command::new("claude");
     // `--tools` accepte plusieurs valeurs : il doit rester en dernier.
     cmd.args(["-p", "--model", "haiku", "--no-session-persistence", "--system-prompt", &prompt, "--tools", ""])
-        .current_dir(&repo.root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer claude : {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(diff.as_bytes());
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
+        .current_dir(&repo.root);
+    let out = run_command(cmd, Some(diff.as_bytes()), MESSAGE_TIMEOUT, "claude")?;
+    if out.code != 0 {
         let err = text(if out.stderr.is_empty() { &out.stdout } else { &out.stderr });
         return Err(if err.trim().is_empty() { "La génération a échoué.".into() } else { err.trim().to_string() });
     }

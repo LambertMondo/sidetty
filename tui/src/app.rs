@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,9 +30,6 @@ const POLL_OTHERS: Duration = Duration::from_secs(30);
 const QUIET_AFTER: Duration = Duration::from_secs(4);
 const GRAPH_PAGE: usize = 300;
 
-/// Une seule opération git qui écrit à la fois (index, commit, branches…).
-static GIT_WRITE: Mutex<()> = Mutex::new(());
-
 pub enum AppEvent {
     Input(Event),
     Term(PaneId, TermEvent),
@@ -49,6 +46,14 @@ pub enum GitMsg {
 }
 
 pub type GraphKey = (u64, Option<String>, Option<String>, bool);
+
+/// Verrou pris par une opération git : celui du projet pour les écritures, aucun pour
+/// le réseau (fetch, pull, push, sync), comme la version GTK.
+#[derive(Clone, Copy)]
+enum GitLock {
+    Project,
+    None,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
@@ -78,6 +83,8 @@ pub struct Project {
     pub graph_key: Option<GraphKey>,
     pub graph_limit: usize,
     pub graph_has_more: bool,
+    /// Sérialise les écritures git de ce dépôt sans bloquer les autres projets.
+    write_lock: Arc<Mutex<()>>,
     inflight: bool,
     again: bool,
     refresh_due: Option<Instant>,
@@ -104,6 +111,7 @@ impl Project {
             graph_key: None,
             graph_limit: GRAPH_PAGE,
             graph_has_more: false,
+            write_lock: Arc::new(Mutex::new(())),
             inflight: false,
             again: false,
             refresh_due: None,
@@ -920,7 +928,7 @@ impl App {
         });
     }
 
-    fn git_op<F>(&mut self, desc: &str, success: Option<String>, commit: bool, op: F)
+    fn spawn_git_op<F>(&mut self, desc: &str, success: Option<String>, commit: bool, lock: GitLock, op: F)
     where
         F: FnOnce(&Repo) -> git::GitResult<String> + Send + 'static,
     {
@@ -930,28 +938,43 @@ impl App {
             return;
         };
         let path = project.path.clone();
+        let lock = matches!(lock, GitLock::Project).then(|| project.write_lock.clone());
         let tx = self.tx.clone();
         let desc = desc.to_string();
         self.busy += 1;
         self.dirty = true;
         thread::spawn(move || {
-            let result = {
-                let _guard = GIT_WRITE.lock().unwrap_or_else(|e| e.into_inner());
-                op(&repo)
+            let result = match lock {
+                Some(mutex) => {
+                    let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                    op(&repo)
+                }
+                None => op(&repo),
             };
             let _ = tx.send(AppEvent::Git(GitMsg::Done { project: path, desc, result, success, commit }));
         });
     }
 
+    fn git_op<F>(&mut self, desc: &str, success: Option<String>, commit: bool, op: F)
+    where
+        F: FnOnce(&Repo) -> git::GitResult<String> + Send + 'static,
+    {
+        self.spawn_git_op(desc, success, commit, GitLock::Project, op);
+    }
+
     fn init_repo(&mut self) {
         let Some(project) = self.project() else { return };
         let path = project.path.clone();
+        let lock = project.write_lock.clone();
         let tx = self.tx.clone();
         self.busy += 1;
         thread::spawn(move || {
-            let result = git::run(&path, &["init"], None).and_then(|o| {
-                if o.code == 0 { Ok(String::new()) } else { Err(String::from_utf8_lossy(&o.stderr).into_owned()) }
-            });
+            let result = {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                git::run(&path, &["init"], None).and_then(|o| {
+                    if o.code == 0 { Ok(String::new()) } else { Err(String::from_utf8_lossy(&o.stderr).into_owned()) }
+                })
+            };
             let _ = tx.send(AppEvent::Git(GitMsg::Done { project: path, desc: "Initialisation".into(), result, success: Some("Dépôt git initialisé".into()), commit: false }));
         });
     }
@@ -1068,7 +1091,7 @@ impl App {
     }
 
     fn network(&mut self, label: &'static str, which: &'static str) {
-        self.git_op(label, Some(format!("{label} terminé")), false, move |r| match which {
+        self.spawn_git_op(label, Some(format!("{label} terminé")), false, GitLock::None, move |r| match which {
             "fetch" => r.fetch(),
             "pull" => r.pull(),
             "push" => r.push(),
