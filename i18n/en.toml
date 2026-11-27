@@ -554,3 +554,6 @@
 "↑↓ PgPréc PgSuiv : défiler · e : consigne · q : fermer · Ctrl+Espace : commandes" = "↑↓ PgUp PgDn: scroll · e: prompt · q: close · Ctrl+Space: commands"
 "e (onglet agent)" = "e (agent tab)"
 "déplier ou replier la consigne" = "expand or collapse prompt"
+
+# --- Assistant de configuration ---
+"config.toml contient une erreur : tes choix n'y ont pas été enregistrés" = "config.toml contains an error: your choices were not saved there"

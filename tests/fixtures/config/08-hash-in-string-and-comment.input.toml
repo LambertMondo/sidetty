@@ -1,0 +1,2 @@
+shell = "/bin/sh # pas un commentaire" # vrai commentaire
+font = "Mono #1"

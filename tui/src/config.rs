@@ -1,9 +1,16 @@
 //! Réglages utilisateur lus depuis `~/.config/sidetty/config.toml` (partagé avec la version GTK).
 
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::i18n;
 use crate::util::config_dir;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
 const DEFAULT_POLL_SECS: u64 = 3;
@@ -194,6 +201,246 @@ pub fn load() -> (Settings, Option<String>) {
     }
 }
 
+/// Résout la cible finale si `path` est un lien symbolique (même si la cible n'existe pas encore).
+fn resolve_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    if !path.is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    match path.canonicalize() {
+        Ok(p) => Ok(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut cur = path.to_path_buf();
+            for _ in 0..40 {
+                if !cur.is_symlink() {
+                    return Ok(cur);
+                }
+                let target = fs::read_link(&cur)?;
+                cur = if target.is_absolute() {
+                    target
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new(".")).join(target)
+                };
+            }
+            Err(std::io::Error::other("trop de niveaux de liens symboliques"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Met à jour l'état d'une chaîne TOML multiligne (`"""` ou `'''`) en parcourant `line`.
+fn advance_multiline_quote(line: &str, state: &mut Option<char>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(q) = *state {
+            if q == '"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            let qb = q as u8;
+            if i + 2 < bytes.len() && bytes[i] == qb && bytes[i + 1] == qb && bytes[i + 2] == qb {
+                *state = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'#' => break,
+            b'"' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                    *state = Some('"');
+                    i += 3;
+                } else {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            b'\'' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
+                    *state = Some('\'');
+                    i += 3;
+                } else {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Vérifie si `line` correspond à `^\s*<key>\s*=` et renvoie la partie après `=`.
+fn match_key_line<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let rest = trimmed.strip_prefix(key)?;
+    let rest = rest.trim_start_matches([' ', '\t']);
+    rest.strip_prefix('=')
+}
+
+/// Extrait `(espaces_avant_commentaire, "# ...")` hors chaîne dans la partie après `=`.
+fn split_trailing_comment(after_eq: &str) -> Option<(&str, &str)> {
+    let bytes = after_eq.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => {
+                    let mut ws_start = i;
+                    while ws_start > 0 && matches!(bytes[ws_start - 1], b' ' | b'\t') {
+                        ws_start -= 1;
+                    }
+                    let ws = &after_eq[ws_start..i];
+                    let comment = &after_eq[i..];
+                    return Some((if ws.is_empty() { " " } else { ws }, comment));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Met à jour des clés scalaires dans le texte de `config.toml` sans toucher au reste.
+pub fn update_config_text(original: &str, values: &[(&str, &str)]) -> Result<String, String> {
+    let invalid_msg = || i18n::tr("config.toml contient une erreur : tes choix n'y ont pas été enregistrés").to_string();
+    if original.parse::<toml::Table>().is_err() {
+        return Err(invalid_msg());
+    }
+
+    let had_trailing_nl = original.is_empty() || original.ends_with('\n');
+    let mut lines: Vec<String> = if original.is_empty() {
+        Vec::new()
+    } else {
+        let trimmed = original.strip_suffix('\n').unwrap_or(original);
+        trimmed.split('\n').map(String::from).collect()
+    };
+
+    let mut first_table_idx: Option<usize> = None;
+    let mut ml_quote: Option<char> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if ml_quote.is_none() && line.trim_start_matches([' ', '\t']).starts_with('[') {
+            first_table_idx = Some(idx);
+            break;
+        }
+        advance_multiline_quote(line, &mut ml_quote);
+    }
+
+    let mut inserted_at_end = false;
+    for &(key, value) in values {
+        let limit = first_table_idx.unwrap_or(lines.len());
+        let mut found = false;
+        let mut q: Option<char> = None;
+        for line in lines.iter_mut().take(limit) {
+            if q.is_none() {
+                if let Some(after_eq) = match_key_line(line, key) {
+                    let replacement = match split_trailing_comment(after_eq) {
+                        Some((ws, comment)) => format!("{key} = {value}{ws}{comment}"),
+                        None => format!("{key} = {value}"),
+                    };
+                    *line = replacement;
+                    found = true;
+                    break;
+                }
+            }
+            advance_multiline_quote(line, &mut q);
+        }
+        if !found {
+            let new_line = format!("{key} = {value}");
+            if let Some(tidx) = first_table_idx {
+                lines.insert(tidx, new_line);
+                first_table_idx = Some(tidx + 1);
+            } else {
+                lines.push(new_line);
+                inserted_at_end = true;
+            }
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if !lines.is_empty() && (had_trailing_nl || inserted_at_end) {
+        out.push('\n');
+    }
+    if parse(&out).is_err() {
+        return Err(invalid_msg());
+    }
+    Ok(out)
+}
+
+/// Met à jour de façon atomique des valeurs scalaires dans `config.toml` (garde commentaires,
+/// tables, liens symboliques et permissions).
+pub fn set_config_values(path: &Path, values: &[(&str, &str)]) -> Result<(), String> {
+    let target = resolve_symlink(path).map_err(|e| e.to_string())?;
+    let (original, mode) = match fs::metadata(&target) {
+        Ok(meta) => {
+            let text = fs::read_to_string(&target).map_err(|e| e.to_string())?;
+            (text, meta.permissions().mode() & 0o7777)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), 0o644),
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let updated = update_config_text(&original, values)?;
+
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let fname = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "config.toml".into());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.sidetty-{}-{seq}.tmp", std::process::id()));
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true).mode(mode);
+    let write = || -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(updated.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp, &target)
+    };
+    if let Err(e) = write() {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +586,103 @@ mod tests {
 
         let (s, _) = parse("agents_retention_days = -3").unwrap();
         assert_eq!(s.agents_retention_days, 7);
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let id = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("sidetty-config-{tag}-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn set_config_values_shared_fixtures_and_idempotence() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/config");
+        let cases_raw = fs::read_to_string(fixtures.join("cases.toml")).expect("cases.toml manquant");
+        let cases_tbl: toml::Table = cases_raw.parse().expect("cases.toml invalide");
+        let cases = cases_tbl.get("case").and_then(|v| v.as_array()).expect("tableau [[case]] manquant");
+        assert!(cases.len() >= 9);
+
+        for case in cases {
+            let tbl = case.as_table().unwrap();
+            let name = tbl.get("name").and_then(|v| v.as_str()).unwrap();
+            let missing = tbl.get("missing").and_then(|v| v.as_bool()).unwrap_or(false);
+            let expect_error = tbl.get("expect_error").and_then(|v| v.as_bool()).unwrap_or(false);
+            let pairs_owned: Vec<(String, String)> = tbl
+                .get("values")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .iter()
+                .map(|pair| {
+                    let arr = pair.as_array().unwrap();
+                    (arr[0].as_str().unwrap().to_string(), arr[1].as_str().unwrap().to_string())
+                })
+                .collect();
+            let pairs: Vec<(&str, &str)> = pairs_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+
+            let tmp = TempDir::new(name);
+            let target = tmp.0.join("nested").join("config.toml");
+            let original = if missing {
+                None
+            } else {
+                let in_name = tbl.get("input").and_then(|v| v.as_str()).unwrap();
+                let content = fs::read_to_string(fixtures.join(in_name)).unwrap();
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(&target, &content).unwrap();
+                Some(content)
+            };
+
+            let res = set_config_values(&target, &pairs);
+            if expect_error {
+                assert!(res.is_err(), "cas {name} : erreur attendue");
+                if let Some(orig) = original {
+                    assert_eq!(fs::read_to_string(&target).unwrap(), orig, "cas {name} : fichier modifié malgré erreur");
+                }
+            } else {
+                res.unwrap_or_else(|e| panic!("cas {name} : échec inattendu : {e}"));
+                let exp_name = tbl.get("expected").and_then(|v| v.as_str()).unwrap();
+                let expected = fs::read_to_string(fixtures.join(exp_name)).unwrap();
+                assert_eq!(fs::read_to_string(&target).unwrap(), expected, "cas {name} : contenu différent");
+
+                // Idempotence : appliquer deux fois ne change plus rien.
+                set_config_values(&target, &pairs).unwrap();
+                assert_eq!(fs::read_to_string(&target).unwrap(), expected, "cas {name} : non idempotent");
+            }
+        }
+    }
+
+    #[test]
+    fn set_config_values_preserves_symlink_and_mode() {
+        let tmp = TempDir::new("symlink-mode");
+
+        // Création : mode 0644.
+        let fresh = tmp.0.join("sub").join("config.toml");
+        set_config_values(&fresh, &[("language", "\"en\"")]).unwrap();
+        let created_mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(created_mode, 0o644);
+
+        // Fichier existant en mode 0600 à travers un lien symbolique : cible mise à jour,
+        // lien conservé et mode 0600 préservé.
+        let real_file = tmp.0.join("dotfiles-config.toml");
+        fs::write(&real_file, "scrollback = 2000\n").unwrap();
+        fs::set_permissions(&real_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = tmp.0.join("config.toml");
+        std::os::unix::fs::symlink(&real_file, &link).unwrap();
+
+        set_config_values(&link, &[("language", "\"fr\""), ("agents", "false")]).unwrap();
+        assert!(link.is_symlink(), "le lien symbolique doit rester un lien");
+        let mode = fs::metadata(&real_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let text = fs::read_to_string(&real_file).unwrap();
+        assert_eq!(text, "scrollback = 2000\nlanguage = \"fr\"\nagents = false\n");
     }
 }

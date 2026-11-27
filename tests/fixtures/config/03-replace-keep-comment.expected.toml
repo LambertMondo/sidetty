@@ -1,0 +1,4 @@
+# Réglages généraux
+scrollback = 5000
+language = "en"   # langue choisie
+agents = true

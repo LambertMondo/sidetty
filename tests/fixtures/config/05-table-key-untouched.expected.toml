@@ -1,0 +1,6 @@
+scrollback = 10000
+
+language = "en"
+[extra]
+language = "fr"
+agents = false

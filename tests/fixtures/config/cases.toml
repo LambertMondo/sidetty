@@ -1,0 +1,55 @@
+# Cas de test partagés pour set_config_values (Rust et Python).
+
+[[case]]
+name = "01-missing-file"
+missing = true
+expected = "01-missing-file.expected.toml"
+values = [["language", '"en"'], ["agents", "true"]]
+
+[[case]]
+name = "02-empty-file"
+input = "02-empty-file.input.toml"
+expected = "02-empty-file.expected.toml"
+values = [["language", '"fr"']]
+
+[[case]]
+name = "03-replace-keep-comment"
+input = "03-replace-keep-comment.input.toml"
+expected = "03-replace-keep-comment.expected.toml"
+values = [["language", '"en"']]
+
+[[case]]
+name = "04-commented-key-untouched"
+input = "04-commented-key-untouched.input.toml"
+expected = "04-commented-key-untouched.expected.toml"
+values = [["language", '"fr"']]
+
+[[case]]
+name = "05-table-key-untouched"
+input = "05-table-key-untouched.input.toml"
+expected = "05-table-key-untouched.expected.toml"
+values = [["language", '"en"']]
+
+[[case]]
+name = "06-no-trailing-newline"
+input = "06-no-trailing-newline.input.toml"
+expected = "06-no-trailing-newline.expected.toml"
+values = [["agents", "false"]]
+
+[[case]]
+name = "07-both-keys"
+input = "07-both-keys.input.toml"
+expected = "07-both-keys.expected.toml"
+values = [["language", '"en"'], ["agents", "false"]]
+
+[[case]]
+name = "08-hash-in-string-and-comment"
+input = "08-hash-in-string-and-comment.input.toml"
+expected = "08-hash-in-string-and-comment.expected.toml"
+values = [["shell", '"/usr/bin/zsh"'], ["language", '"en"']]
+
+[[case]]
+name = "09-invalid-toml"
+input = "09-invalid-toml.input.toml"
+expect_error = true
+values = [["language", '"en"']]

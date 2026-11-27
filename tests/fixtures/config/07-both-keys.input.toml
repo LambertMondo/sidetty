@@ -1,0 +1,5 @@
+# Configuration utilisateur
+  language = "auto" # automatique
+agents_retention_days = 14
+[custom]
+agents = true
