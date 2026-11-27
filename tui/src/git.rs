@@ -786,3 +786,125 @@ pub fn claude_available() -> bool {
         .map(|paths| std::env::split_paths(&paths).any(|p| p.join("claude").is_file()))
         .unwrap_or(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_status_headers_and_entries() {
+        let data = [
+            "# branch.oid 0123456789abcdef",
+            "# branch.head main",
+            "# branch.upstream origin/main",
+            "# branch.ab +2 -1",
+            "# stash 3",
+            "1 M. N... 100644 100644 100644 aaa bbb src/lib.rs",
+            "1 .M N... 100644 100644 100644 aaa bbb doc/notes.md",
+            "1 AM N... 100644 100644 100644 aaa bbb fichier avec espaces & accents é.txt",
+            "2 R. N... 100644 100644 100644 aaa bbb R100 nouveau.rs",
+            "ancien.rs",
+            "u UU N... 100644 100644 100644 100644 aaa bbb ccc conflit.rs",
+            "? non_suivi.txt",
+            "? A_tri.txt",
+            "",
+        ]
+        .join("\0");
+
+        let st = parse_status(data.as_bytes());
+        assert_eq!(st.oid.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(st.branch.as_deref(), Some("main"));
+        assert_eq!(st.upstream.as_deref(), Some("origin/main"));
+        assert_eq!((st.ahead, st.behind, st.stash_count), (2, 1, 3));
+
+        assert_eq!(st.staged.len(), 3);
+        // Tri insensible à la casse : fichier..., nouveau.rs, src/lib.rs
+        assert_eq!(st.staged[0].path, "fichier avec espaces & accents é.txt");
+        assert_eq!(st.staged[0].code, 'A');
+        assert_eq!(st.staged[1].path, "nouveau.rs");
+        assert_eq!(st.staged[1].code, 'R');
+        assert_eq!(st.staged[1].orig_path.as_deref(), Some("ancien.rs"));
+        assert_eq!(st.staged[2].path, "src/lib.rs");
+        assert_eq!(st.staged[2].code, 'M');
+
+        assert_eq!(st.unstaged.len(), 2);
+        assert_eq!(st.unstaged[0].path, "doc/notes.md");
+        assert_eq!(st.unstaged[1].path, "fichier avec espaces & accents é.txt");
+
+        assert_eq!(st.conflicts.len(), 1);
+        assert_eq!(st.conflicts[0].path, "conflit.rs");
+        assert_eq!(st.conflicts[0].group, Group::Conflict);
+
+        assert_eq!(st.untracked.len(), 2);
+        assert_eq!(st.untracked[0].path, "A_tri.txt");
+        assert_eq!(st.untracked[1].path, "non_suivi.txt");
+    }
+
+    #[test]
+    fn parse_status_initial_detached_and_malformed() {
+        let data = [
+            "# branch.oid (initial)",
+            "# branch.head (detached)",
+            "#",
+            "#é",
+            "?",
+            "? ",
+            "1 M",
+            "1 M N... 100644 100644 100644 aaa bbb court.rs",
+            "2 R",
+            "u UU",
+            "",
+        ]
+        .join("\0");
+
+        let st = parse_status(data.as_bytes());
+        assert_eq!(st.oid, None);
+        assert_eq!(st.branch, None);
+        assert!(!st.has_changes());
+        assert_eq!(parse_status(b"").total(), 0);
+    }
+
+    #[test]
+    fn parse_decorations_kinds() {
+        let refs = parse_decorations(
+            "HEAD -> refs/heads/main, tag: refs/tags/v1.0, refs/heads/dev, refs/remotes/origin/main, refs/remotes/origin/HEAD",
+        );
+        assert_eq!(
+            refs,
+            vec![
+                (RefKind::Head, "main".into()),
+                (RefKind::Tag, "v1.0".into()),
+                (RefKind::Branch, "dev".into()),
+                (RefKind::Remote, "origin/main".into()),
+            ]
+        );
+        assert_eq!(parse_decorations("HEAD"), vec![(RefKind::Head, "HEAD".into())]);
+        assert!(parse_decorations("").is_empty());
+    }
+
+    #[test]
+    fn run_command_success_timeout_and_large_stdin() {
+        // Commande rapide : git --version.
+        let mut cmd = Command::new("git");
+        cmd.arg("--version");
+        let out = run_command(cmd, None, Duration::from_secs(5), "git --version").unwrap();
+        assert_eq!(out.code, 0);
+        assert!(text(&out.stdout).contains("git version"));
+
+        // Délai dépassé : un sous-processus bloqué est tué rapidement.
+        let start = Instant::now();
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let err = run_command(slow, None, Duration::from_millis(200), "sleep").err().unwrap();
+        assert!(err.contains("délai dépassé"), "erreur inattendue : {err}");
+        assert!(start.elapsed() < Duration::from_secs(1), "délai trop long : {:?}", start.elapsed());
+
+        // Entrée standard volumineuse (> 200 Kio) : ne bloque pas sur le tube.
+        let payload = vec![b'x'; 256 * 1024];
+        let cat = Command::new("cat");
+        let out = run_command(cat, Some(&payload), Duration::from_secs(5), "cat").unwrap();
+        assert_eq!(out.code, 0);
+        assert_eq!(out.stdout.len(), payload.len());
+        assert_eq!(out.stdout, payload);
+    }
+}

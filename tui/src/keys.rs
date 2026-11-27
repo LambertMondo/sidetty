@@ -130,3 +130,32 @@ pub fn mouse_report(button: u8, motion: bool, pressed: bool, col: u16, row: u16,
     }
     Some(vec![0x1b, b'[', b'M', (32 + code) as u8, (33 + col) as u8, (33 + row) as u8])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    #[test]
+    fn encode_basic_ctrl_alt_and_arrows() {
+        let normal = TermMode::empty();
+        let app = TermMode::APP_CURSOR;
+
+        assert_eq!(encode(key(KeyCode::Enter, KeyModifiers::NONE), normal), Some(vec![b'\r']));
+        assert_eq!(encode(key(KeyCode::Char('c'), KeyModifiers::CONTROL), normal), Some(vec![0x03]));
+        assert_eq!(encode(key(KeyCode::Char(' '), KeyModifiers::CONTROL), normal), Some(vec![0x00]));
+        assert_eq!(encode(key(KeyCode::Char('x'), KeyModifiers::ALT), normal), Some(vec![0x1b, b'x']));
+        assert_eq!(encode(key(KeyCode::Char('é'), KeyModifiers::NONE), normal), Some("é".as_bytes().to_vec()));
+        assert_eq!(encode(key(KeyCode::Backspace, KeyModifiers::NONE), normal), Some(vec![0x7f]));
+        assert_eq!(encode(key(KeyCode::Backspace, KeyModifiers::CONTROL), normal), Some(vec![0x08]));
+
+        assert_eq!(encode(key(KeyCode::Up, KeyModifiers::NONE), normal), Some(b"\x1b[A".to_vec()));
+        assert_eq!(encode(key(KeyCode::Up, KeyModifiers::NONE), app), Some(b"\x1bOA".to_vec()));
+        assert_eq!(encode(key(KeyCode::Down, KeyModifiers::CONTROL), app), Some(b"\x1b[1;5B".to_vec()));
+        assert_eq!(encode(key(KeyCode::F(1), KeyModifiers::NONE), normal), Some(b"\x1bOP".to_vec()));
+        assert_eq!(encode(key(KeyCode::Delete, KeyModifiers::NONE), normal), Some(b"\x1b[3~".to_vec()));
+    }
+}

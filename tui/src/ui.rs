@@ -902,3 +902,32 @@ pub fn render_diff(text: &str) -> Vec<Line<'static>> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_diff_empty_and_styles() {
+        assert!(render_diff("").is_empty());
+
+        let diff = "\
+@@ -1,3 +1,3 @@
+ contexte
+-ancien
++nouveau
+";
+        let lines = render_diff(diff);
+        assert_eq!(lines.len(), 4);
+
+        let hunk_style = lines[0].spans[0].style;
+        let ctx_style = lines[1].spans.last().unwrap().style;
+        let del_style = lines[2].spans.last().unwrap().style;
+        let add_style = lines[3].spans.last().unwrap().style;
+
+        assert_ne!(hunk_style, ctx_style);
+        assert_ne!(del_style, ctx_style);
+        assert_ne!(add_style, ctx_style);
+        assert_ne!(add_style, del_style);
+    }
+}

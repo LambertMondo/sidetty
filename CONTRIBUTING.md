@@ -30,6 +30,7 @@ Thanks for your interest! Issues and pull requests are welcome.
 ```sh
 # desktop app
 cd gtk && ./bin/sidetty
+python3 -m unittest discover -s tests -v
 
 # terminal flavour
 cd tui && cargo run
@@ -72,6 +73,7 @@ Merci de ton intérêt ! Les tickets et les pull requests sont les bienvenus.
 ```sh
 # application de bureau
 cd gtk && ./bin/sidetty
+python3 -m unittest discover -s tests -v
 
 # version terminal
 cd tui && cargo run

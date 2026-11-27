@@ -159,3 +159,59 @@ fn box_char(d: u8) -> char {
         _ => '┼',
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit(sha: &str, parents: &[&str]) -> Commit {
+        Commit {
+            sha: sha.into(),
+            parents: parents.iter().map(|s| s.to_string()).collect(),
+            author: "Alice".into(),
+            date: 1_700_000_000,
+            refs: Vec::new(),
+            subject: format!("commit {sha}"),
+        }
+    }
+
+    #[test]
+    fn linear_history_uses_one_lane() {
+        let commits = vec![commit("c3", &["c2"]), commit("c2", &["c1"]), commit("c1", &[])];
+        let (rows, lanes) = build(commits);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(lanes, 1);
+        assert!(rows.iter().all(|r| r.node_col == 0));
+        assert_eq!(rows[0].cells[0].ch, '●');
+    }
+
+    #[test]
+    fn merge_commit_opens_second_lane() {
+        let commits = vec![
+            commit("m", &["a", "b"]),
+            commit("b", &["base"]),
+            commit("a", &["base"]),
+            commit("base", &[]),
+        ];
+        let (rows, lanes) = build(commits);
+        assert_eq!(rows.len(), 4);
+        assert!(lanes >= 2);
+        assert_eq!(rows[0].node_col, 0);
+        assert_eq!(rows[0].cells[0].ch, '◎');
+        assert_ne!(rows[1].node_col, rows[2].node_col);
+    }
+
+    #[test]
+    fn parallel_branches_stay_on_distinct_lanes() {
+        let commits = vec![
+            commit("tip_a", &["base"]),
+            commit("tip_b", &["base"]),
+            commit("base", &[]),
+        ];
+        let (rows, lanes) = build(commits);
+        assert_eq!(rows.len(), 3);
+        assert!(lanes >= 2);
+        assert_eq!(rows[0].node_col, 0);
+        assert_eq!(rows[1].node_col, 1);
+    }
+}

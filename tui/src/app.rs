@@ -2448,3 +2448,33 @@ fn default_color(index: usize) -> Rgb {
     };
     Rgb { r, g, b }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fold_strips_accents_and_case() {
+        assert_eq!(fold("Thème Éclair À ÇA"), "theme eclair a ca");
+        assert_eq!(fold("Git : Commit"), "git : commit");
+    }
+
+    #[test]
+    fn filter_entries_matches_words_ignoring_accents_and_case() {
+        let entries = || {
+            vec![
+                Entry { label: "Affichage : thème…".into(), keys: "", action: Action::ThemeMenu },
+                Entry { label: "Git : créer un commit".into(), keys: "", action: Action::Commit },
+                Entry { label: "Terminal : diviser à droite".into(), keys: "", action: Action::SplitRight },
+            ]
+        };
+        assert_eq!(filter_entries(entries(), "").len(), 3);
+        let theme = filter_entries(entries(), "THEME affichage");
+        assert_eq!(theme.len(), 1);
+        assert_eq!(theme[0].label, "Affichage : thème…");
+        let split = filter_entries(entries(), "droite a");
+        assert_eq!(split.len(), 1);
+        assert_eq!(split[0].label, "Terminal : diviser à droite");
+        assert!(filter_entries(entries(), "inexistant").is_empty());
+    }
+}
