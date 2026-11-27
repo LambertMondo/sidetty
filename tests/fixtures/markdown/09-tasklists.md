@@ -1,0 +1,5 @@
+- [x] Tâche terminée en **gras**
+- [X] Tâche cochée en majuscule
+- [ ] Tâche restante
+  - [x] Sous-tâche faite
+  - [ ] Sous-tâche à faire

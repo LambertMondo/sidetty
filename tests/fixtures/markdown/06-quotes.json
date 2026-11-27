@@ -1,0 +1,76 @@
+[
+  {
+    "type": "quote",
+    "blocks": [
+      {
+        "type": "paragraph",
+        "inlines": [
+          {
+            "text": "Une citation simple continuation paresseuse sur la ligne suivante."
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "type": "quote",
+    "blocks": [
+      {
+        "type": "paragraph",
+        "inlines": [
+          {
+            "text": "Premier niveau"
+          }
+        ]
+      },
+      {
+        "type": "quote",
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Deuxième niveau avec "
+              },
+              {
+                "text": "gras",
+                "bold": true
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "list",
+        "ordered": false,
+        "tight": true,
+        "items": [
+          {
+            "blocks": [
+              {
+                "type": "paragraph",
+                "inlines": [
+                  {
+                    "text": "Élément dans citation"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "blocks": [
+              {
+                "type": "paragraph",
+                "inlines": [
+                  {
+                    "text": "Deuxième élément"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]

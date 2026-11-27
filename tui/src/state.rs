@@ -15,6 +15,7 @@ pub struct State {
     pub graph_all_branches: Option<bool>,
     pub theme: Option<String>,
     pub graph_height: Option<u16>,
+    pub viewer_width: Option<u16>,
 }
 
 fn path() -> PathBuf {

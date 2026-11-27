@@ -170,6 +170,9 @@ class GraphView(Gtk.Box):
         self.limit = PAGE
         self._shas = []
         self.store.remove_all()
+        if project is None or not project.repo.is_repo:
+            self.stack.set_visible_child_name("empty")
+            return
         self.reload(force=True)
 
     def reload(self, force=False, more=False):

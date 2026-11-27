@@ -8,15 +8,17 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agents::{self, AgentState, LogKind, LogLine};
-use crate::app::{filter_branches, filter_entries, Action, Activity, App, Focus, HitMap, Modal, PaletteKind, Section, Tab, TextInput};
+use crate::app::{filter_branches, filter_entries, Action, Activity, App, Focus, GitTab, HitMap, Modal, PaletteKind, Section, Tab, TextInput, TreeRowKind};
+use crate::files::{self, PreviewData};
 use crate::git::{Group, RefKind};
 use crate::i18n;
 use crate::layout::Dir;
 use crate::logo::{self, Tone};
+use crate::markdown;
 use crate::pane::PaneState;
 use crate::util;
 
-const ACCENT: Color = Color::Cyan;
+pub(crate) const ACCENT: Color = Color::Cyan;
 const DIM: Color = Color::DarkGray;
 const LANE_COLORS: [Color; 7] = [Color::Blue, Color::Yellow, Color::Green, Color::Magenta, Color::Cyan, Color::Red, Color::LightBlue];
 
@@ -95,6 +97,116 @@ fn fit(s: &str, width: usize) -> String {
     out
 }
 
+/// Tronque par le début à `width` colonnes d'affichage (avec « … »), utile pour les chemins.
+fn fit_start(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if s.width() <= width {
+        return s.to_string();
+    }
+    if width == 1 {
+        return "…".to_string();
+    }
+    let mut rev: Vec<char> = Vec::new();
+    let mut w = 0;
+    for c in s.chars().rev() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw + 1 > width {
+            break;
+        }
+        rev.push(c);
+        w += cw;
+    }
+    rev.reverse();
+    let mut out = String::from("…");
+    for c in rev {
+        out.push(c);
+    }
+    out
+}
+
+/// Découpe l'espace disponible (zone principale + aperçu) en `(zone_principale, bordure, aperçu)`.
+/// En dessous de 61 colonnes, l'aperçu occupe toute la largeur disponible.
+pub fn split_main_viewer(area: Rect, has_viewer: bool, preferred: Option<u16>) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
+    if !has_viewer {
+        return (Some(area), None, None);
+    }
+    if area.width < 61 {
+        return (None, None, Some(area));
+    }
+    let default_w = ((area.width as u32 * 45) / 100) as u16;
+    let max_viewer = area.width.saturating_sub(31).max(30);
+    let viewer_w = preferred.unwrap_or(default_w).clamp(30, max_viewer);
+    let main_w = area.width.saturating_sub(viewer_w + 1);
+    let main = Rect::new(area.x, area.y, main_w, area.height);
+    let border = Rect::new(area.x + main_w, area.y, 1, area.height);
+    let viewer = Rect::new(area.x + main_w + 1, area.y, viewer_w, area.height);
+    (Some(main), Some(border), Some(viewer))
+}
+
+/// Construit la rangée d'onglets de la carte Git et les plages horizontales cliquables `(onglet, x_rel, largeur)`.
+pub fn git_tab_row(active: GitTab, width: usize) -> (Line<'static>, Vec<(GitTab, u16, u16)>) {
+    if width == 0 {
+        return (Line::from(""), Vec::new());
+    }
+    let active_style = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    let sep = " · ";
+    let full = [
+        (GitTab::Changes, i18n::tr("Modifications")),
+        (GitTab::Files, i18n::tr("Fichiers")),
+        (GitTab::Markdown, "Markdown"),
+    ];
+    let short = [
+        (GitTab::Changes, i18n::tr("Modifs")),
+        (GitTab::Files, i18n::tr("Fichiers")),
+        (GitTab::Markdown, "MD"),
+    ];
+    let total_w = |items: &[(GitTab, &str); 3]| -> usize { items.iter().map(|(_, l)| l.width()).sum::<usize>() + sep.width() * 2 };
+    let chosen = if total_w(&full) <= width {
+        Some(full)
+    } else if total_w(&short) <= width {
+        Some(short)
+    } else {
+        None
+    };
+    if let Some(items) = chosen {
+        let mut spans = Vec::new();
+        let mut hits = Vec::new();
+        let mut x = 0u16;
+        for (i, (tab, label)) in items.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(sep, dim()));
+                x += sep.width() as u16;
+            }
+            let w = label.width() as u16;
+            let st = if *tab == active { active_style } else { dim() };
+            spans.push(Span::styled((*label).to_string(), st));
+            hits.push((*tab, x, w));
+            x += w;
+        }
+        return (Line::from(spans), hits);
+    }
+    // Dernier repli sur les largeurs très étroites : seul l'onglet actif entre ‹ ›.
+    let label = match active {
+        GitTab::Changes => i18n::tr("Modifs"),
+        GitTab::Files => i18n::tr("Fichiers"),
+        GitTab::Markdown => "MD",
+    };
+    let text = fit(&format!("‹ {label} ›"), width);
+    let w = text.width() as u16;
+    (Line::from(Span::styled(text, active_style)), vec![(active, 0, w)])
+}
+
+fn change_code_style(group: Group, code: char) -> Style {
+    match (group, code) {
+        (Group::Conflict, _) | (_, 'D') => Style::new().fg(Color::Red),
+        (_, 'A') | (_, 'U') => Style::new().fg(Color::Green),
+        (_, 'R') | (_, 'C') => Style::new().fg(Color::Blue),
+        _ => Style::new().fg(Color::Yellow),
+    }
+}
+
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let w = width.min(area.width.saturating_sub(2));
     let h = height.min(area.height.saturating_sub(2));
@@ -136,18 +248,34 @@ impl App {
         let area = f.area();
         self.hit = HitMap::default();
         let [body, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-        let main = if self.sidebar_visible && body.width > 60 {
+        let workspace = if self.sidebar_visible && body.width > 60 {
             let width = self.sidebar_width.min(body.width.saturating_sub(30));
-            let [side, main] = Layout::horizontal([Constraint::Length(width), Constraint::Min(20)]).areas(body);
+            let [side, rest] = Layout::horizontal([Constraint::Length(width), Constraint::Min(20)]).areas(body);
             self.hit.sidebar_area = side;
             // Bordure droite de la barre latérale : se déplace à la souris.
             self.hit.sidebar_border = Some(Rect::new(side.right().saturating_sub(1), side.y, 1, side.height));
             self.render_sidebar(f, side);
-            main
+            rest
         } else {
             body
         };
-        self.render_main(f, main);
+        self.hit.workspace_area = workspace;
+        let has_viewer = self.project().is_some_and(|p| p.viewer.is_some());
+        let (main_rect, border_rect, viewer_rect) = split_main_viewer(workspace, has_viewer, self.viewer_width);
+        if let Some(main) = main_rect {
+            self.render_main(f, main);
+        }
+        if let Some(border) = border_rect {
+            let border_style = if self.focus == Focus::Viewer { Style::new().fg(ACCENT) } else { dim() };
+            let buf = f.buffer_mut();
+            for y in border.y..border.bottom() {
+                buf[(border.x, y)].set_symbol("│").set_style(border_style);
+            }
+            self.hit.viewer_border = Some(border);
+        }
+        if let Some(viewer) = viewer_rect {
+            self.render_viewer(f, viewer);
+        }
         self.render_status(f, status);
         self.render_modal(f, area);
         if let Some(theme) = &self.theme {
@@ -377,6 +505,93 @@ impl App {
     }
 
     // ------------------------------------------------------------------ //
+    // Colonne d'aperçu (Markdown et texte brut)
+    // ------------------------------------------------------------------ //
+
+    fn render_viewer(&mut self, f: &mut Frame, area: Rect) {
+        self.hit.viewer_area = Some(area);
+        let Some(index) = self.active else { return };
+        if area.height == 0 || area.width == 0 {
+            return;
+        }
+        let focused = self.focus == Focus::Viewer;
+        let [head, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        self.hit.viewer_content = Some(body);
+
+        let (rel_path, deleted) = match self.projects[index].viewer.as_ref() {
+            Some(v) => (v.rel_path.clone(), v.deleted),
+            None => return,
+        };
+        let header_bg = if focused {
+            Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Gray).bg(Color::Indexed(236))
+        };
+        let buf = f.buffer_mut();
+        buf.set_string(head.x, head.y, " ".repeat(head.width as usize), header_bg);
+        let close_w: u16 = 3;
+        let suffix = if deleted { format!(" {}", i18n::tr("(supprimé)")) } else { String::new() };
+        let path_budget = (head.width as usize).saturating_sub(close_w as usize + 2 + suffix.width());
+        let shown_path = fit_start(&rel_path, path_budget);
+        if head.width > close_w + 1 {
+            buf.set_string(head.x + 1, head.y, &shown_path, header_bg);
+            if deleted {
+                let sx = head.x + 1 + shown_path.width() as u16;
+                let del_style = if focused { header_bg } else { header_bg.fg(Color::Yellow) };
+                buf.set_string(sx, head.y, &suffix, del_style);
+            }
+        }
+        if head.width >= close_w {
+            let cx = head.right() - close_w;
+            buf.set_string(cx, head.y, " × ", header_bg);
+            self.hit.viewer_close = Some(Rect::new(cx, head.y, close_w, 1));
+        }
+
+        if body.height == 0 || body.width == 0 {
+            return;
+        }
+        let margin: u16 = if body.width > 2 { 1 } else { 0 };
+        let inner = Rect::new(body.x + margin, body.y, body.width.saturating_sub(margin * 2), body.height);
+        let useful_w = inner.width as usize;
+        let height = inner.height as usize;
+
+        let Some(viewer) = self.projects[index].viewer.as_mut() else { return };
+        if viewer.cache_width != useful_w || viewer.cache_version != viewer.content_version {
+            viewer.cached_lines = match &viewer.data {
+                None => vec![Line::from(Span::styled(i18n::tr("Chargement…"), dim()))],
+                Some(PreviewData::Text { text, is_markdown: true, .. }) => {
+                    if let Some(blocks) = &viewer.parsed {
+                        markdown::render(blocks, useful_w)
+                    } else {
+                        markdown::render_plain(text, useful_w)
+                    }
+                }
+                Some(PreviewData::Text { text, is_markdown: false, .. }) => markdown::render_plain(text, useful_w),
+                Some(PreviewData::TooLarge { message, .. }) | Some(PreviewData::Binary { message }) => {
+                    markdown::render_plain(message, useful_w)
+                        .into_iter()
+                        .map(|l| l.style(dim()))
+                        .collect()
+                }
+                Some(PreviewData::Error { message }) => markdown::render_plain(message, useful_w)
+                    .into_iter()
+                    .map(|l| l.style(Style::new().fg(Color::Red)))
+                    .collect(),
+            };
+            viewer.cache_width = useful_w;
+            viewer.cache_version = viewer.content_version;
+        }
+        let max_scroll = viewer.cached_lines.len().saturating_sub(height);
+        if viewer.at_bottom {
+            viewer.scroll = max_scroll;
+        } else if viewer.scroll > max_scroll {
+            viewer.scroll = max_scroll;
+        }
+        let visible: Vec<Line> = viewer.cached_lines.iter().skip(viewer.scroll).take(height).cloned().collect();
+        f.render_widget(Paragraph::new(visible), inner);
+    }
+
+    // ------------------------------------------------------------------ //
     // Barre latérale
     // ------------------------------------------------------------------ //
 
@@ -522,21 +737,67 @@ impl App {
             f.render_widget(block("Git", focused), area);
             return;
         };
-        let project = &self.projects[index];
         let mut b = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(if focused { Style::new().fg(ACCENT) } else { dim() });
         if self.busy > 0 || self.ai_busy {
             b = b.title(Line::from(Span::styled(" ⟳ ", Style::new().fg(Color::Yellow))).right_aligned());
         }
+        // Titre du cadre (« Git · ⎇ branche… »), inchangé quel que soit l'onglet.
+        let status_opt = self.projects[index].status.clone();
+        if let Some(st) = &status_opt {
+            let branch = st.branch.clone().unwrap_or_else(|| {
+                let sha: String = st.oid.as_deref().unwrap_or("").chars().take(7).collect();
+                i18n::trf("détachée {sha}", &[("sha", &sha)])
+            });
+            let mut title = vec![
+                Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled("· ⎇ ", Style::new().fg(ACCENT)),
+                Span::styled(branch, Style::new().add_modifier(Modifier::BOLD)),
+            ];
+            if st.upstream.is_some() {
+                if st.ahead > 0 || st.behind > 0 {
+                    title.push(Span::styled(format!(" ↓{} ↑{}", st.behind, st.ahead), Style::new().fg(Color::Yellow)));
+                }
+            } else if !st.remotes.is_empty() && st.branch.is_some() {
+                title.push(Span::styled(format!(" {}", i18n::tr("non publiée")), dim()));
+            }
+            title.push(Span::raw(" "));
+            b = b.title(Line::from(title));
+        } else {
+            b = b.title(Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD)));
+        }
         let inner = b.inner(area);
+        f.render_widget(b, area);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+
+        // Rangée d'onglets : toujours visible dès qu'un projet est ouvert.
+        let [tabs_area, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+        let (tabs_line, tab_hits) = git_tab_row(self.git_tab, tabs_area.width as usize);
+        f.render_widget(Paragraph::new(tabs_line), tabs_area);
+        for (tab, rx, rw) in tab_hits {
+            self.hit.git_tabs.push((tab, Rect::new(tabs_area.x + rx, tabs_area.y, rw, 1)));
+        }
+        if body.height == 0 {
+            return;
+        }
+
+        match self.git_tab {
+            GitTab::Files => self.render_files_tab(f, body, index, focused),
+            GitTab::Markdown => self.render_markdown_tab(f, body, index, focused),
+            GitTab::Changes => self.render_changes_tab(f, body, index, focused, status_opt),
+        }
+    }
+
+    fn render_changes_tab(&mut self, f: &mut Frame, inner: Rect, index: usize, focused: bool, status_opt: Option<crate::git::Status>) {
+        let project = &self.projects[index];
         if !project.discovered {
-            f.render_widget(b.title(Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD))), area);
             f.render_widget(Paragraph::new(Span::styled(i18n::tr("Lecture du dépôt…"), dim())), inner);
             return;
         }
         if project.repo.is_none() {
-            f.render_widget(b.title(Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD))), area);
             let text = vec![
                 Line::from(Span::styled(i18n::tr("Pas de dépôt git"), Style::new().add_modifier(Modifier::BOLD))),
                 Line::from(Span::styled(i18n::tr("i (dans cette zone) : initialiser"), dim())),
@@ -544,31 +805,10 @@ impl App {
             f.render_widget(Paragraph::new(text), inner);
             return;
         }
-        let Some(st) = project.status.clone() else {
-            f.render_widget(b.title(Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD))), area);
+        let Some(st) = status_opt else {
             f.render_widget(Paragraph::new(Span::styled(i18n::tr("Lecture du dépôt…"), dim())), inner);
             return;
         };
-        // Branche et synchro dans le titre.
-        let branch = st.branch.clone().unwrap_or_else(|| {
-            let sha: String = st.oid.as_deref().unwrap_or("").chars().take(7).collect();
-            i18n::trf("détachée {sha}", &[("sha", &sha)])
-        });
-        let mut title = vec![
-            Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD)),
-            Span::styled("· ⎇ ", Style::new().fg(ACCENT)),
-            Span::styled(branch, Style::new().add_modifier(Modifier::BOLD)),
-        ];
-        if st.upstream.is_some() {
-            if st.ahead > 0 || st.behind > 0 {
-                title.push(Span::styled(format!(" ↓{} ↑{}", st.behind, st.ahead), Style::new().fg(Color::Yellow)));
-            }
-        } else if !st.remotes.is_empty() && st.branch.is_some() {
-            title.push(Span::styled(format!(" {}", i18n::tr("non publiée")), dim()));
-        }
-        title.push(Span::raw(" "));
-        let b = b.title(Line::from(title));
-        f.render_widget(b, area);
 
         let width = inner.width as usize;
         let mut lines: Vec<Line> = Vec::new();
@@ -634,12 +874,7 @@ impl App {
                 Some(pos) => (&c.path[..pos], &c.path[pos + 1..]),
                 None => ("", c.path.as_str()),
             };
-            let code_style = match (c.group, c.code) {
-                (Group::Conflict, _) | (_, 'D') => Style::new().fg(Color::Red),
-                (_, 'A') | (_, 'U') => Style::new().fg(Color::Green),
-                (_, 'R') | (_, 'C') => Style::new().fg(Color::Blue),
-                _ => Style::new().fg(Color::Yellow),
-            };
+            let code_style = change_code_style(c.group, c.code);
             let name_style = if c.code == 'D' { Style::new().add_modifier(Modifier::CROSSED_OUT) } else { Style::new() };
             let selected = focused && i == self.sel_change;
             rows.push((
@@ -677,6 +912,123 @@ impl App {
                 logo::draw(f.buffer_mut(), Rect::new(inner.x, top, inner.width, inner.bottom() - top), Tone::Faded, false);
             }
         }
+    }
+
+    fn render_files_tab(&mut self, f: &mut Frame, inner: Rect, index: usize, focused: bool) {
+        let project = &self.projects[index];
+        let rows = project.tree_rows();
+        let height = inner.height as usize;
+        let width = inner.width as usize;
+        if rows.is_empty() || height == 0 {
+            return;
+        }
+        let (file_status, dirty_dirs) = (&project.file_status, &project.dirty_dirs);
+        let sel = self.sel_file.min(rows.len().saturating_sub(1));
+        if sel < self.file_offset {
+            self.file_offset = sel;
+        } else if sel >= self.file_offset + height {
+            self.file_offset = (sel + 1).saturating_sub(height);
+        }
+        self.file_offset = self.file_offset.min(rows.len().saturating_sub(height));
+
+        let mut lines = Vec::new();
+        for (i, row) in rows.iter().enumerate().skip(self.file_offset).take(height) {
+            let indent = "  ".repeat(row.depth);
+            let selected = focused && i == sel;
+            let line = match &row.kind {
+                TreeRowKind::Loading => list_line(vec![Span::raw(indent), Span::styled(i18n::tr("Chargement…"), dim())], vec![], width, selected),
+                TreeRowKind::Unreadable => {
+                    list_line(vec![Span::raw(indent), Span::styled(i18n::tr("Dossier illisible"), dim())], vec![], width, selected)
+                }
+                TreeRowKind::Truncated(n) => {
+                    let msg = i18n::trf("… et {n} autres", &[("n", &n.to_string())]);
+                    list_line(vec![Span::raw(indent), Span::styled(msg, dim())], vec![], width, selected)
+                }
+                TreeRowKind::Entry(entry) => {
+                    let ignored = files::is_ignored(&entry.rel_path, &project.ignored);
+                    let mut left = vec![Span::raw(indent)];
+                    let mut right = Vec::new();
+                    if entry.is_dir {
+                        if entry.can_expand() {
+                            let expanded = project.expanded_dirs.contains(&entry.rel_path);
+                            let icon = if expanded { "▾ " } else { "▸ " };
+                            left.push(Span::styled(icon, if ignored { dim() } else { Style::new().fg(ACCENT) }));
+                            let name_style = if ignored { dim() } else { Style::new().add_modifier(Modifier::BOLD) };
+                            left.push(Span::styled(entry.name.clone(), name_style));
+                            if dirty_dirs.contains(&entry.rel_path) {
+                                right.push(Span::styled("•", dim()));
+                            }
+                        } else {
+                            // Lien symbolique vers un dossier : non dépliable, marqué ↗.
+                            left.push(Span::raw("  "));
+                            let name_style = if ignored { dim() } else { Style::new() };
+                            left.push(Span::styled(format!("{} ↗", entry.name), name_style));
+                        }
+                    } else {
+                        left.push(Span::raw("  "));
+                        let name_style = if ignored { dim() } else { Style::new() };
+                        left.push(Span::styled(entry.name.clone(), name_style));
+                        if let Some((code, group)) = file_status.get(&entry.rel_path) {
+                            right.push(Span::styled(
+                                code.to_string(),
+                                change_code_style(*group, *code).add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                    }
+                    list_line(left, right, width, selected)
+                }
+            };
+            lines.push(line);
+            self.hit.files_rows.push((i, Rect::new(inner.x, inner.y + (i - self.file_offset) as u16, inner.width, 1)));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    fn render_markdown_tab(&mut self, f: &mut Frame, inner: Rect, index: usize, focused: bool) {
+        let project = &self.projects[index];
+        let height = inner.height as usize;
+        let width = inner.width as usize;
+        if height == 0 {
+            return;
+        }
+        if !project.md_loaded {
+            f.render_widget(Paragraph::new(Span::styled(i18n::tr("Chargement…"), dim())), inner);
+            return;
+        }
+        if project.md_files.is_empty() {
+            f.render_widget(Paragraph::new(Span::styled(i18n::tr("Aucun fichier Markdown"), dim())), inner);
+            return;
+        }
+        let items = &project.md_files;
+        let sel = self.sel_md.min(items.len().saturating_sub(1));
+        if sel < self.md_offset {
+            self.md_offset = sel;
+        } else if sel >= self.md_offset + height {
+            self.md_offset = (sel + 1).saturating_sub(height);
+        }
+        self.md_offset = self.md_offset.min(items.len().saturating_sub(height));
+
+        let now = util::now_secs();
+        let mut lines = Vec::new();
+        for (i, md) in items.iter().enumerate().skip(self.md_offset).take(height) {
+            let fresh = now.saturating_sub(md.mtime) < files::FRESH_SECS;
+            let mut left = Vec::new();
+            if fresh {
+                left.push(Span::styled("● ", Style::new().fg(Color::Green)));
+            } else {
+                left.push(Span::raw("  "));
+            }
+            left.push(Span::raw(md.name.clone()));
+            if !md.dir.is_empty() {
+                left.push(Span::raw(" "));
+                left.push(Span::styled(md.dir.clone(), dim()));
+            }
+            let right = vec![Span::styled(util::relative_short(md.mtime), dim())];
+            let selected = focused && i == sel;
+            lines.push(list_line(left, right, width, selected));
+            self.hit.md_rows.push((i, Rect::new(inner.x, inner.y + (i - self.md_offset) as u16, inner.width, 1)));
+        }
+        f.render_widget(Paragraph::new(lines), inner);
     }
 
     fn render_graph(&mut self, f: &mut Frame, area: Rect) {
@@ -742,25 +1094,7 @@ impl App {
         let active_tab = self.project().and_then(|p| p.tabs.get(p.active_tab));
         let in_doc = matches!(active_tab, Some(Tab::Doc { .. }));
         let in_agent = matches!(active_tab, Some(Tab::Agent { .. }));
-        let (badge, color, hints) = if self.focus == Focus::Sidebar {
-            let hints = match self.section {
-                Section::Projects => i18n::tr("⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Ctrl+Espace commandes"),
-                Section::Agents => i18n::tr("⏎ ouvrir · Tab section · Échap terminal · Alt+Maj+A historique · Ctrl+Espace commandes"),
-                Section::Changes => i18n::tr("⏎ diff · espace indexer · x annuler · a tout indexer · c message · p push · b branches · Échap terminal"),
-                Section::Graph => i18n::tr("⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Ctrl+Espace commandes"),
-            };
-            (" GIT ", Color::Magenta, hints)
-        } else if in_doc {
-            (" DIFF ", Color::Blue, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
-        } else if in_agent {
-            (" AGENT ", ACCENT, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
-        } else {
-            (
-                " TERMINAL ",
-                Color::Green,
-                i18n::tr("Ctrl+Espace commandes · Alt+Maj+D/E diviser · Alt+Maj+T onglet · Alt+Maj+←↑↓→ panneau · Alt+Maj+G git · Alt+Maj+H aide"),
-            )
-        };
+        let (badge, color, hints) = status_badge_and_hints(self.focus, self.section, self.git_tab, in_doc, in_agent);
         let mut spans = vec![Span::styled(badge, Style::new().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD)), Span::raw(" ")];
         let toast = self.toast.clone();
         let right = match &toast {
@@ -1030,6 +1364,40 @@ fn render_input(f: &mut Frame, input: &TextInput, area: Rect, show_cursor: bool)
     }
 }
 
+fn status_badge_and_hints(focus: Focus, section: Section, git_tab: GitTab, in_doc: bool, in_agent: bool) -> (&'static str, Color, &'static str) {
+    if focus == Focus::Viewer {
+        return (
+            i18n::tr(" APERÇU "),
+            ACCENT,
+            i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Alt+Maj+← : terminal · Ctrl+Espace : commandes"),
+        );
+    }
+    if focus == Focus::Sidebar {
+        let hints = match section {
+            Section::Projects => i18n::tr("⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Ctrl+Espace commandes"),
+            Section::Agents => i18n::tr("⏎ ouvrir · Tab section · Échap terminal · Alt+Maj+A historique · Ctrl+Espace commandes"),
+            Section::Changes => match git_tab {
+                GitTab::Changes => i18n::tr("⏎ diff · espace indexer · x annuler · a tout indexer · c message · p push · b branches · Échap terminal"),
+                GitTab::Files => i18n::tr("⏎ ouvrir/déplier · ←→ replier/déplier · t onglet · r actualiser · Échap terminal"),
+                GitTab::Markdown => i18n::tr("⏎ ouvrir · t onglet · r actualiser · Tab section · Échap terminal"),
+            },
+            Section::Graph => i18n::tr("⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Ctrl+Espace commandes"),
+        };
+        return (" GIT ", Color::Magenta, hints);
+    }
+    if in_doc {
+        (" DIFF ", Color::Blue, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
+    } else if in_agent {
+        (" AGENT ", ACCENT, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
+    } else {
+        (
+            " TERMINAL ",
+            Color::Green,
+            i18n::tr("Ctrl+Espace commandes · Alt+Maj+D/E diviser · Alt+Maj+T onglet · Alt+Maj+←↑↓→ panneau · Alt+Maj+G git · Alt+Maj+H aide"),
+        )
+    }
+}
+
 fn palette_footer() -> String {
     format!(" {} ", i18n::tr("↑↓ choisir · Entrée exécuter · Échap fermer"))
 }
@@ -1096,11 +1464,13 @@ fn help_lines() -> Vec<Line<'static>> {
         key(i18n::tr("Alt+Maj+O"), i18n::tr("ajouter un projet (dossier)")),
         key(i18n::tr("Alt+Maj+A"), i18n::tr("carré des agents (ou historique)")),
         key(i18n::tr("Alt+Maj+G · Alt+Maj+C"), i18n::tr("panneau git · message de commit")),
+        key(i18n::tr("Alt+Maj+F"), i18n::tr("fichiers du projet (arborescence)")),
         key(i18n::tr("Alt+Maj+B · Alt+Maj+R"), i18n::tr("barre latérale · actualiser git")),
         key(i18n::tr("Alt+Maj+H · Alt+Maj+Q"), i18n::tr("cette aide · quitter")),
         Row::Blank,
         head(i18n::tr("Panneau git (Alt+Maj+G, Échap pour revenir au terminal)")),
         key("Tab · ↑ ↓", i18n::tr("section suivante · se déplacer")),
+        key("t · T · ← →", i18n::tr("onglets Modifs/Fichiers/Markdown · replier/déplier")),
         key(i18n::tr("Entrée"), i18n::tr("ouvrir le projet / le diff du fichier / le commit")),
         key(i18n::tr("espace (ou s) · u"), i18n::tr("indexer ou retirer de l'index · retirer")),
         key("x · X", i18n::tr("annuler les modifications du fichier · de tous")),
@@ -1112,7 +1482,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Row::Blank,
         head(i18n::tr("Souris")),
         key(i18n::tr("clic"), i18n::tr("projet, fichier (diff), commit, onglet, panneau, boutons ◫ ⊟ ☰")),
-        key(i18n::tr("glisser une bordure"), i18n::tr("redimensionner : barre latérale, graphe, panneaux")),
+        key(i18n::tr("glisser une bordure"), i18n::tr("redimensionner : barre latérale, graphe, panneaux, aperçu")),
         key(i18n::tr("glisser (terminal)"), i18n::tr("sélectionner et copier · Maj+glisser : sélection native")),
     ];
     // Colonne des touches assez large pour la langue active (« Shift » est plus long que
@@ -1256,6 +1626,79 @@ mod tests {
                 assert_eq!(bh.len(), 2);
                 for line in bh {
                     assert!(line.width() <= br_inner_w, "{lang:?} aide branches trop large ({} > {br_inner_w}) : {line:?}", line.width());
+                }
+
+                // Indications de la barre d'état pour l'aperçu et les nouveaux onglets (tiennent dans 120 cols).
+                for (focus, tab) in [
+                    (Focus::Viewer, GitTab::Changes),
+                    (Focus::Sidebar, GitTab::Files),
+                    (Focus::Sidebar, GitTab::Markdown),
+                ] {
+                    let (badge, _, hints) = status_badge_and_hints(focus, Section::Changes, tab, false, false);
+                    let total = badge.width() + 1 + hints.width();
+                    assert!(total <= 110, "{lang:?} barre d'état trop large ({total} > 110) : {badge}{hints}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn split_main_viewer_layout() {
+        let area = Rect::new(40, 0, 100, 30);
+        // Sans aperçu : toute la place va à la zone principale.
+        let (m, b, v) = split_main_viewer(area, false, None);
+        assert_eq!(m, Some(area));
+        assert!(b.is_none() && v.is_none());
+
+        // Par défaut : 45 % pour l'aperçu, 1 bordure, reste pour la zone principale.
+        let (m, b, v) = split_main_viewer(area, true, None);
+        let (m, b, v) = (m.unwrap(), b.unwrap(), v.unwrap());
+        assert_eq!(v.width, 45);
+        assert_eq!(b.width, 1);
+        assert_eq!(m.width, 54);
+        assert_eq!(m.x + m.width, b.x);
+        assert_eq!(b.x + b.width, v.x);
+        assert_eq!(v.right(), area.right());
+
+        // Largeur demandée bornée par les minimums (30 / 30).
+        let (m, _, v) = split_main_viewer(area, true, Some(10));
+        assert_eq!(v.unwrap().width, 30);
+        assert_eq!(m.unwrap().width, 69);
+        let (m, _, v) = split_main_viewer(area, true, Some(95));
+        assert_eq!(v.unwrap().width, 69);
+        assert_eq!(m.unwrap().width, 30);
+
+        // Exactement 61 colonnes : 30 + 1 + 30.
+        let exact = Rect::new(0, 0, 61, 20);
+        let (m, b, v) = split_main_viewer(exact, true, None);
+        assert_eq!(m.unwrap().width, 30);
+        assert_eq!(b.unwrap().width, 1);
+        assert_eq!(v.unwrap().width, 30);
+
+        // Moins de 61 colonnes : l'aperçu occupe toute la zone.
+        let tight = Rect::new(0, 0, 60, 20);
+        let (m, b, v) = split_main_viewer(tight, true, None);
+        assert!(m.is_none() && b.is_none());
+        assert_eq!(v, Some(tight));
+    }
+
+    #[test]
+    fn git_tab_row_fits_from_22_to_60_in_both_languages() {
+        for lang in [i18n::Lang::Fr, i18n::Lang::En] {
+            i18n::with_lang(lang, || {
+                for w in 22..=60 {
+                    for tab in [GitTab::Changes, GitTab::Files, GitTab::Markdown] {
+                        let (line, hits) = git_tab_row(tab, w);
+                        assert!(
+                            line.width() <= w,
+                            "{lang:?} onglets W={w} trop large ({} > {w}) : {line:?}",
+                            line.width()
+                        );
+                        assert!(!hits.is_empty());
+                        for (_, rx, rw) in hits {
+                            assert!((rx + rw) as usize <= w);
+                        }
+                    }
                 }
             });
         }

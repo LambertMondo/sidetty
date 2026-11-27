@@ -104,6 +104,18 @@ Il existe en deux versions qui ont les mêmes fonctions :
 - Rafraîchissement automatique : surveillance de `.git`, activité des terminaux et
   sondage léger. Git ne tourne jamais dans le fil de l'interface, qui ne gèle pas.
 
+**Fichiers et aperçu Markdown**
+- Trois onglets sur la carte Git : **Modifications**, **Fichiers** (arborescence
+  du projet chargée à la demande, avec les fichiers ignorés par git en grisé et
+  les lettres d'état git) et **Markdown** (liste à plat des documents Markdown du
+  projet, les plus récemment modifiés en premier, avec une pastille verte pour
+  les fichiers modifiés depuis moins de 5 min — pratique pour suivre les fichiers
+  écrits par les agents).
+- Un clic (ou Entrée) sur un fichier ouvre une **colonne d'aperçu** à droite des
+  terminaux (rendu Markdown CommonMark/GFM ou texte brut), qui se recharge toute
+  seule dès que le fichier change sur le disque en gardant ta position de
+  défilement. Redimensionnable à la souris, **Alt+Maj+F** ouvre l'arborescence.
+
 **Partout**
 - **Palette de commandes** (Ctrl+Espace) : toutes les actions, avec recherche et
   raccourci affiché.
@@ -164,6 +176,7 @@ sidetty agent --name "Relecture" -- <cmd>    # lance un agent suivi (ou sidetty-
 | Ajouter un projet | Alt+Maj+O |
 | Carré des agents (ou historique) | Alt+Maj+A |
 | Panneau git / message de commit | Alt+Maj+G / Alt+Maj+C |
+| Fichiers du projet (arborescence) | Alt+Maj+F |
 | Barre latérale / actualiser git | Alt+Maj+B / Alt+Maj+R |
 | Aide / quitter | Alt+Maj+H / Alt+Maj+Q |
 
@@ -177,7 +190,8 @@ Dans le panneau git (Alt+Maj+G, Échap pour revenir au terminal) :
 
 | Touche | Action |
 |---|---|
-| Tab · ↑ ↓ · Entrée | section suivante · se déplacer · ouvrir (projet, diff, commit) |
+| Tab · ↑ ↓ · Entrée | section suivante · se déplacer · ouvrir (projet, diff, fichier, commit) |
+| t · T · ← → | changer d'onglet (Modifs / Fichiers / Markdown) · replier / déplier un dossier |
 | Espace (ou s) · u | indexer ou retirer de l'index · retirer |
 | x · X | annuler les modifications du fichier · de tous (avec confirmation) |
 | a · A | tout indexer · tout retirer de l'index |

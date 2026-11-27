@@ -1,0 +1,122 @@
+[
+  {
+    "type": "list",
+    "ordered": false,
+    "tight": true,
+    "items": [
+      {
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Alpha"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Beta"
+              }
+            ]
+          },
+          {
+            "type": "list",
+            "ordered": false,
+            "tight": true,
+            "items": [
+              {
+                "blocks": [
+                  {
+                    "type": "paragraph",
+                    "inlines": [
+                      {
+                        "text": "Sous-élément un"
+                      }
+                    ]
+                  },
+                  {
+                    "type": "list",
+                    "ordered": false,
+                    "tight": true,
+                    "items": [
+                      {
+                        "blocks": [
+                          {
+                            "type": "paragraph",
+                            "inlines": [
+                              {
+                                "text": "Troisième niveau"
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Gamma"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "type": "list",
+    "ordered": false,
+    "tight": false,
+    "items": [
+      {
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Aérée un"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Aérée deux"
+              }
+            ]
+          },
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Deuxième paragraphe de l'élément."
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]

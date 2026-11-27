@@ -10,6 +10,7 @@ from .agents_panel import AgentsPanel
 from .git_panel import GitPanel
 from .gitrepo import Repo
 from .i18n import tr
+from .md_view import PreviewPanel
 from .project_view import ProjectView
 from . import themes as theme_store
 from .logo import LogoArea
@@ -36,6 +37,8 @@ class Project:
         self.agents = []
         self.last_active_agent = None
         self.active_agents = 0
+        self.viewer_path = None
+        self.viewer_scroll = 0.0
 
 
 class AgentsController:
@@ -320,11 +323,22 @@ class SidettyWindow(Adw.ApplicationWindow):
         for widget in (tagline, hint, button):
             welcome.append(widget)
         self.main_stack = Gtk.Stack(hexpand=True, vexpand=True)
+        self.main_stack.set_size_request(240, -1)
         self.main_stack.add_named(welcome, "__welcome__")
+
+        self.preview_panel = PreviewPanel(self)
+        self._viewer_width = self.state.get("viewer_width")
+        self.workspace_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, vexpand=True)
+        self.workspace_paned.set_start_child(self.main_stack)
+        self.workspace_paned.set_end_child(self.preview_panel)
+        self.workspace_paned.set_resize_start_child(True)
+        self.workspace_paned.set_resize_end_child(False)
+        self.workspace_paned.set_shrink_start_child(False)
+        self.workspace_paned.set_shrink_end_child(False)
 
         self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
         self.paned.set_start_child(self.sidebar)
-        self.paned.set_end_child(self.main_stack)
+        self.paned.set_end_child(self.workspace_paned)
         self.paned.set_resize_start_child(False)
         self.paned.set_shrink_start_child(False)
         self.paned.set_shrink_end_child(False)
@@ -348,7 +362,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("open-folder", self._open_folder),
             ("toggle-sidebar", lambda: self.sidebar_button.set_active(not self.sidebar_button.get_active())),
             ("focus-commit", self._focus_commit),
-            ("refresh-git", lambda: self.git_ctl.request(self.active, 0)),
+            ("refresh-git", self._refresh_all),
             ("zoom-in", lambda: self._zoom(1)),
             ("zoom-out", lambda: self._zoom(-1)),
             ("zoom-reset", lambda: self._zoom(0)),
@@ -368,6 +382,10 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("prev-tab", lambda: self._with_view(lambda v: v.tab_view.select_previous_page())),
             ("agents", self._focus_agents),
             ("git-panel", self._focus_git_panel),
+            ("git-changes", lambda: self._focus_git_tab("changes")),
+            ("files-tree", lambda: self._focus_git_tab("files")),
+            ("files-markdown", lambda: self._focus_git_tab("markdown")),
+            ("close-viewer", self._close_preview),
             ("sidebar-wider", lambda: self._adjust_sidebar(40)),
             ("sidebar-narrower", lambda: self._adjust_sidebar(-40)),
             ("graph-bigger", lambda: self.git_panel.adjust_graph(60)),
@@ -419,6 +437,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.projects_panel.select(project)
         self.agents_panel.update(project)
         self.git_panel.set_project(project)
+        self.preview_panel.set_project(project)
         self._update_title()
         self.git_ctl.watch(project)
         self.git_ctl.request(project, 0)
@@ -446,6 +465,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                     self.main_stack.set_visible_child_name("__welcome__")
                     self.agents_panel.update(None)
                     self.git_panel.set_project(None)
+                    self.preview_panel.set_project(None)
                     self._update_title()
             self.save_state()
 
@@ -599,10 +619,54 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.git_panel.focus_message()
 
     def _focus_direction(self, dx, dy):
+        if self.preview_panel.get_visible() and self.preview_panel.has_preview_focus():
+            if dx < 0:
+                view = self.current_view()
+                if view is not None:
+                    view.focus_current()
+            return
         view = self.current_view()
         tab = view.current_tab() if view else None
-        if tab is not None:
-            tab.focus_direction(dx, dy)
+        moved = tab.focus_direction(dx, dy) if tab is not None else False
+        if not moved and dx > 0 and self.preview_panel.get_visible():
+            self.preview_panel.focus_view()
+
+    def open_preview(self, rel_path):
+        self.preview_panel.open_file(rel_path)
+
+    def _close_preview(self):
+        if self.preview_panel.get_visible():
+            self.preview_panel.close_preview()
+
+    def on_preview_shown(self):
+        def apply_pos():
+            total = self.workspace_paned.get_width()
+            if total <= 0:
+                return False
+            desired = int(self._viewer_width) if self._viewer_width else int(total * 0.45)
+            desired = max(240, min(desired, max(240, total - 240)))
+            self.workspace_paned.set_position(max(240, total - desired))
+            return False
+
+        GLib.idle_add(apply_pos)
+
+    def on_preview_closed(self):
+        total = self.workspace_paned.get_width()
+        pos = self.workspace_paned.get_position()
+        if total > 0 and 0 < pos < total:
+            self._viewer_width = max(240, total - pos)
+        view = self.current_view()
+        if view is not None:
+            GLib.idle_add(view.focus_current)
+
+    def _refresh_all(self):
+        self.git_ctl.request(self.active, 0)
+        self.git_panel.refresh_active_tab()
+
+    def _focus_git_tab(self, tab_name):
+        if not self.sidebar_button.get_active():
+            self.sidebar_button.set_active(True)
+        self.git_panel.set_tab(tab_name, focus=True)
 
     def _open_folder(self):
         if self.active is not None:
@@ -645,6 +709,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             for terminal in view.terminals():
                 terminal.apply_theme(colors)
         self.git_panel.graph.list.queue_draw()
+        self.preview_panel.apply_theme(self.is_dark())
 
     def _focus_git_panel(self):
         if not self.sidebar_button.get_active():
@@ -685,6 +750,13 @@ class SidettyWindow(Adw.ApplicationWindow):
             entries.append((tr("Agents : instructions pour les IA"), "", self.show_agent_instructions))
         entries += [
             (tr("Git : aller au panneau git"), tr("Alt+Maj+G"), act("win.git-panel")),
+            (tr("Git : vue des modifications"), "", act("win.git-changes")),
+            (tr("Fichiers : arborescence du projet"), tr("Alt+Maj+F"), act("win.files-tree")),
+            (tr("Fichiers : documents Markdown"), "", act("win.files-markdown")),
+        ]
+        if self.preview_panel.get_visible():
+            entries.append((tr("Aperçu : fermer"), "", act("win.close-viewer")))
+        entries += [
             (tr("Git : écrire le message de commit"), tr("Alt+Maj+C"), act("win.focus-commit")),
             (tr("Git : commit"), "", git("commit")),
             (tr("Git : commit et push"), "", git("commit-push")),
@@ -909,6 +981,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 (tr("Ajouter un projet"), "<Alt><Shift>o"),
                 (tr("Carré des agents (ou historique)"), "<Alt><Shift>a"),
                 (tr("Panneau git / message de commit"), "<Alt><Shift>g <Alt><Shift>c"),
+                (tr("Fichiers du projet (arborescence)"), "<Alt><Shift>f"),
                 (tr("Barre latérale / actualiser git"), "<Alt><Shift>b <Alt><Shift>r"),
                 (tr("Aide / quitter"), "<Alt><Shift>h <Alt><Shift>q"),
             ],
@@ -955,6 +1028,13 @@ class SidettyWindow(Adw.ApplicationWindow):
             st.set("sidebar_width", self.paned.get_position())
         if self.git_panel.vpaned.get_position() > 0:
             st.set("graph_split", self.git_panel.vpaned.get_position())
+        if self.preview_panel.get_visible():
+            total = self.workspace_paned.get_width()
+            pos = self.workspace_paned.get_position()
+            if total > 0 and 0 < pos < total:
+                self._viewer_width = max(240, total - pos)
+        if self._viewer_width:
+            st.set("viewer_width", int(self._viewer_width))
         st.save()
 
     def _on_close_request(self, *_args):

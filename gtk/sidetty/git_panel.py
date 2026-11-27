@@ -7,6 +7,7 @@ import subprocess
 
 from gi.repository import Adw, Gdk, Gio, Gtk, Pango
 
+from .files_panel import FilesTreeView, MarkdownListView
 from .gitrepo import GitError
 from .graph_view import GraphView
 from .i18n import N_, commit_prompt, tr, tr_n
@@ -309,39 +310,51 @@ class GitPanel(Gtk.Box):
         self.collapsed = {}
         self._changes_sig = None
         self._busy = 0
+        self._active_tab = "changes"
+        self._updating_tabs = False
 
         self._install_actions()
 
-        self.stack = Gtk.Stack(vexpand=True)
-        self.stack.add_named(self._build_placeholder(), "none")
-        self.stack.add_named(self._build_loading(), "loading")
-        self.stack.add_named(self._build_norepo(), "norepo")
-        self.stack.add_named(self._build_repo(), "repo")
-        self.append(self.stack)
+        self.root_stack = Gtk.Stack(vexpand=True)
+        self.root_stack.add_named(self._build_placeholder(), "none")
+        self.root_stack.add_named(self._build_active(), "active")
+        self.append(self.root_stack)
 
     # -- construction ------------------------------------------------------ #
 
     def _install_actions(self):
         group = Gio.SimpleActionGroup()
-        for name, callback in (
-            ("commit", lambda: self.commit()),
-            ("commit-push", lambda: self.commit(push=True)),
-            ("commit-amend", lambda: self.commit(amend=True)),
-            ("fetch", lambda: self.network(N_("Fetch"), "fetch")),
-            ("pull", lambda: self.network(N_("Pull"), "pull")),
-            ("push", lambda: self.network(N_("Push"), "push")),
-            ("sync", lambda: self.network(N_("Synchronisation"), "sync")),
-            ("stash", lambda: self.run_git(tr("Remise"), self.project.repo.stash, success=tr("Modifications remisées (stash)"))),
-            ("stash-pop", lambda: self.run_git(tr("Application de la remise"), self.project.repo.stash_pop, success=tr("Remise appliquée"))),
-            ("refresh", lambda: self.window.git_ctl.request(self.project, 0)),
-            ("stage-all", lambda: self.stage_all()),
-            ("unstage-all", lambda: self.unstage_all()),
+        for name, callback, needs_repo in (
+            ("commit", lambda: self.commit(), True),
+            ("commit-push", lambda: self.commit(push=True), True),
+            ("commit-amend", lambda: self.commit(amend=True), True),
+            ("fetch", lambda: self.network(N_("Fetch"), "fetch"), True),
+            ("pull", lambda: self.network(N_("Pull"), "pull"), True),
+            ("push", lambda: self.network(N_("Push"), "push"), True),
+            ("sync", lambda: self.network(N_("Synchronisation"), "sync"), True),
+            ("stash", lambda: self.run_git(tr("Remise"), self.project.repo.stash, success=tr("Modifications remisées (stash)")), True),
+            ("stash-pop", lambda: self.run_git(tr("Application de la remise"), self.project.repo.stash_pop, success=tr("Remise appliquée")), True),
+            ("refresh", self._refresh_all, False),
+            ("stage-all", lambda: self.stage_all(), True),
+            ("unstage-all", lambda: self.unstage_all(), True),
         ):
             action = Gio.SimpleAction.new(name, None)
-            action.connect("activate", lambda _a, _p, cb=callback: self.project and cb())
+
+            def on_activate(_a, _p, cb=callback, req=needs_repo):
+                if self.project is None:
+                    return
+                if req and not self.project.repo.is_repo:
+                    return
+                cb()
+
+            action.connect("activate", on_activate)
             group.add_action(action)
         self.actions = group
         self.insert_action_group("git", group)
+
+    def _refresh_all(self):
+        self.window.git_ctl.request(self.project, 0)
+        self.refresh_active_tab()
 
     def _build_placeholder(self):
         label = Gtk.Label(label=tr("Aucun projet ouvert"), vexpand=True)
@@ -366,8 +379,8 @@ class GitPanel(Gtk.Box):
             box.append(widget)
         return box
 
-    def _build_repo(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    def _build_active(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
 
         header = Gtk.Box(spacing=2)
         header.add_css_class("section-header")
@@ -397,6 +410,56 @@ class GitPanel(Gtk.Box):
         for widget in (title, self.spinner, refresh, more):
             header.append(widget)
         box.append(header)
+
+        # Rangée d'onglets : Modifications · Fichiers · Markdown (largeurs égales, toujours visible).
+        tab_bar = Gtk.Box(homogeneous=True)
+        tab_bar.add_css_class("linked")
+        tab_bar.add_css_class("git-tabs")
+        self.tab_buttons = {}
+        first_btn = None
+        for key, label in (
+            ("changes", tr("Modifications")),
+            ("files", tr("Fichiers")),
+            ("markdown", "Markdown"),
+        ):
+            btn = Gtk.ToggleButton(label=label)
+            if first_btn is None:
+                first_btn = btn
+                btn.set_active(True)
+            else:
+                btn.set_group(first_btn)
+            btn.connect("toggled", self._on_tab_toggled, key)
+            tab_bar.append(btn)
+            self.tab_buttons[key] = btn
+        box.append(tab_bar)
+
+        # Contenu de l'onglet Modifications (lecture / pas de dépôt / dépôt).
+        self.stack = Gtk.Stack(vexpand=True)
+        self.stack.add_named(self._build_loading(), "loading")
+        self.stack.add_named(self._build_norepo(), "norepo")
+        self.stack.add_named(self._build_repo(), "repo")
+
+        self.files_view = FilesTreeView(self.window)
+        self.md_view = MarkdownListView(self.window)
+
+        self.tab_stack = Gtk.Stack(vexpand=True)
+        self.tab_stack.add_named(self.stack, "changes")
+        self.tab_stack.add_named(self.files_view, "files")
+        self.tab_stack.add_named(self.md_view, "markdown")
+
+        # Onglet actif | graphe des commits en bas (reste affiché quel que soit l'onglet).
+        self.graph = GraphView(self.window)
+        self.vpaned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
+        self.vpaned.set_start_child(self.tab_stack)
+        self.vpaned.set_end_child(self.graph)
+        self.vpaned.set_shrink_start_child(False)
+        self.vpaned.set_shrink_end_child(False)
+        self.vpaned.set_position(int(self.window.state.get("graph_split", 230)))
+        box.append(self.vpaned)
+        return box
+
+    def _build_repo(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
 
         # Branche + synchronisation
         bar = Gtk.Box(spacing=6, margin_start=8, margin_end=8, margin_bottom=6)
@@ -473,20 +536,47 @@ class GitPanel(Gtk.Box):
         commit_area.append(self.commit_button)
         box.append(commit_area)
 
-        # Modifications | graphe
+        # Liste des modifications
         self.changes_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_bottom=8)
         changes_scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
         changes_scroller.set_child(self.changes_box)
-        self.graph = GraphView(self.window)
-        self.vpaned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
-        self.vpaned.set_start_child(changes_scroller)
-        self.vpaned.set_end_child(self.graph)
-        self.vpaned.set_shrink_start_child(False)
-        self.vpaned.set_shrink_end_child(False)
-        self.vpaned.set_position(int(self.window.state.get("graph_split", 230)))
         box.append(Gtk.Separator())
-        box.append(self.vpaned)
+        box.append(changes_scroller)
         return box
+
+    # -- onglets ----------------------------------------------------------- #
+
+    def _on_tab_toggled(self, button, key):
+        if self._updating_tabs or not button.get_active():
+            return
+        self._apply_tab(key)
+
+    def _apply_tab(self, key):
+        self._active_tab = key
+        self.tab_stack.set_visible_child_name(key)
+        self.files_view.set_tab_visible(key == "files")
+        self.md_view.set_tab_visible(key == "markdown")
+
+    def set_tab(self, key, focus=False):
+        btn = self.tab_buttons.get(key)
+        if btn is not None and not btn.get_active():
+            self._updating_tabs = True
+            btn.set_active(True)
+            self._updating_tabs = False
+        self._apply_tab(key)
+        if focus:
+            if key == "changes":
+                self.focus_changes()
+            elif key == "files":
+                self.files_view.focus_view()
+            elif key == "markdown":
+                self.md_view.focus_view()
+
+    def refresh_active_tab(self):
+        if self._active_tab == "files":
+            self.files_view.refresh()
+        elif self._active_tab == "markdown":
+            self.md_view.refresh()
 
     # -- liaison au projet ------------------------------------------------- #
 
@@ -497,11 +587,16 @@ class GitPanel(Gtk.Box):
         self._changes_sig = None
         self.message.get_buffer().set_text(project.draft if project else "")
         if project is None:
-            self.stack.set_visible_child_name("none")
+            self.root_stack.set_visible_child_name("none")
+            self.files_view.set_project(None)
+            self.md_view.set_project(None)
+            self.graph.set_project(None)
             return
+        self.root_stack.set_visible_child_name("active")
+        self.files_view.set_project(project)
+        self.md_view.set_project(project)
+        self.graph.set_project(project)
         self.update_status()
-        if project.repo.is_repo:
-            self.graph.set_project(project)
 
     def update_status(self):
         project = self.project
@@ -565,6 +660,7 @@ class GitPanel(Gtk.Box):
         if sig != self._changes_sig:
             self._changes_sig = sig
             self._rebuild_changes(st)
+        self.files_view.update_git_status()
         self.graph.reload()
 
     def _rebuild_changes(self, st):
@@ -610,6 +706,7 @@ class GitPanel(Gtk.Box):
         return False
 
     def focus_message(self):
+        self.set_tab("changes")
         if self.stack.get_visible_child_name() == "repo":
             self.message.grab_focus()
 
@@ -617,11 +714,18 @@ class GitPanel(Gtk.Box):
         return self._has_ai
 
     def open_branches(self):
+        self.set_tab("changes")
         if self.stack.get_visible_child_name() == "repo":
             self.branch_button.popup()
 
     def focus_changes(self):
-        """Met le focus sur le premier fichier modifié (ou sur le message s'il n'y en a pas)."""
+        """Met le focus sur la vue active (modifications, arborescence ou Markdown)."""
+        if self._active_tab == "files":
+            self.files_view.focus_view()
+            return
+        if self._active_tab == "markdown":
+            self.md_view.focus_view()
+            return
         if self.stack.get_visible_child_name() != "repo":
             return
         section = self.changes_box.get_first_child()

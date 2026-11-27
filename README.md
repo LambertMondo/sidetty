@@ -102,6 +102,17 @@ It comes in two flavours with the same features:
 - Refreshes on its own: watches `.git`, terminal activity and a light poll. Git
   never runs on the UI thread, so the interface never freezes.
 
+**Files & Markdown preview**
+- Three tabs on the Git card: **Changes**, **Files** (lazy-loaded project tree
+  with git-ignored files dimmed and git status badges) and **Markdown** (flat
+  list of the project's Markdown documents, most recently modified first, with a
+  green dot for files edited in the last 5 minutes — handy to follow files
+  written by agents).
+- Clicking (or pressing Enter on) a file opens a **preview column** to the right
+  of the terminals (rendered CommonMark/GFM Markdown or plain text) that reloads
+  automatically whenever the file changes on disk while preserving your scroll
+  position. Resizable with the mouse; **Alt+Shift+F** jumps to the file tree.
+
 **Everywhere**
 - **Command palette** (Ctrl+Space): every action, searchable, with its shortcut.
 - **Same shortcuts in both flavours**: Alt+Shift+letter.
@@ -161,6 +172,7 @@ sidetty agent --name "Review" -- <cmd>       # wrap a background agent (or sidet
 | Add a project | Alt+Shift+O |
 | Agents panel (or history) | Alt+Shift+A |
 | Git panel / commit message | Alt+Shift+G / Alt+Shift+C |
+| Project files (tree) | Alt+Shift+F |
 | Sidebar / refresh git | Alt+Shift+B / Alt+Shift+R |
 | Help / quit | Alt+Shift+H / Alt+Shift+Q |
 
@@ -173,7 +185,8 @@ In the git panel (Alt+Shift+G, Esc to go back to the terminal):
 
 | Key | Action |
 |---|---|
-| Tab · ↑ ↓ · Enter | next section · move · open (project, diff, commit) |
+| Tab · ↑ ↓ · Enter | next section · move · open (project, diff, file, commit) |
+| t · T · ← → | switch tab (Changes / Files / Markdown) · collapse / expand folder |
 | Space (or s) · u | stage or unstage · unstage |
 | x · X | discard the file's changes · all changes (with confirmation) |
 | a · A | stage all · unstage all |

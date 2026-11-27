@@ -1,0 +1,122 @@
+[
+  {
+    "type": "heading",
+    "level": 1,
+    "inlines": [
+      {
+        "text": "Résumé français — 日本語テスト 🚀"
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Texte avec accents : é, è, ê, à, ç, œ, « guillemets » et points de suspension…"
+      }
+    ]
+  },
+  {
+    "type": "list",
+    "ordered": false,
+    "tight": true,
+    "items": [
+      {
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "✅ Vérification des caractères larges : 中文标题 et 漢字"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "🔥 Emoji et "
+              },
+              {
+                "text": "emphase française",
+                "bold": true
+              },
+              {
+                "text": " avec "
+              },
+              {
+                "text": "code_unicode_é",
+                "code": true
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "type": "table",
+    "align": [
+      "none",
+      "none",
+      "right"
+    ],
+    "head": [
+      [
+        {
+          "text": "Langue"
+        }
+      ],
+      [
+        {
+          "text": "Exemple"
+        }
+      ],
+      [
+        {
+          "text": "Statut"
+        }
+      ]
+    ],
+    "rows": [
+      [
+        [
+          {
+            "text": "Français"
+          }
+        ],
+        [
+          {
+            "text": "Éléphant à l'œuvre"
+          }
+        ],
+        [
+          {
+            "text": "✅"
+          }
+        ]
+      ],
+      [
+        [
+          {
+            "text": "日本語"
+          }
+        ],
+        [
+          {
+            "text": "テスト文字列"
+          }
+        ],
+        [
+          {
+            "text": "🔥"
+          }
+        ]
+      ]
+    ]
+  }
+]

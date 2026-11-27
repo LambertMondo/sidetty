@@ -1,0 +1,54 @@
+[
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Avant."
+      }
+    ]
+  },
+  {
+    "type": "rule"
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Entre un et deux."
+      }
+    ]
+  },
+  {
+    "type": "rule"
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Entre deux et trois."
+      }
+    ]
+  },
+  {
+    "type": "rule"
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Entre trois et quatre."
+      }
+    ]
+  },
+  {
+    "type": "rule"
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Après."
+      }
+    ]
+  }
+]

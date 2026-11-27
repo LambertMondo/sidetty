@@ -1,0 +1,262 @@
+[
+  {
+    "type": "frontmatter",
+    "text": "task: audit-parser\nstatus: done"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "inlines": [
+      {
+        "text": "Rapport de l'agent"
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Analyse terminée sur "
+      },
+      {
+        "text": "src/markdown.rs",
+        "code": true
+      },
+      {
+        "text": " et "
+      },
+      {
+        "text": "sidetty/markdown.py",
+        "code": true
+      },
+      {
+        "text": ". Voir "
+      },
+      {
+        "text": "la spec",
+        "link": "https://spec.commonmark.org/0.31.2/"
+      },
+      {
+        "text": " ou "
+      },
+      {
+        "text": "https://commonmark.org",
+        "link": "https://commonmark.org"
+      },
+      {
+        "text": "."
+      }
+    ]
+  },
+  {
+    "type": "heading",
+    "level": 2,
+    "inlines": [
+      {
+        "text": "Résumé des vérifications"
+      }
+    ]
+  },
+  {
+    "type": "table",
+    "align": [
+      "none",
+      "right",
+      "center"
+    ],
+    "head": [
+      [
+        {
+          "text": "Module"
+        }
+      ],
+      [
+        {
+          "text": "Tests"
+        }
+      ],
+      [
+        {
+          "text": "Résultat"
+        }
+      ]
+    ],
+    "rows": [
+      [
+        [
+          {
+            "text": "markdown.rs",
+            "code": true
+          }
+        ],
+        [
+          {
+            "text": "18"
+          }
+        ],
+        [
+          {
+            "text": "OK",
+            "bold": true
+          }
+        ]
+      ],
+      [
+        [
+          {
+            "text": "markdown.py",
+            "code": true
+          }
+        ],
+        [
+          {
+            "text": "18"
+          }
+        ],
+        [
+          {
+            "text": "OK",
+            "bold": true
+          }
+        ]
+      ]
+    ]
+  },
+  {
+    "type": "heading",
+    "level": 2,
+    "inlines": [
+      {
+        "text": "Points traités"
+      }
+    ]
+  },
+  {
+    "type": "list",
+    "ordered": false,
+    "tight": true,
+    "items": [
+      {
+        "checked": true,
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Titres ATX et Setext"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "checked": true,
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Listes imbriquées et "
+              },
+              {
+                "text": "ancien format",
+                "strike": true
+              }
+            ]
+          },
+          {
+            "type": "list",
+            "ordered": false,
+            "tight": true,
+            "items": [
+              {
+                "blocks": [
+                  {
+                    "type": "paragraph",
+                    "inlines": [
+                      {
+                        "text": "Prise en charge de "
+                      },
+                      {
+                        "text": "foo_bar_baz",
+                        "code": true
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "blocks": [
+                  {
+                    "type": "paragraph",
+                    "inlines": [
+                      {
+                        "text": "Citations imbriquées"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "checked": false,
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Nettoyage final"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "type": "quote",
+    "blocks": [
+      {
+        "type": "paragraph",
+        "inlines": [
+          {
+            "text": "Note importante : les cas limites sont documentés dans le rapport."
+          }
+        ]
+      },
+      {
+        "type": "quote",
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Aucun paquet externe côté Python."
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "type": "code",
+    "lang": "rust",
+    "text": "pub fn ok() -> bool {\n    true\n}"
+  },
+  {
+    "type": "rule"
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Capture finale",
+        "image": "screenshots/ok.png"
+      }
+    ]
+  }
+]

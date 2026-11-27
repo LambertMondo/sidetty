@@ -78,6 +78,8 @@ tui/
     keys.rs     touches et souris → séquences envoyées aux programmes
     layout.rs   arbre de division (n panneaux redimensionnables par niveau)
     git.rs      appels à git et analyse de leurs sorties
+    files.rs    listage de dossiers, ignorés git, documents Markdown, lecture d'aperçu
+    markdown.rs analyse Markdown (pulldown-cmark) et rendu ratatui
     graph.rs    graphe des commits en caractères de dessin
     config.rs   lit ~/.config/sidetty/config.toml
     themes.rs   lit ../themes/themes.toml (intégré au binaire)

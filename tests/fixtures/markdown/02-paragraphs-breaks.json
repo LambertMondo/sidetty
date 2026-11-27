@@ -1,0 +1,26 @@
+[
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Premier paragraphe sur deux lignes reliées par un saut simple."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Deuxième paragraphe avec deux espaces\npour un saut de ligne forcé."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Troisième paragraphe avec antislash\npour un autre saut forcé."
+      }
+    ]
+  }
+]

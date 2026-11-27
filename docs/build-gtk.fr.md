@@ -88,7 +88,11 @@ gtk/
     window.py        fenêtre, projets, rafraîchissement git, palette, thèmes
     project_view.py  onglets d'un projet (terminaux, diffs)
     terminal.py      terminal VTE, divisions, plein écran d'un panneau
-    git_panel.py     contrôle de source : branche, synchro, commit, modifications
+    git_panel.py     contrôle de source : branche, synchro, commit, modifications, onglets
+    files_panel.py   arborescence des fichiers et liste des documents Markdown
+    files.py         listage de dossiers, ignorés git, documents Markdown, lecture d'aperçu
+    markdown.py      analyseur Markdown (bibliothèque standard) vers le modèle commun
+    md_view.py       colonne d'aperçu (rendu Markdown et texte brut)
     graph_view.py    graphe des commits
     gitrepo.py       appels à git et analyse de leurs sorties
     palette.py       palette de commandes

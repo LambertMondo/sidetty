@@ -1,0 +1,93 @@
+[
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Un document qui ne commence pas par des métadonnées."
+      }
+    ]
+  },
+  {
+    "type": "rule"
+  },
+  {
+    "type": "heading",
+    "level": 2,
+    "inlines": [
+      {
+        "text": "Plan",
+        "bold": true
+      },
+      {
+        "text": " enregistré dans "
+      },
+      {
+        "text": "docs/plan.md",
+        "code": true
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "<a name=\"v1\"></a>"
+      }
+    ]
+  },
+  {
+    "type": "heading",
+    "level": 3,
+    "inlines": [
+      {
+        "text": "v1.0"
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Utilise l'outil "
+      },
+      {
+        "text": "cargo-expand",
+        "code": true,
+        "link": "https://github.com/dtolnay/cargo-expand"
+      },
+      {
+        "text": " ou "
+      },
+      {
+        "text": "rustfmt",
+        "code": true,
+        "link": "https://github.com/rust-lang/rustfmt"
+      },
+      {
+        "text": " pour voir le code."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "badge",
+        "link": "https://ci.example",
+        "image": "https://img.example/ci.svg"
+      },
+      {
+        "text": " et <img src=\"logo.svg\">."
+      }
+    ]
+  },
+  {
+    "type": "html",
+    "text": "<div align=\"center\">\n  <b>Centré</b>\n  </div>"
+  },
+  {
+    "type": "code",
+    "lang": "",
+    "text": "\tfn main() {}"
+  }
+]

@@ -1,0 +1,105 @@
+[
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Lien "
+      },
+      {
+        "text": "en ligne",
+        "link": "https://example.com/path"
+      },
+      {
+        "text": " et "
+      },
+      {
+        "text": "stylé",
+        "bold": true,
+        "link": "https://example.com/s"
+      },
+      {
+        "text": "."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Liens de référence : "
+      },
+      {
+        "text": "complet",
+        "link": "https://example.com/one"
+      },
+      {
+        "text": ", "
+      },
+      {
+        "text": "ref-2",
+        "link": "https://example.com/two"
+      },
+      {
+        "text": ", "
+      },
+      {
+        "text": "raccourci",
+        "link": "https://example.com/short"
+      },
+      {
+        "text": "."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Automatiques : "
+      },
+      {
+        "text": "https://example.com/auto",
+        "link": "https://example.com/auto"
+      },
+      {
+        "text": " et "
+      },
+      {
+        "text": "alice@example.com",
+        "link": "mailto:alice@example.com"
+      },
+      {
+        "text": "."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Images : "
+      },
+      {
+        "text": "Logo simple",
+        "image": "docs/logo.png"
+      },
+      {
+        "text": " et "
+      },
+      {
+        "text": "Texte alternatif plat",
+        "image": "img/pic.jpg"
+      },
+      {
+        "text": " et "
+      },
+      {
+        "text": "Réf",
+        "image": "https://example.com/img.png"
+      },
+      {
+        "text": "."
+      }
+    ]
+  }
+]

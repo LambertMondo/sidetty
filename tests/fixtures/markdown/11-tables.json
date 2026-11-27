@@ -1,0 +1,95 @@
+[
+  {
+    "type": "table",
+    "align": [
+      "none",
+      "left",
+      "center",
+      "right"
+    ],
+    "head": [
+      [
+        {
+          "text": "Nom"
+        }
+      ],
+      [
+        {
+          "text": "Gauche"
+        }
+      ],
+      [
+        {
+          "text": "Centre"
+        }
+      ],
+      [
+        {
+          "text": "Droite"
+        }
+      ]
+    ],
+    "rows": [
+      [
+        [
+          {
+            "text": "Alpha"
+          }
+        ],
+        [
+          {
+            "text": "gras",
+            "bold": true
+          }
+        ],
+        [
+          {
+            "text": "code",
+            "code": true
+          }
+        ],
+        [
+          {
+            "text": "12"
+          }
+        ]
+      ],
+      [
+        [
+          {
+            "text": "A | B"
+          }
+        ],
+        [
+          {
+            "text": "manquant"
+          }
+        ],
+        [],
+        []
+      ],
+      [
+        [
+          {
+            "text": "Trop"
+          }
+        ],
+        [
+          {
+            "text": "un"
+          }
+        ],
+        [
+          {
+            "text": "deux"
+          }
+        ],
+        [
+          {
+            "text": "trois"
+          }
+        ]
+      ]
+    ]
+  }
+]

@@ -1,0 +1,34 @@
+[
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Échappements : *pas italique* [pas lien] \\ # pas titre."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Entités : & < © é A et sans point-virgule : &copy reste brut."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "HTML en ligne : avant <span class=\"ok\">texte</span> et <br/> après."
+      }
+    ]
+  },
+  {
+    "type": "html",
+    "text": "<div class=\"box\">\n  <p>Bloc HTML brut</p>\n</div>"
+  },
+  {
+    "type": "html",
+    "text": "<!-- Commentaire HTML -->"
+  }
+]

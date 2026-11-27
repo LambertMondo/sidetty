@@ -23,6 +23,7 @@ ACCELS = {
     "win.toggle-sidebar": ["<Ctrl><Shift>b", "<Alt><Shift>b"],
     "win.agents": ["<Alt><Shift>a"],
     "win.git-panel": ["<Ctrl><Shift>g", "<Alt><Shift>g"],
+    "win.files-tree": ["<Alt><Shift>f"],
     "win.focus-commit": ["<Alt><Shift>c"],
     "win.refresh-git": ["<Ctrl><Shift>r", "<Alt><Shift>r"],
     "win.zoom-in": ["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"],

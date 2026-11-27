@@ -1,6 +1,6 @@
 //! État de l'application et gestion des événements (clavier, souris, terminaux, git).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -17,11 +17,13 @@ use ratatui::text::Line;
 
 use crate::agents::{self, Agent, InstructionTarget, LogLine, LogTailer};
 use crate::config::Settings;
+use crate::files::{self, DirEntryItem, DirListing, FileStamp, MdFile, PreviewData};
 use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
 use crate::graph::{self, GraphRow};
 use crate::i18n;
 use crate::keys;
 use crate::layout::{Dir, Node, Sep};
+use crate::markdown::{self, Block as MdBlock};
 use crate::themes::{self, Theme};
 use crate::pane::{Pane, PaneId, Size};
 use crate::state::State;
@@ -36,6 +38,8 @@ const AGENTS_POLL_ACTIVE: Duration = Duration::from_secs(1);
 const AGENTS_POLL_ALL: Duration = Duration::from_secs(5);
 const AGENTS_CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
 const AGENT_LOG_POLL: Duration = Duration::from_millis(350);
+const FILES_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const VIEWER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Cadence de redessin pendant qu'un agent tourne (indicateur animé, durées) : pas 60 images/s.
 const AGENTS_ANIM: Duration = Duration::from_millis(250);
 /// Lignes gardées par onglet d'agent : les plus anciennes sont retirées au-delà.
@@ -46,6 +50,101 @@ pub enum AppEvent {
     Term(PaneId, TermEvent),
     Git(GitMsg),
     Agents(AgentsMsg),
+    Files(FilesMsg),
+}
+
+pub enum FilesMsg {
+    TreeRefreshed {
+        project: PathBuf,
+        ignored: HashSet<String>,
+        listings: Vec<(String, DirListing)>,
+        removed_dirs: Vec<String>,
+    },
+    DirLoaded {
+        project: PathBuf,
+        rel_dir: String,
+        listing: DirListing,
+    },
+    MarkdownListed {
+        project: PathBuf,
+        items: Vec<MdFile>,
+    },
+    PreviewLoaded {
+        project: PathBuf,
+        rel_path: String,
+        data: PreviewData,
+        parsed: Option<Vec<MdBlock>>,
+        stamp: Option<FileStamp>,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GitTab {
+    Changes,
+    Files,
+    Markdown,
+}
+
+#[derive(Clone, Debug)]
+pub enum TreeRowKind {
+    Entry(DirEntryItem),
+    Truncated(usize),
+    Unreadable,
+    Loading,
+}
+
+#[derive(Clone, Debug)]
+pub struct TreeRow {
+    pub depth: usize,
+    pub parent_dir: String,
+    pub kind: TreeRowKind,
+}
+
+impl TreeRow {
+    pub fn key_path(&self) -> Option<&str> {
+        match &self.kind {
+            TreeRowKind::Entry(e) => Some(e.rel_path.as_str()),
+            _ => None,
+        }
+    }
+}
+
+pub struct ViewerState {
+    pub rel_path: String,
+    pub full_path: PathBuf,
+    pub data: Option<PreviewData>,
+    pub parsed: Option<Vec<MdBlock>>,
+    pub last_stamp: Option<FileStamp>,
+    pub deleted: bool,
+    pub loading: bool,
+    pub inflight: bool,
+    pub scroll: usize,
+    pub at_bottom: bool,
+    pub cache_width: usize,
+    pub cache_version: u64,
+    pub content_version: u64,
+    pub cached_lines: Vec<Line<'static>>,
+}
+
+impl ViewerState {
+    fn new(rel_path: String, full_path: PathBuf) -> ViewerState {
+        ViewerState {
+            rel_path,
+            full_path,
+            data: None,
+            parsed: None,
+            last_stamp: None,
+            deleted: false,
+            loading: true,
+            inflight: false,
+            scroll: 0,
+            at_bottom: false,
+            cache_width: 0,
+            cache_version: 0,
+            content_version: 1,
+            cached_lines: Vec::new(),
+        }
+    }
 }
 
 pub enum AgentsMsg {
@@ -120,6 +219,15 @@ pub struct Project {
     pub graph_has_more: bool,
     pub agents: Vec<Agent>,
     pub last_active_agent: Option<i64>,
+    pub expanded_dirs: HashSet<String>,
+    pub dir_cache: HashMap<String, DirListing>,
+    pub ignored: HashSet<String>,
+    pub md_files: Vec<MdFile>,
+    pub md_loaded: bool,
+    pub viewer: Option<ViewerState>,
+    /// État git de chaque fichier et dossiers modifiés, en chemins relatifs au projet (pour l'arborescence).
+    pub file_status: HashMap<String, (char, Group)>,
+    pub dirty_dirs: HashSet<String>,
     /// Sérialise les écritures git de ce dépôt sans bloquer les autres projets.
     write_lock: Arc<Mutex<()>>,
     inflight: bool,
@@ -151,12 +259,46 @@ impl Project {
             graph_has_more: false,
             agents: Vec::new(),
             last_active_agent: None,
+            expanded_dirs: HashSet::new(),
+            dir_cache: HashMap::new(),
+            ignored: HashSet::new(),
+            md_files: Vec::new(),
+            md_loaded: false,
+            viewer: None,
+            file_status: HashMap::new(),
+            dirty_dirs: HashSet::new(),
             write_lock: Arc::new(Mutex::new(())),
             inflight: false,
             again: false,
             refresh_due: None,
             next_auto: now,
             last_poll: now,
+        }
+    }
+
+    pub fn tree_rows(&self) -> Vec<TreeRow> {
+        let mut out = Vec::new();
+        self.collect_tree_rows("", 0, &mut out);
+        out
+    }
+
+    fn collect_tree_rows(&self, rel_dir: &str, depth: usize, out: &mut Vec<TreeRow>) {
+        let Some(listing) = self.dir_cache.get(rel_dir) else {
+            out.push(TreeRow { depth, parent_dir: rel_dir.to_string(), kind: TreeRowKind::Loading });
+            return;
+        };
+        if listing.unreadable {
+            out.push(TreeRow { depth, parent_dir: rel_dir.to_string(), kind: TreeRowKind::Unreadable });
+            return;
+        }
+        for entry in &listing.entries {
+            out.push(TreeRow { depth, parent_dir: rel_dir.to_string(), kind: TreeRowKind::Entry(entry.clone()) });
+            if entry.can_expand() && self.expanded_dirs.contains(&entry.rel_path) {
+                self.collect_tree_rows(&entry.rel_path, depth + 1, out);
+            }
+        }
+        if listing.truncated > 0 {
+            out.push(TreeRow { depth, parent_dir: rel_dir.to_string(), kind: TreeRowKind::Truncated(listing.truncated) });
         }
     }
 
@@ -180,6 +322,7 @@ impl Project {
 pub enum Focus {
     Main,
     Sidebar,
+    Viewer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -309,6 +452,10 @@ pub enum Action {
     AgentHistory,
     AgentInstructions,
     GitPanel,
+    GitChanges,
+    FilesTree,
+    FilesMarkdown,
+    CloseViewer,
     CommitMessage,
     Commit,
     CommitPush,
@@ -363,6 +510,7 @@ fn shortcut_action(key: &KeyEvent) -> Option<Action> {
                 'P' => Action::PrevTab,
                 'O' => Action::AddProject,
                 'G' => Action::GitPanel,
+                'F' => Action::FilesTree,
                 'C' => Action::CommitMessage,
                 'B' => Action::ToggleSidebar,
                 'R' => Action::Refresh,
@@ -386,6 +534,7 @@ fn shortcut_action(key: &KeyEvent) -> Option<Action> {
 pub enum Drag {
     Sidebar,
     Graph,
+    Viewer,
     Separator(Sep),
 }
 
@@ -422,7 +571,10 @@ pub struct HitMap {
     pub projects: Vec<(usize, Rect)>,
     pub add_project: Option<Rect>,
     pub agents: Vec<(usize, Rect)>,
+    pub git_tabs: Vec<(GitTab, Rect)>,
     pub changes: Vec<(usize, Rect)>,
+    pub files_rows: Vec<(usize, Rect)>,
+    pub md_rows: Vec<(usize, Rect)>,
     pub graph: Vec<(usize, Rect)>,
     pub projects_area: Rect,
     pub agents_area: Rect,
@@ -433,6 +585,11 @@ pub struct HitMap {
     pub doc_area: Option<Rect>,
     pub agent_log_area: Option<Rect>,
     pub main_area: Rect,
+    pub workspace_area: Rect,
+    pub viewer_area: Option<Rect>,
+    pub viewer_content: Option<Rect>,
+    pub viewer_close: Option<Rect>,
+    pub viewer_border: Option<Rect>,
     pub sidebar_area: Rect,
     pub sidebar_border: Option<Rect>,
     pub graph_border: Option<Rect>,
@@ -451,17 +608,25 @@ pub struct App {
     next_pane: PaneId,
     pub focus: Focus,
     pub section: Section,
+    pub git_tab: GitTab,
     pub sel_project: usize,
     pub sel_agent: usize,
     pub sel_change: usize,
+    pub sel_file: usize,
+    pub sel_file_path: Option<String>,
+    pub sel_md: usize,
+    pub sel_md_path: Option<String>,
     pub sel_commit: usize,
     pub agent_offset: usize,
     pub change_offset: usize,
+    pub file_offset: usize,
+    pub md_offset: usize,
     pub graph_offset: usize,
     pub modal: Modal,
     pub toast: Option<(String, bool, Instant)>,
     pub sidebar_visible: bool,
     pub sidebar_width: u16,
+    pub viewer_width: Option<u16>,
     pub all_branches: bool,
     pub busy: usize,
     pub ai_busy: bool,
@@ -488,6 +653,11 @@ pub struct App {
     last_agents_all_poll: Instant,
     last_agents_cleanup: Instant,
     last_agents_anim: Instant,
+    files_inflight: bool,
+    md_inflight: bool,
+    last_files_poll: Instant,
+    last_md_poll: Instant,
+    last_viewer_check: Instant,
 }
 
 impl App {
@@ -506,17 +676,25 @@ impl App {
             next_pane: 1,
             focus: Focus::Main,
             section: Section::Changes,
+            git_tab: GitTab::Changes,
             sel_project: 0,
             sel_agent: 0,
             sel_change: 0,
+            sel_file: 0,
+            sel_file_path: None,
+            sel_md: 0,
+            sel_md_path: None,
             sel_commit: 0,
             agent_offset: 0,
             change_offset: 0,
+            file_offset: 0,
+            md_offset: 0,
             graph_offset: 0,
             modal: Modal::None,
             toast: config_warning.map(|msg| (msg, true, Instant::now())),
             sidebar_visible: true,
             sidebar_width: state.sidebar_width.unwrap_or(42).clamp(24, 120),
+            viewer_width: state.viewer_width,
             all_branches: state.graph_all_branches.unwrap_or(true),
             busy: 0,
             ai_busy: false,
@@ -541,6 +719,11 @@ impl App {
             last_agents_all_poll: now - AGENTS_POLL_ALL,
             last_agents_cleanup: now,
             last_agents_anim: now,
+            files_inflight: false,
+            md_inflight: false,
+            last_files_poll: now - FILES_POLL_INTERVAL,
+            last_md_poll: now - FILES_POLL_INTERVAL,
+            last_viewer_check: now,
         };
         if agents_enabled {
             let dir = agents::agents_dir();
@@ -622,8 +805,17 @@ impl App {
         self.agent_offset = 0;
         self.sel_change = 0;
         self.change_offset = 0;
+        self.sel_file = 0;
+        self.file_offset = 0;
+        self.sel_file_path = None;
+        self.sel_md = 0;
+        self.md_offset = 0;
+        self.sel_md_path = None;
         self.sel_commit = 0;
         self.graph_offset = 0;
+        if self.focus == Focus::Viewer && self.projects[index].viewer.is_none() {
+            self.focus = Focus::Main;
+        }
         if self.section == Section::Agents && !self.agents_panel_visible() {
             self.section = Section::Changes;
         }
@@ -637,6 +829,11 @@ impl App {
         let name = self.projects[index].name.clone();
         let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::SetTitle(format!("{name} — sidetty")));
         self.reload_graph(false);
+        match self.git_tab {
+            GitTab::Files => self.refresh_files_tree(),
+            GitTab::Markdown => self.refresh_markdown_list(),
+            GitTab::Changes => {}
+        }
         self.save_state();
         self.dirty = true;
     }
@@ -666,6 +863,7 @@ impl App {
         self.state.graph_all_branches = Some(self.all_branches);
         self.state.theme = self.theme.as_ref().map(|t| t.id.clone());
         self.state.graph_height = self.graph_height;
+        self.state.viewer_width = self.viewer_width;
         self.state.save();
     }
 
@@ -882,7 +1080,21 @@ impl App {
     }
 
     fn focus_direction(&mut self, dx: i32, dy: i32) {
-        let Some(current) = self.active_pane() else { return };
+        if self.focus == Focus::Viewer {
+            if dx < 0 {
+                self.focus = Focus::Main;
+                self.dirty = true;
+            }
+            return;
+        }
+        let has_viewer = self.project().is_some_and(|p| p.viewer.is_some());
+        let Some(current) = self.active_pane() else {
+            if dx > 0 && has_viewer {
+                self.focus = Focus::Viewer;
+                self.dirty = true;
+            }
+            return;
+        };
         let Some(cur) = self.hit.panes.iter().find(|(id, _)| *id == current).map(|(_, r)| *r) else { return };
         let (cx, cy) = (cur.x as i32 + cur.width as i32 / 2, cur.y as i32 + cur.height as i32 / 2);
         let mut best: Option<(PaneId, i32)> = None;
@@ -902,6 +1114,9 @@ impl App {
         }
         if let Some((id, _)) = best {
             self.set_active_pane(id);
+        } else if dx > 0 && has_viewer {
+            self.focus = Focus::Viewer;
+            self.dirty = true;
         }
     }
 
@@ -1457,6 +1672,345 @@ impl App {
     }
 
     // ------------------------------------------------------------------ //
+    // Fichiers, documents Markdown et colonne d'aperçu
+    // ------------------------------------------------------------------ //
+
+    pub fn set_git_tab(&mut self, tab: GitTab) {
+        self.git_tab = tab;
+        match tab {
+            GitTab::Files => self.refresh_files_tree(),
+            GitTab::Markdown => self.refresh_markdown_list(),
+            GitTab::Changes => {}
+        }
+        self.dirty = true;
+    }
+
+    fn cycle_git_tab(&mut self, step: isize) {
+        let order = [GitTab::Changes, GitTab::Files, GitTab::Markdown];
+        let pos = order.iter().position(|t| *t == self.git_tab).unwrap_or(0) as isize;
+        let next = order[(pos + step).rem_euclid(order.len() as isize) as usize];
+        self.set_git_tab(next);
+    }
+
+    pub fn refresh_files_tree(&mut self) {
+        if self.files_inflight {
+            return;
+        }
+        let Some(project) = self.project() else { return };
+        let path = project.path.clone();
+        let is_repo = project.repo.is_some();
+        let mut dirs: Vec<String> = vec![String::new()];
+        dirs.extend(project.expanded_dirs.iter().cloned());
+        self.files_inflight = true;
+        self.last_files_poll = Instant::now();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let ignored = if is_repo { files::git_ignored(&path) } else { HashSet::new() };
+            let mut listings = Vec::new();
+            let mut removed_dirs = Vec::new();
+            for rel_dir in dirs {
+                if !rel_dir.is_empty() && !path.join(&rel_dir).is_dir() {
+                    removed_dirs.push(rel_dir);
+                    continue;
+                }
+                let listing = files::list_dir(&path, &rel_dir);
+                listings.push((rel_dir, listing));
+            }
+            let _ = tx.send(AppEvent::Files(FilesMsg::TreeRefreshed {
+                project: path,
+                ignored,
+                listings,
+                removed_dirs,
+            }));
+        });
+    }
+
+    fn load_dir(&mut self, rel_dir: String) {
+        let Some(project) = self.project() else { return };
+        let path = project.path.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let listing = files::list_dir(&path, &rel_dir);
+            let _ = tx.send(AppEvent::Files(FilesMsg::DirLoaded { project: path, rel_dir, listing }));
+        });
+    }
+
+    pub fn refresh_markdown_list(&mut self) {
+        if self.md_inflight {
+            return;
+        }
+        let Some(project) = self.project() else { return };
+        let path = project.path.clone();
+        let is_repo = project.repo.is_some();
+        self.md_inflight = true;
+        self.last_md_poll = Instant::now();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let items = files::list_markdown_files(&path, is_repo);
+            let _ = tx.send(AppEvent::Files(FilesMsg::MarkdownListed { project: path, items }));
+        });
+    }
+
+    pub fn open_preview(&mut self, rel_path: String) {
+        let Some(index) = self.active else { return };
+        let project_path = self.projects[index].path.clone();
+        let full_path = project_path.join(&rel_path);
+        let same = self.projects[index].viewer.as_ref().is_some_and(|v| v.rel_path == rel_path);
+        if !same {
+            self.projects[index].viewer = Some(ViewerState::new(rel_path.clone(), full_path.clone()));
+        }
+        self.spawn_preview_load(index, project_path, rel_path, full_path);
+        self.dirty = true;
+    }
+
+    fn spawn_preview_load(&mut self, index: usize, project_path: PathBuf, rel_path: String, full_path: PathBuf) {
+        let Some(viewer) = self.projects[index].viewer.as_mut() else { return };
+        if viewer.inflight {
+            return;
+        }
+        viewer.inflight = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let stamp = files::file_stamp(&full_path);
+            let data = files::read_preview(&full_path);
+            let parsed = match &data {
+                PreviewData::Text { text, is_markdown: true, .. } => Some(markdown::parse(text)),
+                _ => None,
+            };
+            let _ = tx.send(AppEvent::Files(FilesMsg::PreviewLoaded {
+                project: project_path,
+                rel_path,
+                data,
+                parsed,
+                stamp,
+            }));
+        });
+    }
+
+    pub fn close_viewer(&mut self) {
+        if let Some(project) = self.project_mut() {
+            project.viewer = None;
+        }
+        if self.focus == Focus::Viewer {
+            self.focus = Focus::Main;
+        }
+        self.dirty = true;
+    }
+
+    fn handle_files(&mut self, msg: FilesMsg) {
+        match msg {
+            FilesMsg::TreeRefreshed { project, ignored, listings, removed_dirs } => {
+                self.files_inflight = false;
+                let Some(index) = self.project_index(&project) else { return };
+                let p = &mut self.projects[index];
+                p.ignored = ignored;
+                for dead in &removed_dirs {
+                    p.expanded_dirs.remove(dead);
+                    p.dir_cache.remove(dead);
+                }
+                // Retire aussi les sous-dossiers d'un dossier disparu.
+                if !removed_dirs.is_empty() {
+                    p.expanded_dirs.retain(|d| !removed_dirs.iter().any(|r| d.starts_with(&format!("{r}/"))));
+                    p.dir_cache.retain(|d, _| !removed_dirs.iter().any(|r| d.starts_with(&format!("{r}/"))));
+                }
+                for (rel_dir, listing) in listings {
+                    p.dir_cache.insert(rel_dir, listing);
+                }
+                if Some(index) == self.active {
+                    self.sync_file_selection();
+                }
+                self.dirty = true;
+            }
+            FilesMsg::DirLoaded { project, rel_dir, listing } => {
+                let Some(index) = self.project_index(&project) else { return };
+                self.projects[index].dir_cache.insert(rel_dir, listing);
+                if Some(index) == self.active {
+                    self.sync_file_selection();
+                }
+                self.dirty = true;
+            }
+            FilesMsg::MarkdownListed { project, items } => {
+                self.md_inflight = false;
+                let Some(index) = self.project_index(&project) else { return };
+                self.projects[index].md_files = items;
+                self.projects[index].md_loaded = true;
+                if Some(index) == self.active {
+                    self.sync_md_selection();
+                }
+                self.dirty = true;
+            }
+            FilesMsg::PreviewLoaded { project, rel_path, data, parsed, stamp } => {
+                let Some(index) = self.project_index(&project) else { return };
+                let Some(viewer) = self.projects[index].viewer.as_mut() else { return };
+                if viewer.rel_path != rel_path {
+                    return;
+                }
+                viewer.inflight = false;
+                viewer.loading = false;
+                viewer.deleted = false;
+                viewer.data = Some(data);
+                viewer.parsed = parsed;
+                viewer.last_stamp = stamp;
+                viewer.content_version += 1;
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn sync_file_selection(&mut self) {
+        let rows = self.project().map(|p| p.tree_rows()).unwrap_or_default();
+        if rows.is_empty() {
+            self.sel_file = 0;
+            self.sel_file_path = None;
+            return;
+        }
+        if let Some(target) = self.sel_file_path.as_deref() {
+            if let Some(pos) = rows.iter().position(|r| r.key_path() == Some(target)) {
+                self.sel_file = pos;
+                return;
+            }
+        }
+        self.sel_file = self.sel_file.min(rows.len() - 1);
+        self.sel_file_path = rows[self.sel_file].key_path().map(String::from);
+    }
+
+    fn sync_md_selection(&mut self) {
+        let len = self.project().map(|p| p.md_files.len()).unwrap_or(0);
+        if len == 0 {
+            self.sel_md = 0;
+            self.sel_md_path = None;
+            return;
+        }
+        if let Some(target) = self.sel_md_path.as_deref() {
+            if let Some(pos) = self.project().and_then(|p| p.md_files.iter().position(|m| m.rel_path == target)) {
+                self.sel_md = pos;
+                return;
+            }
+        }
+        self.sel_md = self.sel_md.min(len - 1);
+        self.sel_md_path = self.project().and_then(|p| p.md_files.get(self.sel_md)).map(|m| m.rel_path.clone());
+    }
+
+    fn activate_file_row(&mut self, idx: usize) {
+        let rows = self.project().map(|p| p.tree_rows()).unwrap_or_default();
+        let Some(row) = rows.get(idx) else { return };
+        let TreeRowKind::Entry(entry) = &row.kind else { return };
+        if entry.can_expand() {
+            let rel = entry.rel_path.clone();
+            let mut need_load = false;
+            if let Some(p) = self.project_mut() {
+                if !p.expanded_dirs.remove(&rel) {
+                    p.expanded_dirs.insert(rel.clone());
+                    need_load = !p.dir_cache.contains_key(&rel);
+                }
+            }
+            if need_load {
+                self.load_dir(rel);
+            }
+            self.dirty = true;
+        } else if !entry.is_dir {
+            self.open_preview(entry.rel_path.clone());
+        }
+    }
+
+    fn expand_selected_dir(&mut self) {
+        let rows = self.project().map(|p| p.tree_rows()).unwrap_or_default();
+        let Some(row) = rows.get(self.sel_file) else { return };
+        let TreeRowKind::Entry(entry) = &row.kind else { return };
+        if !entry.can_expand() {
+            return;
+        }
+        let rel = entry.rel_path.clone();
+        let already = self.project().is_some_and(|p| p.expanded_dirs.contains(&rel));
+        if already {
+            if let Some(next) = rows.get(self.sel_file + 1) {
+                if next.depth > row.depth {
+                    self.sel_file += 1;
+                    self.sel_file_path = next.key_path().map(String::from);
+                    self.dirty = true;
+                }
+            }
+        } else {
+            let mut need_load = false;
+            if let Some(p) = self.project_mut() {
+                p.expanded_dirs.insert(rel.clone());
+                need_load = !p.dir_cache.contains_key(&rel);
+            }
+            if need_load {
+                self.load_dir(rel);
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn collapse_or_parent_dir(&mut self) {
+        let rows = self.project().map(|p| p.tree_rows()).unwrap_or_default();
+        let Some(row) = rows.get(self.sel_file) else { return };
+        if let TreeRowKind::Entry(entry) = &row.kind {
+            if entry.can_expand() && self.project().is_some_and(|p| p.expanded_dirs.contains(&entry.rel_path)) {
+                let rel = entry.rel_path.clone();
+                if let Some(p) = self.project_mut() {
+                    p.expanded_dirs.remove(&rel);
+                }
+                self.dirty = true;
+                return;
+            }
+        }
+        if !row.parent_dir.is_empty() {
+            let parent = row.parent_dir.clone();
+            if let Some(pos) = rows.iter().position(|r| r.key_path() == Some(parent.as_str())) {
+                self.sel_file = pos;
+                self.sel_file_path = Some(parent);
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn activate_md_row(&mut self, idx: usize) {
+        let rel = self.project().and_then(|p| p.md_files.get(idx)).map(|m| m.rel_path.clone());
+        if let Some(rel_path) = rel {
+            self.open_preview(rel_path);
+        }
+    }
+
+    fn handle_viewer_key(&mut self, key: KeyEvent) {
+        let height = self.hit.viewer_content.map(|r| r.height as usize).unwrap_or(20);
+        let Some(viewer) = self.project_mut().and_then(|p| p.viewer.as_mut()) else {
+            self.focus = Focus::Main;
+            return;
+        };
+        let max = viewer.cached_lines.len().saturating_sub(height);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                viewer.scroll = (viewer.scroll + 1).min(max);
+                viewer.at_bottom = viewer.scroll >= max;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                viewer.scroll = viewer.scroll.saturating_sub(1);
+                viewer.at_bottom = viewer.scroll >= max;
+            }
+            KeyCode::PageDown | KeyCode::Char(' ') => {
+                viewer.scroll = (viewer.scroll + height.saturating_sub(2)).min(max);
+                viewer.at_bottom = viewer.scroll >= max;
+            }
+            KeyCode::PageUp => {
+                viewer.scroll = viewer.scroll.saturating_sub(height.saturating_sub(2));
+                viewer.at_bottom = viewer.scroll >= max;
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                viewer.scroll = 0;
+                viewer.at_bottom = max == 0;
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                viewer.scroll = max;
+                viewer.at_bottom = true;
+            }
+            KeyCode::Esc | KeyCode::Char('q') => self.close_viewer(),
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------ //
     // Boucle : événements reçus
     // ------------------------------------------------------------------ //
 
@@ -1466,6 +2020,7 @@ impl App {
             AppEvent::Term(id, ev) => self.handle_term(id, ev),
             AppEvent::Git(msg) => self.handle_git(msg),
             AppEvent::Agents(msg) => self.handle_agents(msg),
+            AppEvent::Files(msg) => self.handle_files(msg),
         }
     }
 
@@ -1555,6 +2110,11 @@ impl App {
                     }
                     None => p.status = None,
                 }
+                // Correspondance calculée une fois par état git, pas à chaque image.
+                (p.file_status, p.dirty_dirs) = match (&p.repo, &p.status) {
+                    (Some(repo), Some(st)) => files::git_status_maps(&p.path, &repo.root, st),
+                    _ => Default::default(),
+                };
                 if p.again {
                     p.again = false;
                     self.request_refresh(index, Duration::from_millis(100), false);
@@ -1773,6 +2333,47 @@ impl App {
                 self.poll_agent_tab(idx, &path, &key);
             }
         }
+        // Actualisation périodique (3 s) des onglets Fichiers et Markdown quand ils sont visibles.
+        if self.focused_window && self.sidebar_visible && self.active.is_some() {
+            match self.git_tab {
+                GitTab::Files if !self.files_inflight && now.duration_since(self.last_files_poll) >= FILES_POLL_INTERVAL => {
+                    self.refresh_files_tree();
+                }
+                GitTab::Markdown if !self.md_inflight && now.duration_since(self.last_md_poll) >= FILES_POLL_INTERVAL => {
+                    self.refresh_markdown_list();
+                }
+                _ => {}
+            }
+        }
+        // Rechargement automatique de la colonne d'aperçu (vérification légère toutes les secondes).
+        if now.duration_since(self.last_viewer_check) >= VIEWER_CHECK_INTERVAL {
+            self.last_viewer_check = now;
+            if let Some(index) = self.active {
+                let check = self.projects[index].viewer.as_ref().map(|v| {
+                    (v.rel_path.clone(), v.full_path.clone(), v.last_stamp, v.deleted, v.inflight, v.loading)
+                });
+                if let Some((rel_path, full_path, last_stamp, was_deleted, inflight, loading)) = check {
+                    if !inflight && !loading {
+                        match files::file_stamp(&full_path) {
+                            None => {
+                                if !was_deleted {
+                                    if let Some(v) = self.projects[index].viewer.as_mut() {
+                                        v.deleted = true;
+                                    }
+                                    self.dirty = true;
+                                }
+                            }
+                            Some(stamp) => {
+                                if was_deleted || last_stamp != Some(stamp) {
+                                    let project_path = self.projects[index].path.clone();
+                                    self.spawn_preview_load(index, project_path, rel_path, full_path);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ //
@@ -1835,6 +2436,10 @@ impl App {
         }
         if self.focus == Focus::Sidebar {
             self.handle_sidebar_key(key);
+            return;
+        }
+        if self.focus == Focus::Viewer {
+            self.handle_viewer_key(key);
             return;
         }
         let Some(project) = self.project() else {
@@ -1928,6 +2533,12 @@ impl App {
             v.push(e(i18n::tr("Agents : instructions pour les IA"), "", Action::AgentInstructions));
         }
         v.push(e(i18n::tr("Git : aller au panneau git"), i18n::tr("Alt+Maj+G"), Action::GitPanel));
+        v.push(e(i18n::tr("Git : vue des modifications"), "", Action::GitChanges));
+        v.push(e(i18n::tr("Fichiers : arborescence du projet"), i18n::tr("Alt+Maj+F"), Action::FilesTree));
+        v.push(e(i18n::tr("Fichiers : documents Markdown"), "", Action::FilesMarkdown));
+        if self.project().is_some_and(|p| p.viewer.is_some()) {
+            v.push(e(i18n::tr("Aperçu : fermer"), "", Action::CloseViewer));
+        }
         v.push(e(i18n::tr("Git : écrire le message de commit"), i18n::tr("Alt+Maj+C"), Action::CommitMessage));
         v.push(e(i18n::tr("Git : commit"), "", Action::Commit));
         v.push(e(i18n::tr("Git : commit et push"), "", Action::CommitPush));
@@ -2026,6 +2637,25 @@ impl App {
                 self.focus = Focus::Sidebar;
                 self.section = Section::Changes;
             }
+            Action::GitChanges => {
+                self.sidebar_visible = true;
+                self.focus = Focus::Sidebar;
+                self.section = Section::Changes;
+                self.set_git_tab(GitTab::Changes);
+            }
+            Action::FilesTree => {
+                self.sidebar_visible = true;
+                self.focus = Focus::Sidebar;
+                self.section = Section::Changes;
+                self.set_git_tab(GitTab::Files);
+            }
+            Action::FilesMarkdown => {
+                self.sidebar_visible = true;
+                self.focus = Focus::Sidebar;
+                self.section = Section::Changes;
+                self.set_git_tab(GitTab::Markdown);
+            }
+            Action::CloseViewer => self.close_viewer(),
             Action::CommitMessage => self.open_message(false),
             Action::Commit | Action::CommitPush => {
                 let draft = self.project().map(|p| p.draft.clone()).unwrap_or_default();
@@ -2050,6 +2680,11 @@ impl App {
                 if let Some(i) = self.active {
                     self.request_refresh(i, Duration::ZERO, false);
                     self.reload_graph(true);
+                    match self.git_tab {
+                        GitTab::Files => self.refresh_files_tree(),
+                        GitTab::Markdown => self.refresh_markdown_list(),
+                        GitTab::Changes => {}
+                    }
                 }
             }
             Action::ToggleAllBranches => {
@@ -2223,6 +2858,11 @@ impl App {
                 if let Some(i) = self.active {
                     self.request_refresh(i, Duration::ZERO, false);
                     self.reload_graph(true);
+                    match self.git_tab {
+                        GitTab::Files => self.refresh_files_tree(),
+                        GitTab::Markdown => self.refresh_markdown_list(),
+                        GitTab::Changes => {}
+                    }
                 }
                 return;
             }
@@ -2293,36 +2933,56 @@ impl App {
                 }
             }
             Section::Changes => {
-                let changes = self.project().map(|p| p.changes()).unwrap_or_default();
-                let selected = changes.get(self.sel_change).cloned();
                 match key.code {
-                    KeyCode::Enter => {
-                        if let Some(change) = selected {
-                            self.open_change(change);
-                        }
-                    }
-                    KeyCode::Char(' ') | KeyCode::Char('s') => {
-                        if let Some(change) = selected {
-                            self.stage_toggle(change);
-                        }
-                    }
-                    KeyCode::Char('u') => {
-                        if let Some(change) = selected.filter(|c| c.group == Group::Staged) {
-                            self.stage_toggle(change);
-                        }
-                    }
-                    KeyCode::Char('x') | KeyCode::Char('d') => {
-                        if let Some(change) = selected {
-                            self.ask_discard(vec![change]);
-                        }
-                    }
-                    KeyCode::Char('X') | KeyCode::Char('D') => {
-                        let all: Vec<Change> = changes.into_iter().filter(|c| matches!(c.group, Group::Unstaged | Group::Untracked)).collect();
-                        self.ask_discard(all);
-                    }
-                    KeyCode::Char('a') => self.git_op(i18n::tr("Indexation"), None, false, |r| r.stage_all().map(|_| String::new())),
-                    KeyCode::Char('A') => self.git_op(i18n::tr("Retrait de l'index"), None, false, |r| r.unstage_all().map(|_| String::new())),
+                    KeyCode::Char('t') => return self.cycle_git_tab(1),
+                    KeyCode::Char('T') => return self.cycle_git_tab(-1),
                     _ => {}
+                }
+                match self.git_tab {
+                    GitTab::Changes => {
+                        let changes = self.project().map(|p| p.changes()).unwrap_or_default();
+                        let selected = changes.get(self.sel_change).cloned();
+                        match key.code {
+                            KeyCode::Enter => {
+                                if let Some(change) = selected {
+                                    self.open_change(change);
+                                }
+                            }
+                            KeyCode::Char(' ') | KeyCode::Char('s') => {
+                                if let Some(change) = selected {
+                                    self.stage_toggle(change);
+                                }
+                            }
+                            KeyCode::Char('u') => {
+                                if let Some(change) = selected.filter(|c| c.group == Group::Staged) {
+                                    self.stage_toggle(change);
+                                }
+                            }
+                            KeyCode::Char('x') | KeyCode::Char('d') => {
+                                if let Some(change) = selected {
+                                    self.ask_discard(vec![change]);
+                                }
+                            }
+                            KeyCode::Char('X') | KeyCode::Char('D') => {
+                                let all: Vec<Change> = changes.into_iter().filter(|c| matches!(c.group, Group::Unstaged | Group::Untracked)).collect();
+                                self.ask_discard(all);
+                            }
+                            KeyCode::Char('a') => self.git_op(i18n::tr("Indexation"), None, false, |r| r.stage_all().map(|_| String::new())),
+                            KeyCode::Char('A') => self.git_op(i18n::tr("Retrait de l'index"), None, false, |r| r.unstage_all().map(|_| String::new())),
+                            _ => {}
+                        }
+                    }
+                    GitTab::Files => match key.code {
+                        KeyCode::Enter => self.activate_file_row(self.sel_file),
+                        KeyCode::Right | KeyCode::Char('l') => self.expand_selected_dir(),
+                        KeyCode::Left | KeyCode::Char('h') => self.collapse_or_parent_dir(),
+                        _ => {}
+                    },
+                    GitTab::Markdown => {
+                        if key.code == KeyCode::Enter {
+                            self.activate_md_row(self.sel_md);
+                        }
+                    }
                 }
             }
             Section::Graph => match key.code {
@@ -2353,10 +3013,22 @@ impl App {
                 let n = self.project().map(|p| p.visible_agents(now).len()).unwrap_or(0);
                 self.sel_agent = clamp(self.sel_agent, n);
             }
-            Section::Changes => {
-                let n = self.project().map(|p| p.changes().len()).unwrap_or(0);
-                self.sel_change = clamp(self.sel_change, n);
-            }
+            Section::Changes => match self.git_tab {
+                GitTab::Changes => {
+                    let n = self.project().map(|p| p.changes().len()).unwrap_or(0);
+                    self.sel_change = clamp(self.sel_change, n);
+                }
+                GitTab::Files => {
+                    let rows = self.project().map(|p| p.tree_rows()).unwrap_or_default();
+                    self.sel_file = clamp(self.sel_file, rows.len());
+                    self.sel_file_path = rows.get(self.sel_file).and_then(|r| r.key_path()).map(String::from);
+                }
+                GitTab::Markdown => {
+                    let n = self.project().map(|p| p.md_files.len()).unwrap_or(0);
+                    self.sel_md = clamp(self.sel_md, n);
+                    self.sel_md_path = self.project().and_then(|p| p.md_files.get(self.sel_md)).map(|m| m.rel_path.clone());
+                }
+            },
             Section::Graph => {
                 let n = self.project().map(|p| p.graph.len()).unwrap_or(0);
                 self.sel_commit = clamp(self.sel_commit, n);
@@ -2710,6 +3382,10 @@ impl App {
                 self.drag = Some(Drag::Graph);
                 return;
             }
+            if self.hit.viewer_border.is_some_and(|r| inside(&r)) {
+                self.drag = Some(Drag::Viewer);
+                return;
+            }
             if let Some(sep) = self.hit.seps.iter().find(|s| inside(&s.rect)).cloned() {
                 self.drag = Some(Drag::Separator(sep));
                 return;
@@ -2758,6 +3434,38 @@ impl App {
                     if let Some(agent) = chosen {
                         self.open_agent(agent);
                     }
+                    return;
+                }
+                if self.hit.viewer_close.is_some_and(|r| inside(&r)) {
+                    return self.close_viewer();
+                }
+                if self.hit.viewer_area.is_some_and(|r| inside(&r)) {
+                    self.focus = Focus::Viewer;
+                    return;
+                }
+                if let Some((tab, _)) = self.hit.git_tabs.iter().find(|(_, r)| inside(r)).copied() {
+                    self.focus = Focus::Sidebar;
+                    self.section = Section::Changes;
+                    self.set_git_tab(tab);
+                    return;
+                }
+                if let Some((i, _)) = self.hit.files_rows.iter().find(|(_, r)| inside(r)) {
+                    let i = *i;
+                    self.focus = Focus::Sidebar;
+                    self.section = Section::Changes;
+                    self.sel_file = i;
+                    let rows = self.project().map(|p| p.tree_rows()).unwrap_or_default();
+                    self.sel_file_path = rows.get(i).and_then(|r| r.key_path()).map(String::from);
+                    self.activate_file_row(i);
+                    return;
+                }
+                if let Some((i, _)) = self.hit.md_rows.iter().find(|(_, r)| inside(r)) {
+                    let i = *i;
+                    self.focus = Focus::Sidebar;
+                    self.section = Section::Changes;
+                    self.sel_md = i;
+                    self.sel_md_path = self.project().and_then(|p| p.md_files.get(i)).map(|m| m.rel_path.clone());
+                    self.activate_md_row(i);
                     return;
                 }
                 if let Some((i, _)) = self.hit.changes.iter().find(|(_, r)| inside(r)) {
@@ -2870,6 +3578,13 @@ impl App {
                             pane.scroll(if up { 3 } else { -3 });
                         }
                     }
+                } else if self.hit.viewer_area.is_some_and(|r| inside(&r)) {
+                    let height = self.hit.viewer_content.map(|r| r.height as usize).unwrap_or(20);
+                    if let Some(viewer) = self.project_mut().and_then(|p| p.viewer.as_mut()) {
+                        let max = viewer.cached_lines.len().saturating_sub(height);
+                        viewer.scroll = if up { viewer.scroll.saturating_sub(3) } else { (viewer.scroll + 3).min(max) };
+                        viewer.at_bottom = viewer.scroll >= max;
+                    }
                 } else if self.hit.doc_area.is_some_and(|r| inside(&r)) {
                     let height = self.hit.doc_area.map(|r| r.height as usize).unwrap_or(20);
                     if let Some(project) = self.project_mut() {
@@ -2948,7 +3663,7 @@ impl App {
     fn drag_to(&mut self, drag: &Drag, x: u16, y: u16) {
         match drag {
             Drag::Sidebar => {
-                let total = self.hit.sidebar_area.width + self.hit.main_area.width;
+                let total = self.hit.sidebar_area.width + self.hit.workspace_area.width;
                 self.sidebar_width = (x.saturating_sub(self.hit.sidebar_area.x) + 1).clamp(24, total.saturating_sub(30).max(24));
             }
             Drag::Graph => {
@@ -2956,6 +3671,14 @@ impl App {
                 let height = side.bottom().saturating_sub(y);
                 let max = side.height.saturating_sub(self.hit.projects_area.height + self.hit.agents_area.height + 6).max(3);
                 self.graph_height = Some(height.clamp(3, max));
+            }
+            Drag::Viewer => {
+                let ws = self.hit.workspace_area;
+                if ws.width >= 61 {
+                    let max_v = ws.width.saturating_sub(31).max(30);
+                    let w = ws.right().saturating_sub(x).saturating_sub(1).clamp(30, max_v);
+                    self.viewer_width = Some(w);
+                }
             }
             Drag::Separator(sep) => {
                 let split_area = self.hit.split_area;

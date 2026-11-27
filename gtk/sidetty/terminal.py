@@ -624,10 +624,10 @@ class TerminalTab(Gtk.Box):
     def focus_direction(self, dx, dy):
         current = self.active
         if current is None:
-            return
+            return False
         ok, rect = current.compute_bounds(self)
         if not ok:
-            return
+            return False
         cx = rect.get_x() + rect.get_width() / 2
         cy = rect.get_y() + rect.get_height() / 2
         best, best_score = None, None
@@ -647,3 +647,5 @@ class TerminalTab(Gtk.Box):
                 best, best_score = terminal, score
         if best is not None:
             best.grab_focus()
+            return True
+        return False

@@ -1,0 +1,63 @@
+[
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Du code simple : "
+      },
+      {
+        "text": "let x = 1;",
+        "code": true
+      },
+      {
+        "text": "."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Avec backticks dedans : "
+      },
+      {
+        "text": "un `backtick` ici",
+        "code": true
+      },
+      {
+        "text": " et "
+      },
+      {
+        "text": "`entouré d'espaces`",
+        "code": true
+      },
+      {
+        "text": "."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Dans du style : "
+      },
+      {
+        "text": "gras_code",
+        "bold": true,
+        "code": true
+      },
+      {
+        "text": " et "
+      },
+      {
+        "text": "lien_code",
+        "code": true,
+        "link": "https://example.com"
+      },
+      {
+        "text": "."
+      }
+    ]
+  }
+]

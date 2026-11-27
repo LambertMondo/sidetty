@@ -1,0 +1,81 @@
+[
+  {
+    "type": "heading",
+    "level": 1,
+    "inlines": [
+      {
+        "text": "Titre niveau 1"
+      }
+    ]
+  },
+  {
+    "type": "heading",
+    "level": 2,
+    "inlines": [
+      {
+        "text": "Titre niveau 2"
+      }
+    ]
+  },
+  {
+    "type": "heading",
+    "level": 3,
+    "inlines": [
+      {
+        "text": "Titre "
+      },
+      {
+        "text": "niveau",
+        "italic": true
+      },
+      {
+        "text": " 3"
+      }
+    ]
+  },
+  {
+    "type": "heading",
+    "level": 4,
+    "inlines": [
+      {
+        "text": "Titre niveau 4"
+      }
+    ]
+  },
+  {
+    "type": "heading",
+    "level": 5,
+    "inlines": [
+      {
+        "text": "Titre niveau 5"
+      }
+    ]
+  },
+  {
+    "type": "heading",
+    "level": 6,
+    "inlines": [
+      {
+        "text": "Titre niveau 6"
+      }
+    ]
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "inlines": [
+      {
+        "text": "Titre Setext un"
+      }
+    ]
+  },
+  {
+    "type": "heading",
+    "level": 2,
+    "inlines": [
+      {
+        "text": "Titre Setext deux"
+      }
+    ]
+  }
+]

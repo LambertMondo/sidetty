@@ -209,3 +209,33 @@ textview.diff-view > text {
   color: #3584e4;
   background-color: alpha(#3584e4, 0.16);
 }
+
+/* Onglets de la carte Git, arborescence et liste Markdown */
+.git-tabs {
+  margin: 2px 8px 6px 8px;
+}
+
+.git-tabs > button {
+  min-height: 24px;
+  padding: 2px 6px;
+  font-size: 0.85em;
+}
+
+.files-tree {
+  background: transparent;
+}
+
+.files-tree > row {
+  padding: 1px 4px;
+  min-height: 24px;
+  border-radius: 6px;
+}
+
+.md-fresh-dot {
+  color: #26a269;
+  font-size: 0.75em;
+}
+
+.preview-panel {
+  border-left: 1px solid alpha(currentColor, 0.12);
+}

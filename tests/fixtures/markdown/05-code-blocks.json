@@ -1,0 +1,30 @@
+[
+  {
+    "type": "code",
+    "lang": "rust",
+    "text": "fn main() {\n    println!(\"bonjour\");\n}"
+  },
+  {
+    "type": "code",
+    "lang": "python",
+    "text": "def f(x):\n    return x + 1"
+  },
+  {
+    "type": "code",
+    "lang": "",
+    "text": "sans langage"
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Paragraphe avant code indenté."
+      }
+    ]
+  },
+  {
+    "type": "code",
+    "lang": "",
+    "text": "ligne indentée 1\nligne indentée 2"
+  }
+]

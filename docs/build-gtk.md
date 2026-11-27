@@ -87,7 +87,11 @@ gtk/
     window.py        main window, projects, git refresh, palette, themes
     project_view.py  tabs of a project (terminals, diffs)
     terminal.py      VTE terminal, splits, full-screen pane
-    git_panel.py     source control: branch, sync, commit, changes
+    git_panel.py     source control: branch, sync, commit, changes, tabs
+    files_panel.py   project file tree and Markdown documents list
+    files.py         directory listing, git-ignored paths, Markdown discovery, preview reader
+    markdown.py      Markdown parser (standard library) to the shared model
+    md_view.py       preview column (Markdown and plain text rendering)
     graph_view.py    commit graph
     gitrepo.py       calls to git and parsing of their output
     palette.py       command palette

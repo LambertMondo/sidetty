@@ -1,0 +1,85 @@
+[
+  {
+    "type": "list",
+    "ordered": false,
+    "tight": true,
+    "items": [
+      {
+        "checked": true,
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Tâche terminée en "
+              },
+              {
+                "text": "gras",
+                "bold": true
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "checked": true,
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Tâche cochée en majuscule"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "checked": false,
+        "blocks": [
+          {
+            "type": "paragraph",
+            "inlines": [
+              {
+                "text": "Tâche restante"
+              }
+            ]
+          },
+          {
+            "type": "list",
+            "ordered": false,
+            "tight": true,
+            "items": [
+              {
+                "checked": true,
+                "blocks": [
+                  {
+                    "type": "paragraph",
+                    "inlines": [
+                      {
+                        "text": "Sous-tâche faite"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "checked": false,
+                "blocks": [
+                  {
+                    "type": "paragraph",
+                    "inlines": [
+                      {
+                        "text": "Sous-tâche à faire"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]

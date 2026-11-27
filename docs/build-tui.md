@@ -76,6 +76,8 @@ tui/
     keys.rs     keys and mouse → sequences sent to programs
     layout.rs   split tree (n resizable panes per level)
     git.rs      calls to git and parsing of their output
+    files.rs    directory listing, git-ignored paths, Markdown discovery, preview reader
+    markdown.rs Markdown parser (pulldown-cmark) and ratatui renderer
     graph.rs    commit graph drawn with box characters
     config.rs   reads ~/.config/sidetty/config.toml
     themes.rs   reads ../themes/themes.toml (built into the binary)

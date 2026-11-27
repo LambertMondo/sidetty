@@ -1,0 +1,34 @@
+[
+  {
+    "type": "frontmatter",
+    "text": "title: Rapport de revue\nauthor: équipe\ntags: [rust, python]"
+  },
+  {
+    "type": "heading",
+    "level": 1,
+    "inlines": [
+      {
+        "text": "Contenu"
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Un paragraphe suivi d'un séparateur."
+      }
+    ]
+  },
+  {
+    "type": "rule"
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Fin du document."
+      }
+    ]
+  }
+]

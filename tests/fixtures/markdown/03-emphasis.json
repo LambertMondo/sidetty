@@ -1,0 +1,133 @@
+[
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Du "
+      },
+      {
+        "text": "texte en italique",
+        "italic": true
+      },
+      {
+        "text": " et du "
+      },
+      {
+        "text": "texte en gras",
+        "bold": true
+      },
+      {
+        "text": " et "
+      },
+      {
+        "text": "les deux",
+        "bold": true,
+        "italic": true
+      },
+      {
+        "text": "."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Avec tirets bas : "
+      },
+      {
+        "text": "italique",
+        "italic": true
+      },
+      {
+        "text": ", "
+      },
+      {
+        "text": "gras",
+        "bold": true
+      },
+      {
+        "text": ", "
+      },
+      {
+        "text": "gras italique",
+        "bold": true,
+        "italic": true
+      },
+      {
+        "text": "."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Imbriqué : "
+      },
+      {
+        "text": "gras avec ",
+        "bold": true
+      },
+      {
+        "text": "italique",
+        "bold": true,
+        "italic": true
+      },
+      {
+        "text": " au milieu",
+        "bold": true
+      },
+      {
+        "text": " et "
+      },
+      {
+        "text": "italique avec ",
+        "italic": true
+      },
+      {
+        "text": "gras",
+        "bold": true,
+        "italic": true
+      },
+      {
+        "text": " dedans",
+        "italic": true
+      },
+      {
+        "text": "."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Dans un mot : foo_bar_baz et snake_case_ident ne changent pas."
+      }
+    ]
+  },
+  {
+    "type": "paragraph",
+    "inlines": [
+      {
+        "text": "Barré : "
+      },
+      {
+        "text": "supprimé",
+        "strike": true
+      },
+      {
+        "text": " et "
+      },
+      {
+        "text": "gras barré",
+        "bold": true,
+        "strike": true
+      },
+      {
+        "text": "."
+      }
+    ]
+  }
+]
