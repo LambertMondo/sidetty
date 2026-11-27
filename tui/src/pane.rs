@@ -6,7 +6,9 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::cell::RefCell;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -66,6 +68,35 @@ impl EventListener for Listener {
     }
 }
 
+/// Délai pendant lequel un programme qui vient d'écrire est considéré « au travail ».
+pub const BUSY_WINDOW: Duration = Duration::from_millis(1500);
+
+/// État d'un terminal, affiché dans les onglets.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaneState {
+    #[default]
+    /// Le shell attend : rien ne tourne.
+    Idle,
+    /// Un programme est lancé mais n'écrit rien en ce moment.
+    Running,
+    /// Un programme est lancé et produit de la sortie.
+    Busy,
+}
+
+impl PaneState {
+    pub fn symbol(self) -> &'static str {
+        const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        match self {
+            PaneState::Idle => "○",
+            PaneState::Running => "●",
+            PaneState::Busy => {
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                SPINNER[(ms / 120) as usize % SPINNER.len()]
+            }
+        }
+    }
+}
+
 /// Résultat du dessin d'un terminal.
 pub struct RenderInfo {
     pub cursor: Option<Position>,
@@ -82,7 +113,11 @@ pub struct Pane {
     sender: EventLoopSender,
     pub pending: Arc<AtomicBool>,
     pub size: Size,
-    pub title: String,
+    /// Titre posé par le programme en cours (ex. Claude Code) ; None quand le shell est au repos.
+    pub program_title: Option<String>,
+    /// Dernière sortie reçue : « travaille » si récente.
+    pub last_output: Instant,
+    fg_cache: RefCell<(Instant, Option<String>)>,
     pub start_dir: PathBuf,
     child_pid: u32,
     master_fd: i32,
@@ -119,7 +154,9 @@ impl Pane {
             sender,
             pending,
             size,
-            title: String::new(),
+            program_title: None,
+            last_output: Instant::now(),
+            fg_cache: RefCell::new((Instant::now() - Duration::from_secs(1), None)),
             start_dir: cwd.to_path_buf(),
             child_pid,
             master_fd,
@@ -191,12 +228,48 @@ impl Pane {
         std::fs::read_link(format!("/proc/{}/cwd", self.child_pid)).unwrap_or_else(|_| self.start_dir.clone())
     }
 
-    pub fn display_title(&self) -> String {
-        if !self.title.is_empty() {
-            return self.title.clone();
+    /// Programme au premier plan, mis en cache 300 ms (appelé à chaque image).
+    pub fn foreground_cached(&self) -> Option<String> {
+        let mut cache = self.fg_cache.borrow_mut();
+        if cache.0.elapsed() > Duration::from_millis(300) {
+            *cache = (Instant::now(), self.foreground_process());
         }
-        let dir = self.current_dir();
-        dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
+        cache.1.clone()
+    }
+
+    pub fn state(&self) -> PaneState {
+        match self.foreground_cached() {
+            None => PaneState::Idle,
+            Some(_) if self.last_output.elapsed() < BUSY_WINDOW => PaneState::Busy,
+            Some(_) => PaneState::Running,
+        }
+    }
+
+    /// Nom affiché dans l'onglet : le dossier quand le shell est au repos (le titre
+    /// « utilisateur@machine: chemin » posé par l'invite est ignoré), sinon le titre
+    /// donné par le programme en cours, ou son nom.
+    pub fn display_title(&self) -> String {
+        match self.foreground_cached() {
+            None => {
+                let dir = self.current_dir();
+                if dir == crate::util::home_dir() {
+                    "~".into()
+                } else {
+                    dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
+                }
+            }
+            Some(name) => match &self.program_title {
+                Some(title) if !title.trim().is_empty() => title.trim().to_string(),
+                _ => name,
+            },
+        }
+    }
+
+    /// Le programme a changé le titre du terminal.
+    pub fn set_title(&mut self, title: String) {
+        // Titre posé par l'invite du shell (au repos) : ignoré.
+        self.fg_cache.borrow_mut().0 = Instant::now() - Duration::from_secs(1);
+        self.program_title = if self.foreground_cached().is_some() { Some(title) } else { None };
     }
 
     // -- sélection à la souris ------------------------------------------------ //

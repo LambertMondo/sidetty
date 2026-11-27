@@ -59,6 +59,10 @@ class ProjectView(Gtk.Box):
         for widget in (title, hint, button):
             empty.append(widget)
 
+        # État des onglets (repos, programme lancé, au travail) : mis à jour régulièrement,
+        # car rien ne signale le lancement ou la fin d'une commande.
+        GLib.timeout_add(700, self._refresh_tab_states)
+
         self.stack = Gtk.Stack(vexpand=True)
         self.stack.add_named(tabs, "tabs")
         self.stack.add_named(empty, "empty")
@@ -77,10 +81,24 @@ class ProjectView(Gtk.Box):
         tab.connect("title-updated", lambda t: self._update_page_title(page, t))
         tab.connect("activity", lambda *_: self.window.on_terminal_activity(self.project, "output"))
         tab.connect("attention", lambda *_: self._on_attention(page))
-        tab.connect("empty", lambda *_: self.tab_view.close_page(page))
+        # Le dernier shell de l'onglet s'est terminé : on ferme l'onglet, sauf s'il l'est déjà.
+        tab.connect("empty", lambda t: None if t.closed else self.tab_view.close_page(page))
         self.tab_view.set_selected_page(page)
         GLib.idle_add(tab.focus_active)
         return tab
+
+    def _refresh_tab_states(self):
+        if self.get_root() is None:
+            return False  # vue fermée
+        for tab in self.terminal_tabs():
+            page = self.tab_view.get_page(tab)
+            title = tab.title()
+            if page.get_title() != title:
+                page.set_title(title)
+            busy = tab.is_busy()
+            if page.get_loading() != busy:
+                page.set_loading(busy)
+        return True
 
     def _update_page_title(self, page, tab):
         page.set_title(tab.title())
@@ -137,6 +155,11 @@ class ProjectView(Gtk.Box):
             if tab.zoomed:
                 tab.unzoom()
             tab.queue_rebalance(focus=tab.active)
+
+    def close_current_tab(self):
+        page = self.tab_view.get_selected_page()
+        if page is not None:
+            self.tab_view.close_page(page)
 
     def close_current_pane(self):
         page = self.tab_view.get_selected_page()
@@ -195,6 +218,7 @@ class ProjectView(Gtk.Box):
 
                 def confirmed():
                     child.force_close = True
+                    child.closed = True
                     child.terminate_all()
                     view.close_page_finish(page, True)
 
@@ -206,8 +230,10 @@ class ProjectView(Gtk.Box):
                     on_cancel=lambda: view.close_page_finish(page, False),
                 )
                 return True
+            child.closed = True
             child.terminate_all()
         elif isinstance(child, TerminalTab):
+            child.closed = True
             child.terminate_all()
         elif isinstance(child, DiffView):
             self.special_pages.pop(getattr(child, "page_key", None), None)

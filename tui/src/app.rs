@@ -204,6 +204,7 @@ pub enum Pending {
     RemoveProject(PathBuf),
     Quit,
     ClosePane(PaneId),
+    CloseTab(usize),
     Merge(String),
     DeleteBranch(String),
     AbortOperation(String),
@@ -237,6 +238,7 @@ pub enum Action {
     Equalize,
     NextTab,
     PrevTab,
+    CloseTab,
     Focus(i32, i32),
     AddProject,
     NextProject,
@@ -350,6 +352,7 @@ pub fn filter_entries(entries: Vec<Entry>, filter: &str) -> Vec<Entry> {
 pub struct HitMap {
     pub panes: Vec<(PaneId, Rect)>,
     pub tabs: Vec<(usize, Rect)>,
+    pub tab_close: Vec<(usize, Rect)>,
     pub new_tab: Option<Rect>,
     pub projects: Vec<(usize, Rect)>,
     pub add_project: Option<Rect>,
@@ -688,6 +691,47 @@ impl App {
             Some(Tab::Doc { .. }) => self.close_doc_tab(),
             None => {}
         }
+    }
+
+    /// Ferme un onglet entier (tous ses terminaux), après confirmation si un programme tourne.
+    pub fn close_tab(&mut self, index: usize, ask: bool) {
+        let Some(project) = self.project() else { return };
+        match project.tabs.get(index) {
+            None => {}
+            Some(Tab::Doc { .. }) => {
+                if let Some(project) = self.project_mut() {
+                    project.tabs.remove(index);
+                    if project.active_tab >= project.tabs.len() {
+                        project.active_tab = project.tabs.len().saturating_sub(1);
+                    }
+                }
+            }
+            Some(Tab::Term { root, .. }) => {
+                let ids = root.panes();
+                if ask {
+                    let running: Vec<String> = ids.iter().filter_map(|id| self.panes.get(id).and_then(|p| p.foreground_process())).collect();
+                    if !running.is_empty() {
+                        self.modal = Modal::Confirm {
+                            title: "Fermer cet onglet ?".into(),
+                            body: format!("Toujours en cours d'exécution : {}.", running.join(", ")),
+                            action: Pending::CloseTab(index),
+                        };
+                        return;
+                    }
+                }
+                for id in &ids {
+                    self.pane_project.remove(id);
+                    self.panes.remove(id);
+                }
+                if let Some(project) = self.project_mut() {
+                    project.tabs.remove(index);
+                    if project.active_tab > index || project.active_tab >= project.tabs.len() {
+                        project.active_tab = project.active_tab.saturating_sub(1).min(project.tabs.len().saturating_sub(1));
+                    }
+                }
+            }
+        }
+        self.dirty = true;
     }
 
     fn close_doc_tab(&mut self) {
@@ -1089,6 +1133,7 @@ impl App {
         match event {
             TermEvent::Wakeup => {
                 pane.pending.store(false, std::sync::atomic::Ordering::Release);
+                pane.last_output = Instant::now();
                 self.dirty = true;
                 if let Some(path) = self.pane_project.get(&id).cloned() {
                     if let Some(index) = self.project_index(&path) {
@@ -1106,11 +1151,11 @@ impl App {
                 }
             }
             TermEvent::Title(title) => {
-                pane.title = title;
+                pane.set_title(title);
                 self.dirty = true;
             }
             TermEvent::ResetTitle => {
-                pane.title.clear();
+                pane.program_title = None;
                 self.dirty = true;
             }
             TermEvent::PtyWrite(text) => pane.write(text.into_bytes()),
@@ -1286,8 +1331,11 @@ impl App {
                 }
             }
         }
-        // La pastille « en cours » clignote : on redessine deux fois par seconde.
-        if self.projects.iter().any(|p| p.activity == Activity::Running) {
+        // La pastille « en cours » clignote et l'indicateur des onglets tourne :
+        // on redessine tant qu'un terminal vient d'écrire (et une fois juste après).
+        if self.projects.iter().any(|p| p.activity == Activity::Running)
+            || self.panes.values().any(|p| p.last_output.elapsed() < crate::pane::BUSY_WINDOW + Duration::from_millis(400))
+        {
             self.dirty = true;
         }
         for i in 0..self.projects.len() {
@@ -1420,6 +1468,7 @@ impl App {
         v.push(e("Terminal : diviser à droite", "Alt+Maj+D", Action::SplitRight));
         v.push(e("Terminal : diviser en bas", "Alt+Maj+E", Action::SplitDown));
         v.push(e("Terminal : fermer le panneau", "Alt+Maj+W", Action::ClosePane));
+        v.push(e("Terminal : fermer l'onglet", "", Action::CloseTab));
         v.push(e("Terminal : plein écran du panneau", "Alt+Maj+Z", Action::Zoom));
         v.push(e("Terminal : égaliser les panneaux", "", Action::Equalize));
         v.push(e("Terminal : onglet suivant", "Alt+Maj+N", Action::NextTab));
@@ -1477,6 +1526,11 @@ impl App {
                     if let Some(Tab::Term { root, .. }) = project.tabs.get_mut(project.active_tab) {
                         root.equalize();
                     }
+                }
+            }
+            Action::CloseTab => {
+                if let Some(index) = self.project().map(|p| p.active_tab) {
+                    self.close_tab(index, true);
                 }
             }
             Action::NextTab => self.cycle_tab(1),
@@ -1983,6 +2037,7 @@ impl App {
             Pending::RemoveProject(path) => self.remove_project(&path),
             Pending::Quit => self.quit = true,
             Pending::ClosePane(id) => self.close_pane(id, false),
+            Pending::CloseTab(index) => self.close_tab(index, false),
             Pending::Merge(name) => {
                 let msg = format!("« {name} » fusionnée");
                 self.git_op(&format!("Fusion de {name}"), Some(msg), false, move |r| r.merge(&name));
@@ -2058,7 +2113,17 @@ impl App {
         }
         let pane_at = self.hit.panes.iter().find(|(_, r)| inside(r)).map(|(id, r)| (*id, *r));
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Middle) if self.hit.tabs.iter().any(|(_, r)| inside(r)) => {
+                if let Some((i, _)) = self.hit.tabs.iter().find(|(_, r)| inside(r)) {
+                    let i = *i;
+                    self.close_tab(i, true);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((i, _)) = self.hit.tab_close.iter().find(|(_, r)| inside(r)) {
+                    let i = *i;
+                    return self.close_tab(i, true);
+                }
                 if let Some((i, _)) = self.hit.tabs.iter().find(|(_, r)| inside(r)) {
                     let i = *i;
                     return self.select_tab(i);

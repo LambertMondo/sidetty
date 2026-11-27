@@ -55,6 +55,9 @@ It comes in two flavours with the same features:
   parts. Drag a separator to resize.
 - Full-screen a pane and come back (Alt+Shift+Z). Move between panes with
   Alt+Shift+arrows.
+- Every tab tells you what is going on: **○ folder** when the shell is idle,
+  **● program** while something runs (with the title it sets, e.g. Claude Code),
+  and a spinner while it is producing output. Close a tab with its **×**.
 - Programs that use the mouse (Claude Code, vim, htop…) receive it. Elsewhere,
   drag to select and copy.
 

@@ -11,6 +11,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{filter_branches, filter_entries, Action, Activity, App, Focus, HitMap, Modal, PaletteKind, Section, Tab, TextInput};
 use crate::logo::{self, Tone};
+use crate::pane::PaneState;
 use crate::git::{Group, RefKind};
 use crate::layout::Dir;
 use crate::util;
@@ -144,30 +145,51 @@ impl App {
         let project = &self.projects[index];
         let buf = f.buffer_mut();
         for (i, tab) in project.tabs.iter().enumerate() {
-            let title = match tab {
+            // Contenu : numéro, état (○ repos, ● programme lancé, ⠋ au travail), nom, croix.
+            let (state, name) = match tab {
                 Tab::Term { active, root, zoomed } => {
-                    let name = self.panes.get(active).map(|p| p.display_title()).unwrap_or_default();
+                    let pane = self.panes.get(active);
+                    let state = pane.map(|p| p.state()).unwrap_or(PaneState::Idle);
+                    let mut name = fit(&pane.map(|p| p.display_title()).unwrap_or_default(), 22);
                     let count = root.panes().len();
                     if count > 1 {
-                        format!(" {} {} ⊞{count}{} ", i + 1, fit(&name, 20), if *zoomed { " ⛶" } else { "" })
-                    } else {
-                        format!(" {} {} ", i + 1, fit(&name, 24))
+                        name = format!("{name} ⊞{count}{}", if *zoomed { " ⛶" } else { "" });
                     }
+                    (Some(state), name)
                 }
-                Tab::Doc { title, .. } => format!(" {} ", fit(title, 28)),
+                Tab::Doc { title, .. } => (None, fit(title, 28)),
             };
-            let w = (title.width() as u16).min(right.saturating_sub(x));
-            if w == 0 {
-                break;
-            }
-            let style = if i == project.active_tab {
+            let is_active = i == project.active_tab;
+            let base = if is_active {
                 Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
             } else {
                 Style::new().fg(Color::Gray).bg(Color::Indexed(236))
             };
-            buf.set_stringn(x, tabs_row.y, &title, w as usize, style);
-            self.hit.tabs.push((i, Rect::new(x, tabs_row.y, w, 1)));
-            x += w + 1;
+            let state_style = match state {
+                _ if is_active => base,
+                Some(PaneState::Idle) => base.fg(Color::DarkGray),
+                Some(_) => base.fg(Color::Green),
+                None => base,
+            };
+            let mut parts: Vec<(String, Style)> = vec![(format!(" {} ", i + 1), base)];
+            if let Some(state) = state {
+                parts.push((format!("{} ", state.symbol()), state_style));
+            }
+            parts.push((format!("{name} "), base));
+            let close = (" × ".to_string(), if is_active { base } else { base.fg(Color::DarkGray) });
+            let width: u16 = parts.iter().chain(std::iter::once(&close)).map(|(t, _)| t.width() as u16).sum();
+            if x + width > right {
+                break;
+            }
+            let start = x;
+            for (text, style) in &parts {
+                buf.set_string(x, tabs_row.y, text, *style);
+                x += text.width() as u16;
+            }
+            buf.set_string(x, tabs_row.y, &close.0, close.1);
+            self.hit.tab_close.push((i, Rect::new(x, tabs_row.y, 3, 1)));
+            self.hit.tabs.push((i, Rect::new(start, tabs_row.y, x - start, 1)));
+            x += 3 + 1;
         }
         if x + 3 <= right {
             buf.set_string(x, tabs_row.y, " + ", Style::new().fg(ACCENT));
@@ -209,14 +231,16 @@ impl App {
                 for (id, rect) in panes {
                     let mut pane_area = rect;
                     if multiple && rect.height > 2 {
-                        let title = self.panes.get(&id).map(|p| p.display_title()).unwrap_or_default();
+                        let (title, state) = self.panes.get(&id).map(|p| (p.display_title(), p.state())).unwrap_or_default();
                         let is_active = id == active;
                         let style = if is_active { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { dim() };
-                        let mark = if is_active { "●" } else { "○" };
-                        let label = fit(&format!(" {mark} {title} "), rect.width as usize);
+                        let state_style = if state == PaneState::Idle { dim() } else { Style::new().fg(Color::Green) };
                         let buf = f.buffer_mut();
                         buf.set_string(rect.x, rect.y, "─".repeat(rect.width as usize), dim());
-                        buf.set_string(rect.x, rect.y, label, style);
+                        buf.set_string(rect.x, rect.y, " ", style);
+                        buf.set_string(rect.x + 1, rect.y, state.symbol(), state_style);
+                        let label = fit(&format!(" {title} "), rect.width.saturating_sub(2) as usize);
+                        buf.set_string(rect.x + 2, rect.y, label, style);
                         pane_area = Rect::new(rect.x, rect.y + 1, rect.width, rect.height - 1);
                     }
                     if let Some(pane) = self.panes.get_mut(&id) {

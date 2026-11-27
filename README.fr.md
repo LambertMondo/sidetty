@@ -55,6 +55,10 @@ Il existe en deux versions qui ont les mêmes fonctions :
   parts égales. Fais glisser un séparateur pour redimensionner.
 - Plein écran d'un panneau, puis retour (Alt+Maj+Z). Passage d'un panneau à
   l'autre avec Alt+Maj+flèches.
+- Chaque onglet indique ce qui se passe : **○ dossier** quand le shell est au
+  repos, **● programme** quand quelque chose tourne (avec le titre qu'il affiche,
+  par exemple Claude Code), et un indicateur qui tourne quand il produit de la
+  sortie. Une **×** ferme l'onglet.
 - Les programmes qui utilisent la souris (Claude Code, vim, htop…) la reçoivent.
   Ailleurs, glisser sélectionne et copie.
 

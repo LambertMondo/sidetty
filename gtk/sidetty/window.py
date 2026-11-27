@@ -553,6 +553,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("Terminal : diviser à droite", "Alt+Maj+D", act("win.split-right")),
             ("Terminal : diviser en bas", "Alt+Maj+E", act("win.split-down")),
             ("Terminal : fermer le panneau", "Alt+Maj+W", act("win.close-pane")),
+            ("Terminal : fermer l'onglet", "", lambda: self._with_view(lambda v: v.close_current_tab())),
             ("Terminal : plein écran du panneau", "Alt+Maj+Z", act("win.zoom-pane")),
             ("Terminal : égaliser les panneaux", "", act("win.equalize")),
             ("Terminal : onglet suivant", "Alt+Maj+N", act("win.next-tab")),

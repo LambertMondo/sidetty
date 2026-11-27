@@ -3,11 +3,13 @@
 import os
 import shlex
 import signal
+import time
 
 from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango, Vte
 
 from .logo import LogoArea
 
+BUSY_WINDOW = 1.5  # secondes : un programme qui vient d'écrire est « au travail »
 PCRE2_UTF = 0x00080000
 PCRE2_UCP = 0x00020000
 PCRE2_MULTILINE = 0x00000400
@@ -36,6 +38,8 @@ class Terminal(Vte.Terminal):
         self.child_pid = -1
         self.has_exited = False
         self.title = ""
+        self.program_title = None  # titre posé par le programme en cours (ex. Claude Code)
+        self.last_output = 0.0
         self._popover = None
         self._menu_link = None
 
@@ -61,7 +65,7 @@ class Terminal(Vte.Terminal):
 
         self.connect("child-exited", self._on_child_exited)
         self.connect("bell", lambda *_: self.emit("attention"))
-        self.connect("contents-changed", lambda *_: self.emit("activity"))
+        self.connect("contents-changed", self._on_contents_changed)
         try:
             self.connect("termprop-changed", self._on_termprop_changed)  # VTE ≥ 0.78
         except TypeError:
@@ -166,17 +170,41 @@ class Terminal(Vte.Terminal):
         """colors : un thème de themes/themes.toml (foreground, background, palette)."""
         self.set_colors(_rgba(colors["foreground"]), _rgba(colors["background"]), [_rgba(c) for c in colors["palette"]])
 
-    def _on_window_title_changed(self, *_args):
-        self.title = self.get_window_title() or ""
+    def _on_contents_changed(self, *_args):
+        self.last_output = time.monotonic()
+        self.emit("activity")
+
+    def _set_title(self, value):
+        self.title = value or ""
+        # Le titre posé par l'invite du shell (« utilisateur@machine: chemin ») est ignoré.
+        self.program_title = self.title if self.foreground_process() else None
         self.emit("title-updated")
+
+    def _on_window_title_changed(self, *_args):
+        self._set_title(self.get_window_title())
 
     def _on_termprop_changed(self, _terminal, name):
         if name == Vte.TERMPROP_XTERM_TITLE:
             value = self.get_termprop_string(name)
             if isinstance(value, tuple):
                 value = value[0]
-            self.title = value or ""
-            self.emit("title-updated")
+            self._set_title(value)
+
+    def state(self):
+        """« idle » (shell au repos), « running » (programme lancé) ou « busy » (il écrit)."""
+        if self.foreground_process() is None:
+            return "idle"
+        return "busy" if time.monotonic() - self.last_output < BUSY_WINDOW else "running"
+
+    def label(self):
+        """Nom d'onglet : le dossier au repos, sinon le titre du programme ou son nom."""
+        name = self.foreground_process()
+        if name is None:
+            directory = self.current_dir()
+            if directory == os.path.expanduser("~"):
+                return "~"
+            return os.path.basename(directory.rstrip("/")) or "/"
+        return (self.program_title or "").strip() or name
 
     # -- clavier, souris, glisser-déposer -------------------------------------- #
 
@@ -339,6 +367,7 @@ class TerminalTab(Gtk.Box):
         self.factory = factory  # callable(cwd) -> Terminal
         self.active = None
         self.force_close = False
+        self.closed = False  # onglet déjà fermé : ignorer la sortie tardive des shells
         self.zoomed = []  # widgets masqués par le plein écran d'un panneau
         self.append(Pane(self._new_terminal(cwd)))
 
@@ -381,14 +410,21 @@ class TerminalTab(Gtk.Box):
         return found
 
     def title(self):
+        """Titre d'onglet : ○ repos ou ● programme lancé, puis le nom (comme la version terminal)."""
         term = self.active
-        if term is not None and self.zoomed:
-            return f"⛶ {term.title or os.path.basename(term.current_dir().rstrip('/'))}"
-        if term is not None and term.title:
-            return term.title
-        if term is not None:
-            return os.path.basename(term.current_dir().rstrip("/")) or "/"
-        return "Terminal"
+        if term is None:
+            return "Terminal"
+        symbol = "○" if term.state() == "idle" else "●"
+        title = f"{symbol} {term.label()}"
+        count = len(self.terminals())
+        if count > 1:
+            title += f" ⊞{count}"
+        if self.zoomed:
+            title = f"⛶ {title}"
+        return title
+
+    def is_busy(self):
+        return self.active is not None and self.active.state() == "busy"
 
     def running_processes(self):
         return [name for name in (t.foreground_process() for t in self.terminals()) if name]
