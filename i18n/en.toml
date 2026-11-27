@@ -586,3 +586,5 @@
 "Carré Agents" = "Agents panel"
 "Aide" = "Help"
 "Tu peux relancer cet assistant à tout moment : palette → Réglages : assistant de configuration…" = "You can run this assistant again at any time: palette → Settings: setup assistant…"
+"Assistant de configuration…" = "Setup assistant…"
+"La langue change au prochain lancement" = "Language changes on next launch"

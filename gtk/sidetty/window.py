@@ -48,14 +48,22 @@ class AgentsController:
         self.window = window
         self._inflight = False
         self._tick_count = 0
-        if not window.settings.get("agents", True):
+        self._running = False
+        if window.settings.get("agents", True):
+            self.start()
+
+    def start(self):
+        if self._running:
             return
+        self._running = True
+        self._tick_count = 0
         self._run_cleanup()
         GLib.timeout_add_seconds(1, self._tick)
         GLib.timeout_add_seconds(3600, self._run_cleanup)
 
     def _run_cleanup(self):
         if not self.window.settings.get("agents", True):
+            self._running = False
             return False
         directory = agent_mod.agents_dir()
         retention = self.window.settings.get("agents_retention_days", 7)
@@ -64,6 +72,7 @@ class AgentsController:
 
     def _tick(self):
         if not self.window.settings.get("agents", True):
+            self._running = False
             return False
         self._tick_count += 1
         all_projects = self._tick_count == 1 or (self._tick_count % 5 == 0)
@@ -274,6 +283,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         view = Gio.Menu()
         view.append(tr("Commandes…"), "win.palette")
         view.append_submenu(tr("Thème du terminal"), theme_menu)
+        view.append(tr("Assistant de configuration…"), "win.setup-assistant")
         menu.append_section(None, view)
         zoom = Gio.Menu()
         zoom.append(tr("Agrandir le texte"), "win.zoom-in")
@@ -376,6 +386,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("about", self._show_about),
             ("palette", self.show_palette),
             ("theme-menu", self.show_theme_palette),
+            ("setup-assistant", self.show_setup_assistant),
             ("zoom-pane", lambda: self._with_view(lambda v: v.toggle_zoom())),
             ("equalize", lambda: self._with_view(lambda v: v.equalize())),
             ("next-tab", lambda: self._with_view(lambda v: v.tab_view.select_next_page())),
@@ -694,6 +705,12 @@ class SidettyWindow(Adw.ApplicationWindow):
         else:
             manager.set_color_scheme(Adw.ColorScheme.FORCE_DARK if theme_store.is_dark(theme) else Adw.ColorScheme.FORCE_LIGHT)
 
+    def preview_theme(self, theme_id):
+        """Applique un thème en aperçu sans enregistrer ni afficher de toast."""
+        self.theme_id = theme_id if theme_id in self.themes else "system"
+        self.apply_color_scheme()
+        self._on_theme_changed()
+
     def set_theme(self, theme_id):
         self.theme_id = theme_id if theme_id in self.themes else "system"
         self.lookup_action("theme").set_state(GLib.Variant("s", self.theme_id))
@@ -702,6 +719,44 @@ class SidettyWindow(Adw.ApplicationWindow):
         name = self.themes[self.theme_id].get("name", self.theme_id) if self.theme_id in self.themes else tr("Système")
         self.toast(tr("Thème : {name}", name=name))
         self.save_state()
+
+    def set_agents_enabled(self, enabled):
+        self.settings["agents"] = bool(enabled)
+        if enabled:
+            self.agents_ctl.start()
+            self.agents_ctl.scan(all_projects=True)
+        else:
+            for project in self.projects:
+                project.agents = []
+                project.active_agents = 0
+                project.last_active_agent = None
+                self.projects_panel.update(project)
+            self.agents_panel.update(self.active)
+
+    def show_setup_assistant(self):
+        from .setup_window import SetupWindow
+
+        def on_done(*, skipped, outcome, lang_changed, errors):
+            if skipped:
+                self.lookup_action("theme").set_state(GLib.Variant("s", self.theme_id))
+                return
+            self.theme_id = outcome.theme_id if outcome.theme_id in self.themes else "system"
+            self.lookup_action("theme").set_state(GLib.Variant("s", self.theme_id))
+            self.apply_color_scheme()
+            self._on_theme_changed()
+            self.set_agents_enabled(outcome.agents_enabled)
+            for title, details in errors:
+                self.show_error(title, details)
+            if lang_changed:
+                self.toast(tr("La langue change au prochain lancement"))
+
+        SetupWindow(
+            self.app,
+            first_run_mode=False,
+            parent=self,
+            on_done=on_done,
+            on_preview_theme=self.preview_theme,
+        ).present()
 
     def _on_theme_changed(self, *_args):
         colors = self.terminal_colors()
@@ -788,6 +843,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Affichage : agrandir le graphe"), "", act("win.graph-bigger")),
             (tr("Affichage : réduire le graphe"), "", act("win.graph-smaller")),
             (tr("Affichage : thème…"), "", act("win.theme-menu")),
+            (tr("Réglages : assistant de configuration…"), "", act("win.setup-assistant")),
             (tr("Aide : raccourcis clavier"), tr("Alt+Maj+H"), act("win.shortcuts")),
             (tr("Quitter sidetty"), tr("Alt+Maj+Q"), lambda: self.close()),
         ]

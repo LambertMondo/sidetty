@@ -4,8 +4,9 @@ import os
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-from . import i18n
+from . import first_run, i18n
 from .config import APP_ID, DATA_DIR, State, load_settings
+from .setup_window import SetupWindow
 from .window import SidettyWindow
 
 # Mêmes lettres que la version terminal : Alt+Maj partout, Ctrl+Maj en plus ici
@@ -52,6 +53,9 @@ class SidettyApp(Adw.Application):
         self.settings = load_settings()
         i18n.init(self.settings.get("language"))
         self.state = State()
+        self._main_window = None
+        self._setup_window = None
+        self._pending_open_paths = []
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -78,28 +82,63 @@ class SidettyApp(Adw.Application):
             self.set_accels_for_action(action, accels)
 
     def do_activate(self):
-        window = self.get_active_window() or SidettyWindow(self)
+        if self._main_window is not None:
+            self._main_window.present()
+            return
+        if self._setup_window is not None:
+            self._setup_window.present()
+            return
+        if first_run.should_run_setup(bool(self.state.get("setup_done", False))):
+            self._setup_window = SetupWindow(self, first_run_mode=True, on_done=self._on_first_run_done)
+            self._setup_window.present()
+            return
+        self._open_main_window()
+
+    def _open_main_window(self, errors=()):
+        window = SidettyWindow(self)
+        self._main_window = window
+        window.connect("destroy", self._on_main_window_destroyed)
+        for path in self._pending_open_paths:
+            if os.path.isdir(path):
+                window.add_project(path, activate=True)
+        self._pending_open_paths.clear()
         window.present()
+        for title, details in errors:
+            window.show_error(title, details)
+
+    def _on_first_run_done(self, *, skipped, outcome, lang_changed, errors):
+        # Construire la fenêtre principale d'abord, puis laisser l'assistant se fermer
+        # (sinon GTK termine l'application quand sa dernière fenêtre se ferme).
+        self._setup_window = None
+        self._open_main_window(errors=errors)
+
+    def _on_main_window_destroyed(self, *_args):
+        self._main_window = None
 
     def do_open(self, files, _n_files, _hint):
+        paths = [p for f in files if (p := f.get_path()) and os.path.isdir(p)]
         self.activate()
-        window = self.get_active_window()
-        for file in files:
-            path = file.get_path()
-            if path and os.path.isdir(path):
-                window.add_project(path, activate=True)
+        if self._main_window is not None:
+            for path in paths:
+                self._main_window.add_project(path, activate=True)
+        else:
+            self._pending_open_paths.extend(paths)
 
     def _on_activate_project(self, _action, param):
         self.activate()
-        window = self.get_active_window()
+        window = self._main_window
+        if window is None:
+            return
         path = param.get_string()
         project = next((p for p in window.projects if p.path == path), None)
         if project is not None:
             window.activate_project(project)
 
     def _quit(self):
-        window = self.get_active_window()
-        if window is not None:
-            window.close()
+        if self._main_window is not None:
+            self._main_window.close()
+        elif self._setup_window is not None:
+            self._setup_window.force_close()
+            self._setup_window = None
         else:
             self.quit()

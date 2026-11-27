@@ -239,3 +239,16 @@ textview.diff-view > text {
 .preview-panel {
   border-left: 1px solid alpha(currentColor, 0.12);
 }
+
+/* Assistant de premier lancement */
+.setup-dots {
+  color: #3584e4;
+  font-size: 0.9em;
+  letter-spacing: 0.12em;
+}
+
+.setup-shortcut-key {
+  font-family: monospace;
+  font-weight: 700;
+  color: #3584e4;
+}

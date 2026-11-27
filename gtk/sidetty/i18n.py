@@ -77,6 +77,11 @@ def init(setting=None) -> None:
     _lang = detect(setting)
 
 
+def current() -> str:
+    """Renvoie la langue active (« fr » ou « en »)."""
+    return _lang
+
+
 def _substitute(template, values):
     if not values:
         return template

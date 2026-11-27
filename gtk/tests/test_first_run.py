@@ -1,0 +1,165 @@
+"""Tests de la logique de l'assistant de premier lancement (sans gi)."""
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from sidetty import agents, first_run, i18n, themes
+
+
+class SetupStateTest(unittest.TestCase):
+    def setUp(self):
+        self._saved_lang = i18n._lang
+        self.all_themes = themes.load()
+
+    def tearDown(self):
+        i18n._lang = self._saved_lang
+
+    def _make_state(self, *, first_run_mode=True, items=None, lang_setting="fr", original_lang="fr", system_lang="fr"):
+        return first_run.SetupState(
+            first_run=first_run_mode,
+            current_lang_setting=lang_setting,
+            original_lang=original_lang,
+            system_lang=system_lang,
+            current_theme_id="nord",
+            current_agents=True,
+            themes_dict=self.all_themes,
+            instruction_items=items or [],
+        )
+
+    def test_should_run_setup(self):
+        self.assertTrue(first_run.should_run_setup(False, {}))
+        self.assertTrue(first_run.should_run_setup(False, {"SIDETTY_NO_SETUP": ""}))
+        self.assertFalse(first_run.should_run_setup(True, {}))
+        self.assertFalse(first_run.should_run_setup(False, {"SIDETTY_NO_SETUP": "1"}))
+        self.assertFalse(first_run.should_run_setup(True, {"SIDETTY_NO_SETUP": "1"}))
+
+    def test_initial_language_first_run_vs_relaunch(self):
+        first = self._make_state(first_run_mode=True, lang_setting="fr", original_lang="fr", system_lang="fr")
+        self.assertEqual(first.language_choice, "en")
+        self.assertEqual(first.preview_lang(), "en")
+
+        relaunch = self._make_state(first_run_mode=False, lang_setting="fr", original_lang="fr", system_lang="en")
+        self.assertEqual(relaunch.language_choice, "fr")
+        self.assertEqual(relaunch.preview_lang(), "fr")
+
+        relaunch_auto = self._make_state(first_run_mode=False, lang_setting=None, original_lang="fr", system_lang="fr")
+        self.assertEqual(relaunch_auto.language_choice, "auto")
+        self.assertEqual(relaunch_auto.preview_lang(), "fr")
+
+    def test_step_progression_and_back_noop_on_first_step(self):
+        s = self._make_state()
+        self.assertEqual(s.step, first_run.Step.LANGUAGE)
+        self.assertEqual(s.step.dots(), "● ○ ○ ○")
+        self.assertFalse(s.back())
+        self.assertEqual(s.step, first_run.Step.LANGUAGE)
+
+        self.assertIsNone(s.next())
+        self.assertEqual(s.step, first_run.Step.THEME)
+        self.assertEqual(s.step.dots(), "● ● ○ ○")
+
+        self.assertIsNone(s.next())
+        self.assertEqual(s.step, first_run.Step.AGENTS)
+        self.assertEqual(s.step.dots(), "● ● ● ○")
+
+        self.assertIsNone(s.next())
+        self.assertEqual(s.step, first_run.Step.READY)
+        self.assertEqual(s.step.dots(), "● ● ● ●")
+
+        self.assertTrue(s.back())
+        self.assertEqual(s.step, first_run.Step.AGENTS)
+        self.assertIsNone(s.next())
+        outcome = s.next()
+        self.assertIsNotNone(outcome)
+        self.assertEqual(outcome.language_toml, '"en"')
+
+    def test_cancel_restores_original_previews(self):
+        s = self._make_state(first_run_mode=True, original_lang="fr", system_lang="fr")
+        self.assertEqual(s.select_language("auto"), "fr")
+        self.assertEqual(s.select_language("en"), "en")
+        self.assertEqual(s.select_theme("dracula"), "dracula")
+
+        cancel = s.cancel()
+        self.assertEqual(cancel.restore_lang, "fr")
+        self.assertEqual(cancel.restore_theme_id, "nord")
+
+    def test_instruction_items_locked_and_apply_outcome(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".claude").mkdir()
+            (home / ".codex").mkdir()
+            claude_md = home / ".claude" / "CLAUDE.md"
+            codex_md = home / ".codex" / "AGENTS.md"
+            claude_md.write_text("# Règles\n\n" + agents.INSTRUCTIONS_TEXT + "\n", encoding="utf-8")
+            codex_md.write_text("# Instructions\n", encoding="utf-8")
+
+            items = first_run.collect_instruction_items(home)
+            self.assertEqual(len(items), 2)
+            self.assertTrue(items[0].already_added)
+            self.assertTrue(items[0].checked)
+            self.assertFalse(items[1].already_added)
+            self.assertFalse(items[1].checked)
+
+            s = self._make_state(items=items)
+            # Le fichier déjà ajouté ne peut pas être décoché.
+            s.toggle_instruction(0, False)
+            self.assertTrue(s.instruction_items[0].checked)
+
+            # Cocher Codex et terminer.
+            s.toggle_instruction(1, True)
+            s.select_language("fr")
+            s.select_theme("tokyo-night")
+            outcome = s.finish()
+            self.assertEqual(outcome.language_setting, "fr")
+            self.assertEqual(outcome.language_toml, '"fr"')
+            self.assertEqual(outcome.effective_lang, "fr")
+            self.assertEqual(outcome.theme_id, "tokyo-night")
+            self.assertTrue(outcome.agents_enabled)
+            self.assertEqual(outcome.instruction_files_to_write, [codex_md])
+
+            cfg = home / "config.toml"
+            errors = first_run.apply_setup_outcome(outcome, cfg)
+            self.assertEqual(errors, [])
+            self.assertEqual(cfg.read_text(encoding="utf-8"), 'language = "fr"\nagents = true\n')
+            self.assertIn(agents.INSTRUCTIONS_START, codex_md.read_text(encoding="utf-8"))
+
+            # Désactiver le carré Agents n'écrit aucun fichier d'instructions.
+            s.set_agents_enabled(False)
+            outcome2 = s.finish()
+            self.assertFalse(outcome2.agents_enabled)
+            self.assertEqual(outcome2.instruction_files_to_write, [])
+
+    def test_apply_outcome_continues_on_config_or_file_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / "config.toml"
+            cfg.write_text("language = [\n", encoding="utf-8")
+            good = root / "AGENTS.md"
+            good.write_text("# OK\n", encoding="utf-8")
+
+            outcome = first_run.SetupOutcome(
+                language_setting="en",
+                language_toml='"en"',
+                effective_lang="en",
+                theme_id="system",
+                agents_enabled=True,
+                instruction_files_to_write=[good],
+            )
+            errors = first_run.apply_setup_outcome(outcome, cfg)
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(errors[0][0], "config.toml")
+            # config.toml cassé reste intact, mais le fichier d'instructions a bien été écrit.
+            self.assertEqual(cfg.read_text(encoding="utf-8"), "language = [\n")
+            self.assertIn(agents.INSTRUCTIONS_START, good.read_text(encoding="utf-8"))
+
+    def test_legacy_state_json_without_setup_done(self):
+        legacy = json.loads('{"projects": ["/tmp/demo"], "terminal_theme": "nord"}')
+        self.assertFalse(bool(legacy.get("setup_done", False)))
+        legacy["setup_done"] = True
+        reloaded = json.loads(json.dumps(legacy))
+        self.assertTrue(reloaded.get("setup_done", False))
+
+
+if __name__ == "__main__":
+    unittest.main()
