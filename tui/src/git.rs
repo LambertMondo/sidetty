@@ -292,7 +292,9 @@ pub fn parse_status(data: &[u8]) -> Status {
         let kind = rec.as_bytes()[0];
         match kind {
             b'#' => {
-                let body = &rec[2..];
+                let Some(body) = rec.strip_prefix("# ") else {
+                    continue;
+                };
                 let (key, value) = body.split_once(' ').unwrap_or((body, ""));
                 match key {
                     "branch.oid" => st.oid = (value != "(initial)").then(|| value.to_string()),
@@ -314,6 +316,9 @@ pub fn parse_status(data: &[u8]) -> Status {
                     continue;
                 }
                 let xy: Vec<char> = fields[1].chars().collect();
+                if xy.len() < 2 {
+                    continue;
+                }
                 let path = fields[n - 1].to_string();
                 let mut orig = None;
                 if kind == b'2' && i < parts.len() {
@@ -339,7 +344,11 @@ pub fn parse_status(data: &[u8]) -> Status {
                     st.conflicts.push(Change { path: path.to_string(), code: '!', group: Group::Conflict, orig_path: None });
                 }
             }
-            b'?' => st.untracked.push(Change { path: rec[2..].to_string(), code: 'U', group: Group::Untracked, orig_path: None }),
+            b'?' => {
+                if let Some(path) = rec.strip_prefix("? ").filter(|p| !p.is_empty()) {
+                    st.untracked.push(Change { path: path.to_string(), code: 'U', group: Group::Untracked, orig_path: None });
+                }
+            }
             _ => {}
         }
     }
@@ -776,9 +785,4 @@ pub fn claude_available() -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|p| p.join("claude").is_file()))
         .unwrap_or(false)
-}
-
-#[allow(dead_code)]
-pub fn wait(d: Duration) {
-    std::thread::sleep(d);
 }

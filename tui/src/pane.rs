@@ -327,6 +327,7 @@ impl Pane {
         let mut last_row: Option<u16> = None;
         let offset = content.display_offset as i32;
         let selection = content.selection;
+        let mut symbol = String::with_capacity(4);
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + offset;
             let col = indexed.point.column.0;
@@ -344,7 +345,7 @@ impl Pane {
             if cell.c != ' ' && cell.c != '\0' {
                 last_row = Some(last_row.map_or(row as u16, |r| r.max(row as u16)));
             }
-            let mut symbol = String::with_capacity(4);
+            symbol.clear();
             symbol.push(if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c });
             if let Some(extra) = cell.zerowidth() {
                 symbol.extend(extra);
@@ -391,7 +392,7 @@ impl Pane {
         let at_bottom = content.display_offset == 0;
         drop(term);
         // « Vide » : le shell est au repos (aucun programme lancé), on voit le bas de l'écran.
-        let idle = at_bottom && self.foreground_process().is_none();
+        let idle = at_bottom && self.foreground_cached().is_none();
         RenderInfo { cursor: position, used_rows: used + 1, fresh: idle }
     }
 }

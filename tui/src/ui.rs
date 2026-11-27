@@ -1,7 +1,5 @@
 //! Dessin de l'interface : barre latérale (projets, git, graphe), onglets, terminaux, fenêtres.
 
-use std::path::Path;
-
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -26,6 +24,9 @@ fn dim() -> Style {
 
 /// Tronque à `width` colonnes d'affichage (avec « … »).
 fn fit(s: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     if s.width() <= width {
         return s.to_string();
     }
@@ -210,7 +211,10 @@ impl App {
             Some(Tab::Doc { subtitle, lines, scroll, loading, .. }) => {
                 let [head, text] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);
                 let info = if *loading { format!("{subtitle}  (chargement…)") } else { subtitle.clone() };
-                f.buffer_mut().set_stringn(head.x + 1, head.y, fit(&info, head.width as usize - 1), head.width as usize, dim());
+                if head.width > 1 {
+                    let max_w = (head.width as usize).saturating_sub(1);
+                    f.buffer_mut().set_stringn(head.x + 1, head.y, fit(&info, max_w), max_w, dim());
+                }
                 let visible: Vec<Line> = lines.iter().skip(*scroll).take(text.height as usize).cloned().collect();
                 f.render_widget(Paragraph::new(visible), text);
                 self.hit.doc_area = Some(text);
@@ -402,7 +406,9 @@ impl App {
         } else {
             Line::from(vec![Span::styled("✎ ", Style::new().fg(ACCENT)), Span::raw(fit(first, width.saturating_sub(2)))])
         };
-        self.hit.commit_box = Some(Rect::new(inner.x, inner.y, inner.width, 1));
+        if inner.height >= 1 {
+            self.hit.commit_box = Some(Rect::new(inner.x, inner.y, inner.width, 1));
+        }
         lines.push(msg_line);
         let label = if !st.staged.is_empty() {
             "✓ Commit"
@@ -413,8 +419,13 @@ impl App {
         };
         let ready = !project.draft.trim().is_empty() && st.has_changes();
         let button_style = if ready { Style::new().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD) } else { dim().add_modifier(Modifier::BOLD) };
+        let button_text = format!(" {label} ");
+        let button_w = (button_text.width() as u16).min(inner.width);
+        if inner.height >= 2 && button_w > 0 {
+            self.hit.commit_button = Some(Rect::new(inner.x, inner.y + 1, button_w, 1));
+        }
         lines.push(Line::from(vec![
-            Span::styled(format!(" {label} "), button_style),
+            Span::styled(button_text, button_style),
             Span::styled(if self.ai_available { "  g : message par Claude" } else { "" }, dim()),
         ]));
         if let Some(op) = &st.operation {
@@ -476,7 +487,7 @@ impl App {
         if selected_row < self.change_offset {
             self.change_offset = selected_row.saturating_sub(1);
         } else if selected_row >= self.change_offset + list_height {
-            self.change_offset = selected_row + 1 - list_height;
+            self.change_offset = (selected_row + 1).saturating_sub(list_height);
         }
         self.change_offset = self.change_offset.min(rows.len().saturating_sub(list_height));
         for (row, (index, line)) in rows.into_iter().enumerate().skip(self.change_offset).take(list_height) {
@@ -515,7 +526,7 @@ impl App {
         if self.sel_commit < self.graph_offset {
             self.graph_offset = self.sel_commit;
         } else if self.sel_commit >= self.graph_offset + height {
-            self.graph_offset = self.sel_commit + 1 - height;
+            self.graph_offset = (self.sel_commit + 1).saturating_sub(height);
         }
         let Some(project) = self.project() else { return };
         let head = project.status.as_ref().and_then(|s| s.oid.clone());
@@ -793,8 +804,8 @@ fn render_input(f: &mut Frame, input: &TextInput, area: Rect, show_cursor: bool)
         .collect();
     f.render_widget(Paragraph::new(visible), area);
     if show_cursor {
-        let x = area.x + (col - left) as u16;
-        let y = area.y + (line_index - top) as u16;
+        let x = area.x + col.saturating_sub(left) as u16;
+        let y = area.y + line_index.saturating_sub(top) as u16;
         if x < area.right() && y < area.bottom() {
             f.set_cursor_position(Position::new(x, y));
         }
@@ -890,9 +901,4 @@ pub fn render_diff(text: &str) -> Vec<Line<'static>> {
         }
     }
     out
-}
-
-#[allow(dead_code)]
-fn file_name(path: &str) -> String {
-    Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }

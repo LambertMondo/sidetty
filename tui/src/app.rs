@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use alacritty_terminal::event::{Event as TermEvent, WindowSize};
 use alacritty_terminal::term::TermMode;
@@ -29,6 +29,7 @@ use crate::util;
 const POLL_OTHERS: Duration = Duration::from_secs(30);
 const QUIET_AFTER: Duration = Duration::from_secs(4);
 const GRAPH_PAGE: usize = 300;
+const GIT_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 pub enum AppEvent {
     Input(Event),
@@ -372,6 +373,7 @@ pub struct HitMap {
     pub changes_area: Rect,
     pub graph_area: Rect,
     pub commit_box: Option<Rect>,
+    pub commit_button: Option<Rect>,
     pub doc_area: Option<Rect>,
     pub main_area: Rect,
     pub sidebar_area: Rect,
@@ -419,6 +421,9 @@ pub struct App {
     pub quit: bool,
     pub dirty: bool,
     last_others_poll: Instant,
+    last_git_watch: Instant,
+    /// Dernière empreinte (git_dir, mtime de git_dir, mtime de refs/heads) du projet actif.
+    git_watch_state: Option<(PathBuf, Option<SystemTime>, Option<SystemTime>)>,
 }
 
 impl App {
@@ -461,6 +466,8 @@ impl App {
             quit: false,
             dirty: true,
             last_others_poll: Instant::now(),
+            last_git_watch: Instant::now() - Duration::from_secs(1),
+            git_watch_state: None,
         };
         for path in &state.projects {
             if path.is_dir() {
@@ -530,6 +537,7 @@ impl App {
             return;
         }
         self.active = Some(index);
+        self.git_watch_state = None;
         self.sel_project = index;
         self.sel_change = 0;
         self.change_offset = 0;
@@ -1354,6 +1362,27 @@ impl App {
     /// Appelé régulièrement : rafraîchissements git, pastilles d'activité, messages.
     pub fn tick(&mut self) {
         let now = Instant::now();
+        // Surveillance légère de .git sans dépendance : git met à jour index, HEAD et
+        // refs par renommage de fichiers .lock, ce qui modifie le mtime des dossiers.
+        if now.duration_since(self.last_git_watch) >= GIT_WATCH_INTERVAL {
+            self.last_git_watch = now;
+            if let Some(index) = self.active {
+                if let Some(git_dir) = self.projects[index].repo.as_ref().map(|r| r.git_dir.clone()) {
+                    let (m1, m2) = git_dir_mtimes(&git_dir);
+                    let current = (git_dir, m1, m2);
+                    if let Some(prev) = &self.git_watch_state {
+                        if prev.0 == current.0 && (prev.1 != current.1 || prev.2 != current.2) {
+                            self.request_refresh(index, Duration::from_millis(300), true);
+                        }
+                    }
+                    self.git_watch_state = Some(current);
+                } else {
+                    self.git_watch_state = None;
+                }
+            } else {
+                self.git_watch_state = None;
+            }
+        }
         if let Some(index) = self.active {
             let p = &self.projects[index];
             if self.focused_window && p.refresh_due.is_none() && !p.inflight && now.duration_since(p.last_poll) >= self.settings.poll_interval {
@@ -2112,8 +2141,21 @@ impl App {
                 }
             }
             if let MouseEventKind::ScrollDown | MouseEventKind::ScrollUp = mouse.kind {
-                if let Modal::Palette { selected, .. } = &mut self.modal {
-                    *selected = if matches!(mouse.kind, MouseEventKind::ScrollUp) { selected.saturating_sub(1) } else { *selected + 1 };
+                let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+                match &self.modal {
+                    Modal::Palette { filter, kind, .. } => {
+                        let max = filter_entries(self.palette_entries(*kind), &filter.text).len().saturating_sub(1);
+                        if let Modal::Palette { selected, .. } = &mut self.modal {
+                            *selected = if up { selected.saturating_sub(1) } else { (*selected + 1).min(max) };
+                        }
+                    }
+                    Modal::Branches { filter, list, .. } => {
+                        let max = filter_branches(list, &filter.text).len().saturating_sub(1);
+                        if let Modal::Branches { selected, .. } = &mut self.modal {
+                            *selected = if up { selected.saturating_sub(1) } else { (*selected + 1).min(max) };
+                        }
+                    }
+                    _ => {}
                 }
             }
             return;
@@ -2197,6 +2239,9 @@ impl App {
                 }
                 if self.hit.commit_box.is_some_and(|r| inside(&r)) {
                     return self.open_message(false);
+                }
+                if self.hit.commit_button.is_some_and(|r| inside(&r)) {
+                    return self.run_action(Action::Commit);
                 }
                 for (area, section) in [
                     (self.hit.projects_area, Section::Projects),
@@ -2332,8 +2377,8 @@ impl App {
                 return true;
             }
         }
-        let col = x.clamp(rect.x, rect.right().saturating_sub(1)) - rect.x;
-        let row = y.clamp(rect.y, rect.bottom().saturating_sub(1)) - rect.y;
+        let col = x.clamp(rect.x, rect.x + rect.width.saturating_sub(1)) - rect.x;
+        let row = y.clamp(rect.y, rect.y + rect.height.saturating_sub(1)) - rect.y;
         if let Some(bytes) = keys::mouse_report(button, motion, pressed, col, row, mods, mode.contains(TermMode::SGR_MOUSE)) {
             pane.write(bytes);
         }
@@ -2371,6 +2416,11 @@ impl App {
 pub fn filter_branches<'a>(list: &'a [Branch], filter: &str) -> Vec<&'a Branch> {
     let f = filter.trim().to_lowercase();
     list.iter().filter(|b| f.is_empty() || b.name.to_lowercase().contains(&f)).collect()
+}
+
+fn git_dir_mtimes(git_dir: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
+    let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    (mtime(git_dir.to_path_buf()), mtime(git_dir.join("refs/heads")))
 }
 
 /// Réponses aux programmes qui demandent les couleurs du terminal (OSC 4/10/11).
