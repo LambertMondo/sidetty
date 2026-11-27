@@ -4,6 +4,8 @@ import unicodedata
 
 from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 
+from .i18n import tr
+
 
 def fold(text):
     """Sans accents, en minuscules : « thème » se trouve en tapant « theme »."""
@@ -31,7 +33,11 @@ class PaletteRow(Gtk.ListBoxRow):
 class CommandPalette(Adw.Dialog):
     __gtype_name__ = "SidettyCommandPalette"
 
-    def __init__(self, entries, title="Commandes", placeholder="Tape pour filtrer : diviser, commit, thème, projet…"):
+    def __init__(self, entries, title=None, placeholder=None):
+        if title is None:
+            title = tr("Commandes")
+        if placeholder is None:
+            placeholder = tr("Tape pour filtrer : diviser, commit, thème, projet…")
         super().__init__(title=title, content_width=600, content_height=540)
         self.search = Gtk.SearchEntry(placeholder_text=placeholder, hexpand=True)
         self.search.connect("search-changed", self._on_search_changed)

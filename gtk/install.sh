@@ -12,15 +12,29 @@ BIN_DIR="$HOME/.local/bin"
 APPS_DIR="$DATA_HOME/applications"
 ICON_DIR="$DATA_HOME/icons/hicolor/scalable/apps"
 
+LOCALE="${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}"
+IS_FR=0
+case "$LOCALE" in
+    fr|fr_*|fr-*|fr.*|fr@*) IS_FR=1 ;;
+esac
+
 if [ "$1" = "--uninstall" ]; then
     rm -f "$BIN_DIR/sidetty" "$APPS_DIR/$APP_ID.desktop" "$ICON_DIR/$APP_ID.svg"
     update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
-    echo "Sidetty désinstallé (tes réglages restent dans ~/.config/sidetty)."
+    if [ "$IS_FR" = 1 ]; then
+        echo "Sidetty désinstallé (tes réglages restent dans ~/.config/sidetty)."
+    else
+        echo "Sidetty uninstalled (your settings remain in ~/.config/sidetty)."
+    fi
     exit 0
 fi
 
 if ! /usr/bin/python3 -c 'import gi, cairo; gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1"); gi.require_version("Vte", "3.91"); from gi.repository import Gtk, Adw, Vte' 2>/dev/null; then
-    echo "Dépendances manquantes. Sur Ubuntu/Debian :"
+    if [ "$IS_FR" = 1 ]; then
+        echo "Dépendances manquantes. Sur Ubuntu/Debian :"
+    else
+        echo "Missing dependencies. On Ubuntu/Debian:"
+    fi
     echo "  sudo apt install python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91"
     exit 1
 fi
@@ -32,6 +46,12 @@ cp "$HERE/sidetty/data/icons/hicolor/scalable/apps/$APP_ID.svg" "$ICON_DIR/$APP_
 sed "s|@BIN@|$BIN_DIR/sidetty|" "$HERE/data/$APP_ID.desktop.in" > "$APPS_DIR/$APP_ID.desktop"
 update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
 
-echo "Sidetty est installé."
-echo "  - depuis le menu des applications : « Sidetty »"
-echo "  - depuis un terminal : sidetty [dossier…]"
+if [ "$IS_FR" = 1 ]; then
+    echo "Sidetty est installé."
+    echo "  - depuis le menu des applications : « Sidetty »"
+    echo "  - depuis un terminal : sidetty [dossier…]"
+else
+    echo "Sidetty is installed."
+    echo "  - from the applications menu: \"Sidetty\""
+    echo "  - from a terminal: sidetty [folder…]"
+fi

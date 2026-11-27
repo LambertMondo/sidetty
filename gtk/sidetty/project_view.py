@@ -5,6 +5,7 @@ import os
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from .diff_view import DiffView
+from .i18n import tr
 from .logo import LogoArea
 from .terminal import Terminal, TerminalTab
 
@@ -37,7 +38,7 @@ class ProjectView(Gtk.Box):
         self.tab_view.connect("create-window", lambda *_: None)
 
         self.tab_bar = Adw.TabBar(view=self.tab_view, autohide=False)
-        new_button = Gtk.Button(icon_name="tab-new-symbolic", tooltip_text="Nouveau terminal (Ctrl+Maj+T)")
+        new_button = Gtk.Button(icon_name="tab-new-symbolic", tooltip_text=tr("Nouveau terminal (Ctrl+Maj+T)"))
         new_button.add_css_class("flat")
         new_button.connect("clicked", lambda *_: self.new_tab())
         self.tab_bar.set_end_action_widget(new_button)
@@ -48,11 +49,11 @@ class ProjectView(Gtk.Box):
 
         empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER)
         empty.append(LogoArea(size=72))
-        title = Gtk.Label(label=f"Aucun terminal ouvert dans {project.name}")
+        title = Gtk.Label(label=tr("Aucun terminal ouvert dans {name}", name=project.name))
         title.add_css_class("title-3")
-        hint = Gtk.Label(label="Alt+Maj+T : nouveau terminal  ·  Ctrl+Espace : commandes")
+        hint = Gtk.Label(label=tr("Alt+Maj+T : nouveau terminal  ·  Ctrl+Espace : commandes"))
         hint.add_css_class("dim-label")
-        button = Gtk.Button(label="Nouveau terminal", halign=Gtk.Align.CENTER)
+        button = Gtk.Button(label=tr("Nouveau terminal"), halign=Gtk.Align.CENTER)
         button.add_css_class("pill")
         button.add_css_class("suggested-action")
         button.connect("clicked", lambda *_: self.new_tab())
@@ -170,9 +171,9 @@ class ProjectView(Gtk.Box):
             name = child.active.foreground_process()
             if name:
                 self.window.confirm(
-                    "Fermer ce terminal ?",
-                    f"« {name} » est encore en cours d'exécution dans ce terminal.",
-                    "Fermer",
+                    tr("Fermer ce terminal ?"),
+                    tr("« {name} » est encore en cours d'exécution dans ce terminal.", name=name),
+                    tr("Fermer"),
                     lambda: child.close_terminal(child.active),
                 )
             else:
@@ -223,9 +224,9 @@ class ProjectView(Gtk.Box):
                     view.close_page_finish(page, True)
 
                 self.window.confirm(
-                    "Fermer cet onglet ?",
-                    f"Toujours en cours d'exécution : {names}.",
-                    "Fermer",
+                    tr("Fermer cet onglet ?"),
+                    tr("Toujours en cours d'exécution : {list}.", list=names),
+                    tr("Fermer"),
                     confirmed,
                     on_cancel=lambda: view.close_page_finish(page, False),
                 )

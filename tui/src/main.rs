@@ -5,6 +5,7 @@ mod app;
 mod config;
 mod git;
 mod graph;
+mod i18n;
 mod keys;
 mod layout;
 mod logo;
@@ -31,17 +32,20 @@ use app::{App, AppEvent};
 const FRAME: Duration = Duration::from_millis(16);
 const IDLE_TICK: Duration = Duration::from_millis(250);
 
-const USAGE: &str = "sidetty-tui — projets, arbre git et terminaux intégrés, dans le terminal
-
-Usage : sidetty-tui [DOSSIER…]
-
-Sans argument, le dossier courant devient le projet actif (tes autres projets restent listés).
-Dans l'application : Ctrl+Espace ouvre la palette de commandes, Alt+Maj+H l'aide.";
+const USAGE: &str = i18n::n_("sidetty-tui — projets, arbre git et terminaux intégrés, dans le terminal\n\n\
+Usage : sidetty-tui [DOSSIER…]\n\n\
+Sans argument, le dossier courant devient le projet actif (tes autres projets restent listés).\n\
+Dans l'application : Ctrl+Espace ouvre la palette de commandes, Alt+Maj+H l'aide.");
 
 fn main() -> std::io::Result<()> {
+    let env = |k: &str| std::env::var(k).ok();
+    i18n::init(i18n::detect(None, env));
+    let (settings, config_warning) = config::load();
+    i18n::init(i18n::detect(settings.language.as_deref(), env));
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("{USAGE}");
+        println!("{}", i18n::tr(USAGE));
         return Ok(());
     }
     if args.iter().any(|a| a == "-V" || a == "--version") {
@@ -71,7 +75,7 @@ fn main() -> std::io::Result<()> {
         });
     }
 
-    let mut app = App::new(tx, dirs);
+    let mut app = App::new(tx, dirs, settings, config_warning);
     let mut last_draw = Instant::now() - FRAME;
     let result = loop {
         // Attente : jusqu'à la prochaine image si l'écran doit être redessiné,

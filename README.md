@@ -168,7 +168,7 @@ In the git panel (Alt+Shift+G, Esc to go back to the terminal):
 ## Configuration
 
 Optional `~/.config/sidetty/config.toml` (shared by both flavours; `font` and
-`theme` apply to the desktop app only, while `scrollback`, `shell`,
+`theme` apply to the desktop app only, while `scrollback`, `shell`, `language`,
 `poll_interval` and `commit_message_command` apply to both):
 
 ```toml
@@ -176,6 +176,7 @@ font = "JetBrains Mono 12"     # desktop app only; default: your system monospac
 scrollback = 10000             # both flavours
 shell = "/usr/bin/zsh"         # both flavours; default: your login shell
 theme = "system"               # desktop app only: "system", "dark" or "light"
+language = "auto"              # both flavours: "auto" (system), "fr" or "en"
 poll_interval = 3              # both flavours; seconds between two git polls while focused (min: 1)
 # Both flavours: command (string or list of strings) that receives instructions + diff on stdin
 # and prints a commit message:
@@ -187,7 +188,8 @@ The chosen theme, the projects and the panel sizes are remembered.
 
 ## Good to know
 
-- The interface is in **French** for now. Translations are welcome.
+- The interface is in **English** or **French** depending on your system language;
+  set `language` in `config.toml` to force one. Other translations are welcome.
 - **Linux only.** macOS and Windows ports are welcome contributions: the terminal
   flavour relies on crates that already support both, see
   [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -203,6 +205,7 @@ The chosen theme, the projects and the panel sizes are remembered.
 gtk/      desktop app (Python, GTK 4, libadwaita, VTE)
 tui/      terminal flavour (Rust, ratatui, alacritty_terminal)
 themes/   colour themes shared by both
+i18n/     translations shared by both
 docs/     build guides, screenshots, logo
 ```
 

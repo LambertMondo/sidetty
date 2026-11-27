@@ -6,6 +6,8 @@ import time
 
 from gi.repository import GLib, Graphene, Gtk
 
+from .i18n import tr, tr_n
+
 
 def run_async(func, callback=None):
     """Exécute func() dans un thread, puis callback(résultat, erreur) dans la boucle GTK."""
@@ -46,32 +48,31 @@ def relative_time(ts, short=False):
     days = hours / 24
     if short:
         if minutes < 1:
-            return "< 1 min"
+            return tr("< 1 min")
         if minutes < 60:
-            return f"{int(minutes)} min"
+            return tr_n("{n} min", "{n} min", int(minutes))
         if hours < 24:
-            return f"{int(hours)} h"
+            return tr_n("{n} h", "{n} h", int(hours))
         if days < 30:
-            return f"{int(days)} j"
+            return tr_n("{n} j", "{n} j", int(days))
         if days < 365:
-            return f"{int(days / 30)} mois"
-        return f"{int(days / 365)} an"
+            return tr_n("{n} mois", "{n} mois", int(days / 30))
+        return tr_n("{n} an", "{n} an", int(days / 365))
     if minutes < 1:
-        return "à l'instant"
+        return tr("à l'instant")
     if minutes < 60:
-        return f"il y a {int(minutes)} min"
+        return tr_n("il y a {n} min", "il y a {n} min", int(minutes))
     if hours < 24:
-        return f"il y a {int(hours)} h"
+        return tr_n("il y a {n} h", "il y a {n} h", int(hours))
     if days < 30:
-        return f"il y a {int(days)} j"
+        return tr_n("il y a {n} j", "il y a {n} j", int(days))
     if days < 365:
-        return f"il y a {int(days / 30)} mois"
-    years = int(days / 365)
-    return f"il y a {years} an{'s' if years > 1 else ''}"
+        return tr_n("il y a {n} mois", "il y a {n} mois", int(days / 30))
+    return tr_n("il y a {n} an", "il y a {n} ans", int(days / 365))
 
 
 def format_date(ts):
-    return time.strftime("%d/%m/%Y %H:%M", time.localtime(ts))
+    return time.strftime(tr("%d/%m/%Y %H:%M"), time.localtime(ts))
 
 
 def clear_box(box):

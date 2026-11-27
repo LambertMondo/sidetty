@@ -9,26 +9,17 @@ from gi.repository import Adw, Gdk, Gio, Gtk, Pango
 
 from .gitrepo import GitError
 from .graph_view import GraphView
+from .i18n import N_, commit_prompt, tr, tr_n
 from .logo import LogoArea
 from .util import clear_box, relative_time, run_async, safe_text
 
 MAX_ROWS_PER_SECTION = 800
 OPERATION_LABELS = {
-    "merge": "Fusion en cours : résous les conflits, indexe-les puis fais le commit.",
-    "rebase": "Rebase en cours.",
-    "cherry-pick": "Cherry-pick en cours.",
-    "revert": "Revert en cours.",
+    "merge": N_("Fusion en cours : résous les conflits, indexe-les puis fais le commit."),
+    "rebase": N_("Rebase en cours."),
+    "cherry-pick": N_("Cherry-pick en cours."),
+    "revert": N_("Revert en cours."),
 }
-
-COMMIT_PROMPT = """Tu rédiges des messages de commit git. À partir du diff fourni sur l'entrée standard, \
-écris UN message de commit : une première ligne de résumé (72 caractères maximum, à l'impératif), \
-puis, seulement si c'est utile, une ligne vide et quelques puces courtes qui expliquent le pourquoi. \
-Respecte la langue et les conventions (préfixes feat:/fix:, portée, etc.) des derniers commits \
-du dépôt listés ci-dessous. Réponds uniquement avec le message, sans guillemets ni bloc de code.
-
-Derniers commits du dépôt :
-{subjects}
-"""
 
 
 def _mini_button(icon, tooltip, callback):
@@ -60,11 +51,11 @@ class ChangeRow(Gtk.ListBoxRow):
         actions = Gtk.Box()
         actions.add_css_class("row-actions")
         if change.group == "staged":
-            actions.append(_mini_button("list-remove-symbolic", "Retirer de l'index", lambda: panel.unstage([change])))
+            actions.append(_mini_button("list-remove-symbolic", tr("Retirer de l'index"), lambda: panel.unstage([change])))
         else:
             if change.group in ("unstaged", "untracked"):
-                actions.append(_mini_button("edit-undo-symbolic", "Annuler les modifications", lambda: panel.discard([change])))
-            tip = "Marquer comme résolu (indexer)" if change.group == "conflict" else "Indexer"
+                actions.append(_mini_button("edit-undo-symbolic", tr("Annuler les modifications"), lambda: panel.discard([change])))
+            tip = tr("Marquer comme résolu (indexer)") if change.group == "conflict" else tr("Indexer")
             actions.append(_mini_button("list-add-symbolic", tip, lambda: panel.stage([change])))
 
         code = Gtk.Label(label=change.code, width_chars=1)
@@ -115,7 +106,7 @@ class ChangeSection(Gtk.Box):
         for change in changes[:MAX_ROWS_PER_SECTION]:
             self.list.append(ChangeRow(change, panel))
         if len(changes) > MAX_ROWS_PER_SECTION:
-            more = Gtk.Label(label=f"… et {len(changes) - MAX_ROWS_PER_SECTION} autres fichiers", xalign=0, margin_start=12)
+            more = Gtk.Label(label=tr("… et {n} autres fichiers", n=len(changes) - MAX_ROWS_PER_SECTION), xalign=0, margin_start=12)
             more.add_css_class("dim-label")
             row = Gtk.ListBoxRow(activatable=False, selectable=False)
             row.set_child(more)
@@ -156,15 +147,15 @@ class BranchRow(Gtk.ListBoxRow):
         box.append(check)
         box.append(texts)
         if not branch.remote and not branch.current and branch.merged:
-            chip = Gtk.Label(label="fusionnée", valign=Gtk.Align.CENTER)
+            chip = Gtk.Label(label=tr("fusionnée"), valign=Gtk.Align.CENTER)
             chip.add_css_class("merged-chip")
             box.append(chip)
         if not branch.current:
             actions = Gtk.Box()
             actions.add_css_class("row-actions")
-            actions.append(_mini_button("sidetty-merge-symbolic", "Fusionner dans la branche courante", lambda: popover.merge(branch)))
+            actions.append(_mini_button("sidetty-merge-symbolic", tr("Fusionner dans la branche courante"), lambda: popover.merge(branch)))
             if not branch.remote:
-                actions.append(_mini_button("user-trash-symbolic", "Supprimer la branche", lambda: popover.delete(branch)))
+                actions.append(_mini_button("user-trash-symbolic", tr("Supprimer la branche"), lambda: popover.delete(branch)))
             box.append(actions)
         self.set_child(box)
         self.set_tooltip_text(f"{safe_text(branch.name)}" + (f" → {branch.upstream}" if branch.upstream else ""))
@@ -180,7 +171,7 @@ class BranchPopover(Gtk.Popover):
         self.add_css_class("menu")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
         box.set_size_request(340, -1)
-        self.search = Gtk.SearchEntry(placeholder_text="Filtrer, ou nom d'une nouvelle branche")
+        self.search = Gtk.SearchEntry(placeholder_text=tr("Filtrer, ou nom d'une nouvelle branche"))
         self.search.connect("search-changed", self._on_search_changed)
         self.search.connect("activate", self._on_search_activate)
         self.create_button = Gtk.Button(visible=False)
@@ -213,7 +204,7 @@ class BranchPopover(Gtk.Popover):
             if self.panel.project is not project:
                 return
             if error is not None:
-                self.panel.window.show_error("Branches", str(error))
+                self.panel.window.show_error(tr("Branches"), str(error))
                 return
             self.branches = branches
             clear_box(self.list)
@@ -229,7 +220,7 @@ class BranchPopover(Gtk.Popover):
 
     def _header(self, row, before):
         if before is None or before.branch.remote != row.branch.remote:
-            label = Gtk.Label(label="Distantes" if row.branch.remote else "Locales", xalign=0, margin_start=8, margin_top=6)
+            label = Gtk.Label(label=tr("Distantes") if row.branch.remote else tr("Locales"), xalign=0, margin_start=8, margin_top=6)
             label.add_css_class("sub-title")
             row.set_header(label)
         else:
@@ -240,7 +231,7 @@ class BranchPopover(Gtk.Popover):
         text = self.search.get_text().strip()
         exists = any(b.name == text for b in self.branches)
         self.create_button.set_visible(bool(text) and not exists)
-        self.create_button.set_label(f"Créer la branche « {text} »")
+        self.create_button.set_label(tr("Créer la branche « {name} »", name=text))
 
     def _on_search_activate(self, *_args):
         text = self.search.get_text().strip()
@@ -257,17 +248,18 @@ class BranchPopover(Gtk.Popover):
         if branch.current:
             return
         repo = self.panel.project.repo
+        desc = tr("Basculer sur {name}", name=branch.name)
         if branch.remote:
-            self.panel.run_git(f"Basculer sur {branch.name}", lambda: repo.switch_remote(branch.name))
+            self.panel.run_git(desc, lambda: repo.switch_remote(branch.name))
         else:
-            self.panel.run_git(f"Basculer sur {branch.name}", lambda: repo.switch(branch.name))
+            self.panel.run_git(desc, lambda: repo.switch(branch.name))
 
     def _create(self, name):
         if not name:
             return
         self.popdown()
         repo = self.panel.project.repo
-        self.panel.run_git(f"Créer la branche {name}", lambda: repo.create_branch(name), success=f"Branche « {name} » créée")
+        self.panel.run_git(tr("Créer la branche {name}", name=name), lambda: repo.create_branch(name), success=tr("Branche « {name} » créée", name=name))
 
     def merge(self, branch):
         self.popdown()
@@ -275,10 +267,14 @@ class BranchPopover(Gtk.Popover):
         current = panel.project.status.branch if panel.project.status else "HEAD"
         repo = panel.project.repo
         panel.window.confirm(
-            "Fusionner la branche ?",
-            f"Fusionner « {branch.name} » dans « {current} ».",
-            "Fusionner",
-            lambda: panel.run_git(f"Fusion de {branch.name}", lambda: repo.merge(branch.name), success=f"« {branch.name} » fusionnée dans « {current} »"),
+            tr("Fusionner la branche ?"),
+            tr("Fusionner « {branch} » dans « {current} ».", branch=branch.name, current=current),
+            tr("Fusionner"),
+            lambda: panel.run_git(
+                tr("Fusion de {name}", name=branch.name),
+                lambda: repo.merge(branch.name),
+                success=tr("« {branch} » fusionnée dans « {current} »", branch=branch.name, current=current),
+            ),
             destructive=False,
         )
 
@@ -286,12 +282,20 @@ class BranchPopover(Gtk.Popover):
         self.popdown()
         panel = self.panel
         repo = panel.project.repo
+        body = (
+            tr("La branche locale « {name} » sera supprimée.", name=branch.name)
+            if branch.merged
+            else tr("La branche locale « {name} » sera supprimée (git refusera si elle n'est pas fusionnée).", name=branch.name)
+        )
         panel.window.confirm(
-            "Supprimer la branche ?",
-            f"La branche locale « {branch.name} » sera supprimée"
-            + ("." if branch.merged else " (git refusera si elle n'est pas fusionnée)."),
-            "Supprimer",
-            lambda: panel.run_git(f"Suppression de {branch.name}", lambda: repo.delete_branch(branch.name), success=f"Branche « {branch.name} » supprimée"),
+            tr("Supprimer la branche ?"),
+            body,
+            tr("Supprimer"),
+            lambda: panel.run_git(
+                tr("Suppression de {name}", name=branch.name),
+                lambda: repo.delete_branch(branch.name),
+                success=tr("Branche « {name} » supprimée", name=branch.name),
+            ),
         )
 
 
@@ -323,12 +327,12 @@ class GitPanel(Gtk.Box):
             ("commit", lambda: self.commit()),
             ("commit-push", lambda: self.commit(push=True)),
             ("commit-amend", lambda: self.commit(amend=True)),
-            ("fetch", lambda: self.network("Fetch", "fetch")),
-            ("pull", lambda: self.network("Pull", "pull")),
-            ("push", lambda: self.network("Push", "push")),
-            ("sync", lambda: self.network("Synchronisation", "sync")),
-            ("stash", lambda: self.run_git("Remise", self.project.repo.stash, success="Modifications remisées (stash)")),
-            ("stash-pop", lambda: self.run_git("Application de la remise", self.project.repo.stash_pop, success="Remise appliquée")),
+            ("fetch", lambda: self.network(N_("Fetch"), "fetch")),
+            ("pull", lambda: self.network(N_("Pull"), "pull")),
+            ("push", lambda: self.network(N_("Push"), "push")),
+            ("sync", lambda: self.network(N_("Synchronisation"), "sync")),
+            ("stash", lambda: self.run_git(tr("Remise"), self.project.repo.stash, success=tr("Modifications remisées (stash)"))),
+            ("stash-pop", lambda: self.run_git(tr("Application de la remise"), self.project.repo.stash_pop, success=tr("Remise appliquée"))),
             ("refresh", lambda: self.window.git_ctl.request(self.project, 0)),
             ("stage-all", lambda: self.stage_all()),
             ("unstage-all", lambda: self.unstage_all()),
@@ -340,22 +344,22 @@ class GitPanel(Gtk.Box):
         self.insert_action_group("git", group)
 
     def _build_placeholder(self):
-        label = Gtk.Label(label="Aucun projet ouvert", vexpand=True)
+        label = Gtk.Label(label=tr("Aucun projet ouvert"), vexpand=True)
         label.add_css_class("dim-label")
         return label
 
     def _build_loading(self):
-        label = Gtk.Label(label="Lecture du dépôt…", vexpand=True)
+        label = Gtk.Label(label=tr("Lecture du dépôt…"), vexpand=True)
         label.add_css_class("dim-label")
         return label
 
     def _build_norepo(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, valign=Gtk.Align.START, margin_top=24, margin_start=16, margin_end=16)
-        title = Gtk.Label(label="Pas de dépôt git", xalign=0)
+        title = Gtk.Label(label=tr("Pas de dépôt git"), xalign=0)
         title.add_css_class("heading")
-        body = Gtk.Label(label="Ce dossier n'est pas versionné avec git.", xalign=0, wrap=True)
+        body = Gtk.Label(label=tr("Ce dossier n'est pas versionné avec git."), xalign=0, wrap=True)
         body.add_css_class("dim-label")
-        button = Gtk.Button(label="Initialiser un dépôt", halign=Gtk.Align.START)
+        button = Gtk.Button(label=tr("Initialiser un dépôt"), halign=Gtk.Align.START)
         button.add_css_class("suggested-action")
         button.connect("clicked", lambda *_: self._init_repo())
         for widget in (title, body, button):
@@ -367,27 +371,27 @@ class GitPanel(Gtk.Box):
 
         header = Gtk.Box(spacing=2)
         header.add_css_class("section-header")
-        title = Gtk.Label(label="CONTRÔLE DE SOURCE", xalign=0, hexpand=True)
+        title = Gtk.Label(label=tr("CONTRÔLE DE SOURCE"), xalign=0, hexpand=True)
         title.add_css_class("section-title")
         self.spinner = Gtk.Spinner()
-        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Actualiser (Ctrl+Maj+R)", action_name="git.refresh")
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=tr("Actualiser (Ctrl+Maj+R)"), action_name="git.refresh")
         refresh.add_css_class("flat")
         refresh.add_css_class("mini-button")
         menu = Gio.Menu()
         net = Gio.Menu()
-        net.append("Fetch", "git.fetch")
-        net.append("Pull", "git.pull")
-        net.append("Push", "git.push")
+        net.append(tr("Fetch"), "git.fetch")
+        net.append(tr("Pull"), "git.pull")
+        net.append(tr("Push"), "git.push")
         menu.append_section(None, net)
         index = Gio.Menu()
-        index.append("Tout indexer", "git.stage-all")
-        index.append("Tout retirer de l'index", "git.unstage-all")
+        index.append(tr("Tout indexer"), "git.stage-all")
+        index.append(tr("Tout retirer de l'index"), "git.unstage-all")
         menu.append_section(None, index)
         stash = Gio.Menu()
-        stash.append("Remiser les modifications (stash)", "git.stash")
-        stash.append("Appliquer la dernière remise (stash pop)", "git.stash-pop")
+        stash.append(tr("Remiser les modifications (stash)"), "git.stash")
+        stash.append(tr("Appliquer la dernière remise (stash pop)"), "git.stash-pop")
         menu.append_section(None, stash)
-        more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text="Plus d'actions git")
+        more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text=tr("Plus d'actions git"))
         more.add_css_class("flat")
         more.add_css_class("mini-button")
         for widget in (title, self.spinner, refresh, more):
@@ -401,10 +405,10 @@ class GitPanel(Gtk.Box):
         branch_content.append(Gtk.Image(icon_name="sidetty-branch-symbolic"))
         branch_content.append(self.branch_label)
         branch_content.append(Gtk.Image(icon_name="pan-down-symbolic"))
-        self.branch_button = Gtk.MenuButton(hexpand=True, tooltip_text="Changer de branche")
+        self.branch_button = Gtk.MenuButton(hexpand=True, tooltip_text=tr("Changer de branche"))
         self.branch_button.set_child(branch_content)
         self.branch_button.set_popover(BranchPopover(self))
-        self.sync_button = Gtk.Button(tooltip_text="Synchroniser : pull puis push")
+        self.sync_button = Gtk.Button(tooltip_text=tr("Synchroniser : pull puis push"))
         self.sync_content = Adw.ButtonContent(icon_name="view-refresh-symbolic", label="")
         self.sync_button.set_child(self.sync_content)
         self.sync_button.set_action_name("git.sync")
@@ -417,9 +421,9 @@ class GitPanel(Gtk.Box):
         self.op_bar.add_css_class("op-banner")
         self.op_label = Gtk.Label(xalign=0, hexpand=True, wrap=True)
         self.op_label.add_css_class("caption")
-        self.op_continue = Gtk.Button(label="Continuer", valign=Gtk.Align.CENTER)
+        self.op_continue = Gtk.Button(label=tr("Continuer"), valign=Gtk.Align.CENTER)
         self.op_continue.connect("clicked", lambda *_: self._continue_operation())
-        self.op_abort = Gtk.Button(label="Abandonner", valign=Gtk.Align.CENTER)
+        self.op_abort = Gtk.Button(label=tr("Abandonner"), valign=Gtk.Align.CENTER)
         self.op_abort.add_css_class("destructive-action")
         self.op_abort.connect("clicked", lambda *_: self._abort_operation())
         for widget in (self.op_label, self.op_continue, self.op_abort):
@@ -450,7 +454,7 @@ class GitPanel(Gtk.Box):
         self._has_ai = bool(self.window.settings.get("commit_message_command")) or shutil.which("claude") is not None
         self.ai_button = Gtk.Button(
             icon_name="sidetty-sparkle-symbolic", halign=Gtk.Align.END, valign=Gtk.Align.START, margin_top=4, margin_end=4,
-            tooltip_text="Générer le message de commit avec Claude", visible=self._has_ai,
+            tooltip_text=tr("Générer le message de commit avec Claude"), visible=self._has_ai,
         )
         self.ai_button.add_css_class("flat")
         self.ai_button.add_css_class("mini-button")
@@ -459,10 +463,10 @@ class GitPanel(Gtk.Box):
         commit_area.append(overlay)
 
         commit_menu = Gio.Menu()
-        commit_menu.append("Commit et push", "git.commit-push")
-        commit_menu.append("Modifier le dernier commit (amend)", "git.commit-amend")
-        self.commit_button = Adw.SplitButton(menu_model=commit_menu, dropdown_tooltip="Autres façons de faire le commit")
-        self.commit_content = Adw.ButtonContent(icon_name="object-select-symbolic", label="Commit")
+        commit_menu.append(tr("Commit et push"), "git.commit-push")
+        commit_menu.append(tr("Modifier le dernier commit (amend)"), "git.commit-amend")
+        self.commit_button = Adw.SplitButton(menu_model=commit_menu, dropdown_tooltip=tr("Autres façons de faire le commit"))
+        self.commit_content = Adw.ButtonContent(icon_name="object-select-symbolic", label=tr("Commit"))
         self.commit_button.set_child(self.commit_content)
         self.commit_button.add_css_class("suggested-action")
         self.commit_button.connect("clicked", lambda *_: self.commit())
@@ -518,7 +522,7 @@ class GitPanel(Gtk.Box):
             return
 
         if st.detached:
-            self.branch_label.set_label(f"HEAD détachée ({st.oid[:7] if st.oid else '?'})")
+            self.branch_label.set_label(tr("HEAD détachée ({sha})", sha=st.oid[:7] if st.oid else "?"))
         else:
             self.branch_label.set_label(safe_text(st.branch))
 
@@ -527,31 +531,32 @@ class GitPanel(Gtk.Box):
         elif not st.upstream:
             self.sync_button.set_visible(True)
             self.sync_content.set_icon_name("send-to-symbolic")
-            self.sync_content.set_label("Publier")
+            self.sync_content.set_label(tr("Publier"))
             remote = "origin" if "origin" in st.remotes else st.remotes[0]
-            self.sync_button.set_tooltip_text(f"Publier la branche sur {remote}")
+            self.sync_button.set_tooltip_text(tr("Publier la branche sur {remote}", remote=remote))
         else:
             self.sync_button.set_visible(True)
             self.sync_content.set_icon_name("view-refresh-symbolic")
             self.sync_content.set_label(f"{st.behind}↓ {st.ahead}↑" if (st.ahead or st.behind) else "")
-            self.sync_button.set_tooltip_text(f"Synchroniser avec {st.upstream} : pull puis push")
+            self.sync_button.set_tooltip_text(tr("Synchroniser avec {upstream} : pull puis push", upstream=st.upstream))
 
         op = st.operation
         self.op_bar.set_visible(op is not None)
         if op:
-            self.op_label.set_label(OPERATION_LABELS.get(op, op))
+            op_label = OPERATION_LABELS.get(op)
+            self.op_label.set_label(tr(op_label) if op_label is not None else op)
             self.op_continue.set_visible(op != "merge")
 
         self._update_placeholder()
         if st.staged:
-            self.commit_content.set_label("Commit")
-            self.commit_button.set_tooltip_text("Commit des modifications indexées (Ctrl+Entrée)")
+            self.commit_content.set_label(tr("Commit"))
+            self.commit_button.set_tooltip_text(tr("Commit des modifications indexées (Ctrl+Entrée)"))
         elif st.unstaged or st.untracked:
-            self.commit_content.set_label("Commit (tout)")
-            self.commit_button.set_tooltip_text("Rien n'est indexé : toutes les modifications seront incluses (Ctrl+Entrée)")
+            self.commit_content.set_label(tr("Commit (tout)"))
+            self.commit_button.set_tooltip_text(tr("Rien n'est indexé : toutes les modifications seront incluses (Ctrl+Entrée)"))
         else:
-            self.commit_content.set_label("Commit")
-            self.commit_button.set_tooltip_text("Aucune modification")
+            self.commit_content.set_label(tr("Commit"))
+            self.commit_button.set_tooltip_text(tr("Aucune modification"))
         self.commit_button.set_sensitive(self._busy == 0)
 
         self.ai_button.set_visible(self._has_ai)
@@ -566,21 +571,21 @@ class GitPanel(Gtk.Box):
         box = self.changes_box
         clear_box(box)
         if st.conflicts:
-            box.append(ChangeSection(self, "conflicts", "Conflits de fusion", st.conflicts, [
-                _mini_button("list-add-symbolic", "Tout marquer comme résolu", lambda: self.stage(st.conflicts)),
+            box.append(ChangeSection(self, "conflicts", tr("Conflits de fusion"), st.conflicts, [
+                _mini_button("list-add-symbolic", tr("Tout marquer comme résolu"), lambda: self.stage(st.conflicts)),
             ]))
         if st.staged:
-            box.append(ChangeSection(self, "staged", "Modifications indexées", st.staged, [
-                _mini_button("list-remove-symbolic", "Tout retirer de l'index", self.unstage_all),
+            box.append(ChangeSection(self, "staged", tr("Modifications indexées"), st.staged, [
+                _mini_button("list-remove-symbolic", tr("Tout retirer de l'index"), self.unstage_all),
             ]))
         changes = sorted(st.unstaged + st.untracked, key=lambda c: c.path.lower())
         if changes:
-            box.append(ChangeSection(self, "changes", "Modifications", changes, [
-                _mini_button("edit-undo-symbolic", "Annuler toutes les modifications", lambda: self.discard(changes)),
-                _mini_button("list-add-symbolic", "Tout indexer", self.stage_all),
+            box.append(ChangeSection(self, "changes", tr("Modifications"), changes, [
+                _mini_button("edit-undo-symbolic", tr("Annuler toutes les modifications"), lambda: self.discard(changes)),
+                _mini_button("list-add-symbolic", tr("Tout indexer"), self.stage_all),
             ]))
         if not st.has_changes:
-            label = Gtk.Label(label="Aucune modification", xalign=0, margin_start=14, margin_top=8)
+            label = Gtk.Label(label=tr("Aucune modification"), xalign=0, margin_start=14, margin_top=8)
             label.add_css_class("dim-label")
             box.append(label)
             box.append(LogoArea(size=30, faded=True))
@@ -596,7 +601,7 @@ class GitPanel(Gtk.Box):
         self.placeholder.set_visible(empty)
         st = self.project.status if self.project else None
         branch = st.branch if st and st.branch else "HEAD"
-        self.placeholder.set_label(f"Message (Ctrl+Entrée : commit sur « {safe_text(branch)} »)")
+        self.placeholder.set_label(tr("Message (Ctrl+Entrée : commit sur « {branch} »)", branch=safe_text(branch)))
 
     def _on_message_key(self, _controller, keyval, _keycode, state):
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.CONTROL_MASK:
@@ -658,7 +663,7 @@ class GitPanel(Gtk.Box):
         def done(result, error):
             self._set_busy(-1)
             if error is not None:
-                self.window.show_error(f"{description} : échec", str(error))
+                self.window.show_error(tr("{op} : échec", op=description), str(error))
             else:
                 if success:
                     self.window.toast(success)
@@ -673,26 +678,26 @@ class GitPanel(Gtk.Box):
             return
         repo = self.project.repo
         paths = [p for c in changes for p in c.paths]
-        self.run_git("Indexation", lambda: repo.stage(paths))
+        self.run_git(tr("Indexation"), lambda: repo.stage(paths))
 
     def unstage(self, changes):
         if self.project is None:
             return
         repo = self.project.repo
         paths = [p for c in changes for p in c.paths]
-        self.run_git("Retrait de l'index", lambda: repo.unstage(paths))
+        self.run_git(tr("Retrait de l'index"), lambda: repo.unstage(paths))
 
     def stage_all(self):
         if self.project is None:
             return
         repo = self.project.repo
-        self.run_git("Indexation", repo.stage_all)
+        self.run_git(tr("Indexation"), repo.stage_all)
 
     def unstage_all(self):
         if self.project is None:
             return
         repo = self.project.repo
-        self.run_git("Retrait de l'index", repo.unstage_all)
+        self.run_git(tr("Retrait de l'index"), repo.unstage_all)
 
     def discard(self, changes):
         changes = [c for c in changes if c.group in ("unstaged", "untracked")]
@@ -701,23 +706,35 @@ class GitPanel(Gtk.Box):
         untracked = [c for c in changes if c.group == "untracked"]
         if len(changes) == 1:
             change = changes[0]
-            heading = f"Annuler les modifications de « {os.path.basename(safe_text(change.path))} » ?"
-            body = "Le fichier non suivi sera supprimé définitivement." if untracked else "Les modifications non indexées seront perdues."
+            heading = tr("Annuler les modifications de « {name} » ?", name=os.path.basename(safe_text(change.path)))
+            body = tr("Le fichier non suivi sera supprimé définitivement.") if untracked else tr("Les modifications non indexées seront perdues.")
         else:
-            heading = f"Annuler les modifications de {len(changes)} fichiers ?"
-            body = "Les modifications non indexées seront perdues."
+            heading = tr("Annuler les modifications de {n} fichiers ?", n=len(changes))
             if untracked:
-                body += f" {len(untracked)} fichier{'s' if len(untracked) > 1 else ''} non suivi{'s' if len(untracked) > 1 else ''} {'seront supprimés' if len(untracked) > 1 else 'sera supprimé'} définitivement."
+                body = tr_n(
+                    "Les modifications non indexées seront perdues. {n} fichier non suivi sera supprimé définitivement.",
+                    "Les modifications non indexées seront perdues. {n} fichiers non suivis seront supprimés définitivement.",
+                    len(untracked),
+                )
+            else:
+                body = tr("Les modifications non indexées seront perdues.")
         repo = self.project.repo
-        self.window.confirm(heading, body, "Annuler les modifications", lambda: self.run_git("Annulation", lambda: repo.discard(changes)))
+        self.window.confirm(heading, body, tr("Annuler les modifications"), lambda: self.run_git(tr("Annulation"), lambda: repo.discard(changes)))
 
     def open_diff(self, change):
         repo = self.project.repo
         name = os.path.basename(safe_text(change.path))
-        suffix = {"staged": " (indexé)", "untracked": " (nouveau)", "conflict": " (conflit)"}.get(change.group, "")
+        if change.group == "staged":
+            title = tr("{name} (indexé)", name=name)
+        elif change.group == "untracked":
+            title = tr("{name} (nouveau)", name=name)
+        elif change.group == "conflict":
+            title = tr("{name} (conflit)", name=name)
+        else:
+            title = name
         self.window.open_document(
             f"diff:{change.group}:{change.path}",
-            f"{name}{suffix}",
+            title,
             f"{safe_text(change.path)} — {change.label}",
             lambda: repo.diff_change(change),
         )
@@ -729,15 +746,15 @@ class GitPanel(Gtk.Box):
             return
         message = self._message_text().strip()
         if st.conflicts:
-            self.window.toast("Résous et indexe d'abord les conflits")
+            self.window.toast(tr("Résous et indexe d'abord les conflits"))
             return
         if not message and not amend:
-            self.window.toast("Écris d'abord un message de commit")
+            self.window.toast(tr("Écris d'abord un message de commit"))
             self.message.grab_focus()
             return
         stage_all = not st.staged and not amend
         if stage_all and not (st.unstaged or st.untracked):
-            self.window.toast("Rien à committer")
+            self.window.toast(tr("Rien à committer"))
             return
         repo = project.repo
 
@@ -752,12 +769,20 @@ class GitPanel(Gtk.Box):
                 self.message.get_buffer().set_text("")
             project.draft = ""
 
-        verb = "Commit modifié" if amend else "Commit créé"
-        self.run_git("Commit", work, success=f"{verb}{' et poussé' if push else ''}", on_done=done)
+        if amend and push:
+            success = tr("Commit modifié et poussé")
+        elif amend:
+            success = tr("Commit modifié")
+        elif push:
+            success = tr("Commit créé et poussé")
+        else:
+            success = tr("Commit créé")
+        self.run_git(tr("Commit"), work, success=success, on_done=done)
 
     def network(self, label, method):
         project = self.project
         operation = getattr(project.repo, method)
+        title = tr(label)
         self.sync_button.set_sensitive(False)
         self._set_busy(1)
 
@@ -767,17 +792,17 @@ class GitPanel(Gtk.Box):
             if error is not None:
                 message = str(error)
                 if "terminal prompts disabled" in message or "Permission denied" in message or "could not read Username" in message:
-                    message += "\n\nAuthentification requise : lance la commande une fois dans un terminal pour enregistrer tes identifiants."
-                self.window.show_error(f"{label} : échec", message)
+                    message += "\n\n" + tr("Authentification requise : lance la commande une fois dans un terminal pour enregistrer tes identifiants.")
+                self.window.show_error(tr("{op} : échec", op=title), message)
             else:
-                self.window.toast(f"{label} terminé")
+                self.window.toast(tr("{op} terminé", op=title))
             self.window.git_ctl.request(project, 0)
 
         run_async(operation, done)
 
     def _init_repo(self):
         project = self.project
-        self.run_git("Initialisation", project.repo.init, success="Dépôt git initialisé")
+        self.run_git(tr("Initialisation"), project.repo.init, success=tr("Dépôt git initialisé"))
 
     def _abort_operation(self):
         st = self.project.status
@@ -786,10 +811,10 @@ class GitPanel(Gtk.Box):
         op = st.operation
         repo = self.project.repo
         self.window.confirm(
-            f"Abandonner le {op} ?",
-            "Le dépôt reviendra à son état d'avant l'opération.",
-            "Abandonner",
-            lambda: self.run_git(f"Abandon du {op}", lambda: repo.abort_operation(op)),
+            tr("Abandonner le {op} ?", op=op),
+            tr("Le dépôt reviendra à son état d'avant l'opération."),
+            tr("Abandonner"),
+            lambda: self.run_git(tr("Abandon du {op}", op=op), lambda: repo.abort_operation(op)),
         )
 
     def _continue_operation(self):
@@ -797,7 +822,7 @@ class GitPanel(Gtk.Box):
         if st and st.operation:
             op = st.operation
             repo = self.project.repo
-            self.run_git(f"Poursuite du {op}", lambda: repo.continue_operation(op))
+            self.run_git(tr("Poursuite du {op}", op=op), lambda: repo.continue_operation(op))
 
     # -- message généré ------------------------------------------------------ #
 
@@ -813,9 +838,10 @@ class GitPanel(Gtk.Box):
         def work():
             diff = repo.diff_for_message()
             if not diff.strip():
-                raise GitError("Aucune modification à décrire.")
+                raise GitError(tr("Aucune modification à décrire."))
             subjects = repo.recent_subjects()
-            prompt = COMMIT_PROMPT.format(subjects="\n".join(f"- {s}" for s in subjects) or "(aucun commit pour l'instant)")
+            subjects_text = "\n".join(f"- {s}" for s in subjects) or tr("(aucun commit pour l'instant)")
+            prompt = commit_prompt() + subjects_text + "\n"
             if command:
                 argv = shlex.split(command) if isinstance(command, str) else list(command)
                 payload = prompt + "\n\n" + diff
@@ -831,7 +857,7 @@ class GitPanel(Gtk.Box):
                 argv, input=payload.encode("utf-8"), capture_output=True, timeout=180, cwd=repo.root, start_new_session=True
             )
             if proc.returncode != 0:
-                raise GitError((proc.stderr or proc.stdout).decode("utf-8", "replace").strip() or "La génération a échoué.")
+                raise GitError((proc.stderr or proc.stdout).decode("utf-8", "replace").strip() or tr("La génération a échoué."))
             text = proc.stdout.decode("utf-8", "replace").strip()
             if text.startswith("```"):
                 text = text.strip("`").split("\n", 1)[-1].strip()
@@ -842,7 +868,7 @@ class GitPanel(Gtk.Box):
             self.ai_button.set_icon_name("sidetty-sparkle-symbolic")
             self.ai_button.set_sensitive(True)
             if error is not None:
-                self.window.show_error("Génération du message", str(error))
+                self.window.show_error(tr("Génération du message"), str(error))
                 return
             if text:
                 if self.project is project:

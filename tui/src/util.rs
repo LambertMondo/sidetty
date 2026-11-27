@@ -4,6 +4,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::i18n;
+
 /// Variables héritées d'une session d'outil (Claude Code, Cursor, VS Code…) qui
 /// perturberaient les shells ouverts dans Sidetty (`claude` refuse par exemple de
 /// démarrer s'il croit tourner dans une autre session Claude Code).
@@ -70,22 +72,22 @@ pub fn now_secs() -> i64 {
 
 /// « 5 min », « 3 h », « 2 j »… (forme courte, pour les colonnes étroites).
 pub fn relative_short(ts: i64) -> String {
-    let delta = (now_secs() - ts).max(0);
+    let delta = (now_secs() - ts).max(0) as u64;
     let minutes = delta / 60;
     let hours = minutes / 60;
     let days = hours / 24;
     if minutes < 1 {
-        "<1 min".into()
+        i18n::tr("<1 min").into()
     } else if minutes < 60 {
-        format!("{minutes} min")
+        i18n::tr_n("{n} min", "{n} min", minutes, &[])
     } else if hours < 24 {
-        format!("{hours} h")
+        i18n::tr_n("{n} h", "{n} h", hours, &[])
     } else if days < 30 {
-        format!("{days} j")
+        i18n::tr_n("{n} j", "{n} j", days, &[])
     } else if days < 365 {
-        format!("{} mois", days / 30)
+        i18n::tr_n("{n} mois", "{n} mois", days / 30, &[])
     } else {
-        format!("{} an", days / 365)
+        i18n::tr_n("{n} an", "{n} an", days / 365, &[])
     }
 }
 

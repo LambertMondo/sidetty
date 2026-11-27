@@ -92,5 +92,6 @@ gtk/
     gitrepo.py       calls to git and parsing of their output
     palette.py       command palette
     themes.py        reads ../../themes/themes.toml
+    i18n.py          reads ../../i18n/ (translations and commit prompts)
     logo.py          the logo drawn in empty spaces
 ```

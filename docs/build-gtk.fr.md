@@ -93,5 +93,6 @@ gtk/
     gitrepo.py       appels à git et analyse de leurs sorties
     palette.py       palette de commandes
     themes.py        lit ../../themes/themes.toml
+    i18n.py          lit ../../i18n/ (traductions et consignes de commit)
     logo.py          le logo dessiné dans les espaces vides
 ```

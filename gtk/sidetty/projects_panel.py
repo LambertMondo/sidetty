@@ -2,12 +2,13 @@
 
 from gi.repository import Gtk, Pango
 
+from .i18n import N_, tr, tr_n
 from .util import shorten_home
 
 ACTIVITY_CLASSES = {
-    "running": ("activity-running", "Un terminal produit de la sortie"),
-    "done": ("activity-done", "Nouvelle sortie depuis ta dernière visite"),
-    "bell": ("activity-bell", "Un terminal demande ton attention"),
+    "running": ("activity-running", N_("Un terminal produit de la sortie")),
+    "done": ("activity-done", N_("Nouvelle sortie depuis ta dernière visite")),
+    "bell": ("activity-bell", N_("Un terminal demande ton attention")),
 }
 
 
@@ -35,7 +36,7 @@ class ProjectRow(Gtk.ListBoxRow):
         self.count = Gtk.Label(valign=Gtk.Align.CENTER, visible=False)
         self.count.add_css_class("count-badge")
 
-        close = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Retirer de la liste")
+        close = Gtk.Button(icon_name="window-close-symbolic", valign=Gtk.Align.CENTER, tooltip_text=tr("Retirer de la liste"))
         close.add_css_class("flat")
         close.add_css_class("circular")
         close.add_css_class("row-close")
@@ -53,11 +54,11 @@ class ProjectRow(Gtk.ListBoxRow):
         if not project.repo.discovered:
             self.sub.set_label("…")
         elif not project.repo.is_repo:
-            self.sub.set_label("pas de dépôt git")
+            self.sub.set_label(tr("pas de dépôt git"))
         elif st is None:
             self.sub.set_label("…")
         elif st.detached:
-            self.sub.set_label(f"HEAD détachée · {st.oid[:7] if st.oid else ''}")
+            self.sub.set_label(tr("HEAD détachée · {sha}", sha=st.oid[:7] if st.oid else ""))
         else:
             extra = ""
             if st.ahead or st.behind:
@@ -66,15 +67,16 @@ class ProjectRow(Gtk.ListBoxRow):
         total = st.total if st else 0
         self.count.set_visible(total > 0)
         self.count.set_label(str(total))
-        self.count.set_tooltip_text(f"{total} fichier{'s' if total > 1 else ''} modifié{'s' if total > 1 else ''}")
+        self.count.set_tooltip_text(tr_n("{n} fichier modifié", "{n} fichiers modifiés", total))
 
         for css, _tip in ACTIVITY_CLASSES.values():
             self.dot.remove_css_class(css)
         activity = ACTIVITY_CLASSES.get(project.activity)
         self.dot.set_visible(activity is not None)
         if activity:
-            self.dot.add_css_class(activity[0])
-            self.dot.set_tooltip_text(activity[1])
+            css, tip = activity
+            self.dot.add_css_class(css)
+            self.dot.set_tooltip_text(tr(tip))
 
 
 class ProjectsPanel(Gtk.Box):
@@ -87,9 +89,9 @@ class ProjectsPanel(Gtk.Box):
 
         header = Gtk.Box(spacing=4)
         header.add_css_class("section-header")
-        title = Gtk.Label(label="PROJETS", xalign=0, hexpand=True)
+        title = Gtk.Label(label=tr("PROJETS"), xalign=0, hexpand=True)
         title.add_css_class("section-title")
-        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Ajouter un dossier (Ctrl+Maj+O)")
+        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text=tr("Ajouter un dossier (Ctrl+Maj+O)"))
         add.set_action_name("win.add-project")
         add.add_css_class("flat")
         add.add_css_class("mini-button")

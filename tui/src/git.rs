@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::i18n;
+
 pub type GitResult<T> = Result<T, String>;
 
 const MAX_OUTPUT: usize = 3_000_000;
@@ -54,7 +56,9 @@ pub fn run_command(mut cmd: Command, input: Option<&[u8]>, timeout: Duration, la
             Ok(())
         });
     }
-    let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer {label} : {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| i18n::trf("Impossible de lancer {label} : {err}", &[("label", label), ("err", &e.to_string())]))?;
     let stdin_thread = input.map(|data| {
         let data = data.to_vec();
         let mut stdin = child.stdin.take();
@@ -98,7 +102,10 @@ pub fn run_command(mut cmd: Command, input: Option<&[u8]>, timeout: Duration, la
                     }
                     let _ = stdout_thread.join();
                     let _ = stderr_thread.join();
-                    return Err(format!("{label} : délai dépassé ({} s).", timeout.as_secs()));
+                    return Err(i18n::trf(
+                        "{label} : délai dépassé ({secs} s).",
+                        &[("label", label), ("secs", &timeout.as_secs().to_string())],
+                    ));
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 thread::sleep(remaining.min(Duration::from_millis(15)));
@@ -109,7 +116,7 @@ pub fn run_command(mut cmd: Command, input: Option<&[u8]>, timeout: Duration, la
                 }
                 let _ = stdout_thread.join();
                 let _ = stderr_thread.join();
-                return Err(format!("{label} : {e}"));
+                return Err(i18n::trf("{label} : {err}", &[("label", label), ("err", &e.to_string())]));
             }
         }
     };
@@ -142,7 +149,11 @@ fn check(out: Output, what: &str) -> GitResult<String> {
         Ok(text(&out.stdout))
     } else {
         let msg = text(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }).trim().to_string();
-        Err(if msg.is_empty() { format!("git {what} a échoué (code {}).", out.code) } else { msg })
+        Err(if msg.is_empty() {
+            i18n::trf("git {what} a échoué (code {code}).", &[("what", what), ("code", &out.code.to_string())])
+        } else {
+            msg
+        })
     }
 }
 
@@ -153,7 +164,9 @@ fn limit(mut s: String) -> String {
             cut -= 1;
         }
         s.truncate(cut);
-        s.push_str("\n… (diff tronqué : trop volumineux)\n");
+        s.push('\n');
+        s.push_str(i18n::tr("… (diff tronqué : trop volumineux)"));
+        s.push('\n');
     }
     s
 }
@@ -189,15 +202,15 @@ impl Change {
 
     pub fn label(&self) -> &'static str {
         match (self.group, self.code) {
-            (Group::Conflict, _) => "en conflit",
-            (_, 'M') => "modifié",
-            (_, 'A') => "ajouté",
-            (_, 'D') => "supprimé",
-            (_, 'R') => "renommé",
-            (_, 'C') => "copié",
-            (_, 'T') => "type modifié",
-            (_, 'U') => "non suivi",
-            _ => "modifié",
+            (Group::Conflict, _) => i18n::tr("en conflit"),
+            (_, 'M') => i18n::tr("modifié"),
+            (_, 'A') => i18n::tr("ajouté"),
+            (_, 'D') => i18n::tr("supprimé"),
+            (_, 'R') => i18n::tr("renommé"),
+            (_, 'C') => i18n::tr("copié"),
+            (_, 'T') => i18n::tr("type modifié"),
+            (_, 'U') => i18n::tr("non suivi"),
+            _ => i18n::tr("modifié"),
         }
     }
 }
@@ -511,7 +524,7 @@ impl Repo {
             args.push("--no-edit");
             self.git_t(&args, Duration::from_secs(300))
         } else {
-            Err("Le message de commit est vide.".into())
+            Err(i18n::tr("Le message de commit est vide.").into())
         }
     }
 
@@ -537,7 +550,7 @@ impl Repo {
     pub fn push(&self) -> GitResult<String> {
         let st = self.status()?;
         let Some(branch) = st.branch.clone() else {
-            return Err("HEAD détachée : place-toi sur une branche avant de pousser.".into());
+            return Err(i18n::tr("HEAD détachée : place-toi sur une branche avant de pousser.").into());
         };
         if st.upstream.is_some() {
             return self.git_t(&["push"], NETWORK_TIMEOUT);
@@ -545,7 +558,7 @@ impl Repo {
         let remotes = self.remotes();
         let remote = if remotes.iter().any(|r| r == "origin") { Some("origin".to_string()) } else { remotes.first().cloned() };
         let Some(remote) = remote else {
-            return Err("Aucun dépôt distant configuré (git remote add origin <url>).".into());
+            return Err(i18n::tr("Aucun dépôt distant configuré (git remote add origin <url>).").into());
         };
         self.git_t(&["push", "-u", &remote, &branch], NETWORK_TIMEOUT)
     }
@@ -679,11 +692,14 @@ impl Repo {
             let full = self.root.join(&change.path);
             let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
             if size as usize > MAX_OUTPUT {
-                return Ok(format!("Fichier non suivi trop volumineux pour l'aperçu ({} Kio).\n", size / 1024));
+                return Ok(format!(
+                    "{}\n",
+                    i18n::trf("Fichier non suivi trop volumineux pour l'aperçu ({size} Kio).", &[("size", &(size / 1024).to_string())])
+                ));
             }
             let out = run(&self.root, &["diff", "--no-index", "--no-color", "--", "/dev/null", &change.path], None)?;
             let s = text(&out.stdout);
-            return Ok(if s.is_empty() { "(fichier vide)\n".into() } else { limit(s) });
+            return Ok(if s.is_empty() { format!("{}\n", i18n::tr("(fichier vide)")) } else { limit(s) });
         }
         let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
         if change.group == Group::Staged {
@@ -693,10 +709,22 @@ impl Repo {
         let paths = change.paths();
         args.extend(paths.iter().map(String::as_str));
         let s = self.git(&args)?;
-        Ok(if s.is_empty() { "(aucune différence de contenu : changement de mode ou de type)\n".into() } else { limit(s) })
+        Ok(if s.is_empty() {
+            format!("{}\n", i18n::tr("(aucune différence de contenu : changement de mode ou de type)"))
+        } else {
+            limit(s)
+        })
     }
 
     pub fn show_commit(&self, sha: &str) -> GitResult<String> {
+        let date_arg = format!("--date=format:{}", i18n::tr("%d/%m/%Y %H:%M"));
+        // Libellés déjà alignés dans chaque langue (« Auteur  : » / « Author:  »).
+        let fmt_arg = format!(
+            "--format=commit %H%n{}%P%n{}%an <%ae>%n{}%ad%n%n%B",
+            i18n::tr("Parents : "),
+            i18n::tr("Auteur  : "),
+            i18n::tr("Date    : ")
+        );
         self.git(&[
             "show",
             "--no-color",
@@ -704,8 +732,8 @@ impl Repo {
             "-M",
             "--patch-with-stat",
             "--diff-merges=first-parent",
-            "--date=format:%d/%m/%Y %H:%M",
-            "--format=commit %H%nParents : %P%nAuteur  : %an <%ae>%nDate    : %ad%n%n%B",
+            &date_arg,
+            &fmt_arg,
             sha,
         ])
         .map(limit)
@@ -721,7 +749,9 @@ impl Repo {
             diff = self.git(&args).unwrap_or_default();
             let untracked = self.git(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default();
             if !untracked.trim().is_empty() {
-                diff.push_str("\nNouveaux fichiers non suivis :\n");
+                diff.push('\n');
+                diff.push_str(i18n::tr("Nouveaux fichiers non suivis :"));
+                diff.push('\n');
                 diff.push_str(&untracked);
             }
         }
@@ -731,29 +761,25 @@ impl Repo {
                 cut -= 1;
             }
             diff.truncate(cut);
-            diff.push_str("\n… (diff tronqué)\n");
+            diff.push('\n');
+            diff.push_str(i18n::tr("… (diff tronqué)"));
+            diff.push('\n');
         }
         Ok(diff)
     }
 }
 
-pub const COMMIT_PROMPT: &str = "Tu rédiges des messages de commit git. À partir du diff fourni, \
-écris UN message de commit : une première ligne de résumé (72 caractères maximum, à l'impératif), \
-puis, seulement si c'est utile, une ligne vide et quelques puces courtes qui expliquent le pourquoi. \
-Respecte la langue et les conventions (préfixes feat:/fix:, portée, etc.) des derniers commits \
-du dépôt listés ci-dessous. Réponds uniquement avec le message, sans guillemets ni bloc de code.\n\n\
-Derniers commits du dépôt :\n";
-
 /// Génère un message de commit via la commande configurée ou Claude Code (`claude -p`).
 pub fn generate_commit_message(repo: &Repo, command: Option<&[String]>) -> GitResult<String> {
     let diff = repo.diff_for_message()?;
     if diff.trim().is_empty() {
-        return Err("Aucune modification à décrire.".into());
+        return Err(i18n::tr("Aucune modification à décrire.").into());
     }
     let subjects = repo.recent_subjects(12);
-    let mut prompt = COMMIT_PROMPT.to_string();
+    let mut prompt = i18n::commit_prompt().to_string();
     if subjects.is_empty() {
-        prompt.push_str("(aucun commit pour l'instant)\n");
+        prompt.push_str(i18n::tr("(aucun commit pour l'instant)"));
+        prompt.push('\n');
     }
     for s in subjects {
         prompt.push_str(&format!("- {s}\n"));
@@ -772,7 +798,7 @@ pub fn generate_commit_message(repo: &Repo, command: Option<&[String]>) -> GitRe
     };
     if out.code != 0 {
         let err = text(if out.stderr.is_empty() { &out.stdout } else { &out.stderr });
-        return Err(if err.trim().is_empty() { "La génération a échoué.".into() } else { err.trim().to_string() });
+        return Err(if err.trim().is_empty() { i18n::tr("La génération a échoué.").into() } else { err.trim().to_string() });
     }
     let mut msg = text(&out.stdout).trim().to_string();
     if msg.starts_with("```") {

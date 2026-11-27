@@ -15,9 +15,10 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModif
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
-use crate::config::{self, Settings};
+use crate::config::Settings;
 use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
 use crate::graph::{self, GraphRow};
+use crate::i18n;
 use crate::keys;
 use crate::layout::{Dir, Node, Sep};
 use crate::themes::{self, Theme};
@@ -427,9 +428,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(tx: Sender<AppEvent>, args: Vec<PathBuf>) -> App {
+    pub fn new(tx: Sender<AppEvent>, args: Vec<PathBuf>, settings: Settings, config_warning: Option<String>) -> App {
         let state = State::load();
-        let (settings, config_warning) = config::load();
         let ai_available = settings.commit_message_command.is_some() || git::claude_available();
         let mut app = App {
             tx,
@@ -599,7 +599,7 @@ impl App {
                 Some(id)
             }
             Err(e) => {
-                self.error("Terminal", &format!("Impossible de lancer le shell : {e}"));
+                self.error(i18n::tr("Terminal"), &i18n::trf("Impossible de lancer le shell : {err}", &[("err", &e.to_string())]));
                 None
             }
         }
@@ -664,8 +664,8 @@ impl App {
         if ask {
             if let Some(name) = self.panes.get(&id).and_then(|p| p.foreground_process()) {
                 self.modal = Modal::Confirm {
-                    title: "Fermer ce terminal ?".into(),
-                    body: format!("« {name} » est encore en cours d'exécution."),
+                    title: i18n::tr("Fermer ce terminal ?").into(),
+                    body: i18n::trf("« {name} » est encore en cours d'exécution.", &[("name", &name)]),
                     action: Pending::ClosePane(id),
                 };
                 return;
@@ -734,8 +734,8 @@ impl App {
                     let running: Vec<String> = ids.iter().filter_map(|id| self.panes.get(id).and_then(|p| p.foreground_process())).collect();
                     if !running.is_empty() {
                         self.modal = Modal::Confirm {
-                            title: "Fermer cet onglet ?".into(),
-                            body: format!("Toujours en cours d'exécution : {}.", running.join(", ")),
+                            title: i18n::tr("Fermer cet onglet ?").into(),
+                            body: i18n::trf("Toujours en cours d'exécution : {list}.", &[("list", &running.join(", "))]),
                             action: Pending::CloseTab(index),
                         };
                         return;
@@ -849,8 +849,8 @@ impl App {
             self.quit = true;
         } else {
             self.modal = Modal::Confirm {
-                title: "Quitter Sidetty ?".into(),
-                body: format!("Toujours en cours d'exécution : {}.", running.join(", ")),
+                title: i18n::tr("Quitter Sidetty ?").into(),
+                body: i18n::trf("Toujours en cours d'exécution : {list}.", &[("list", &running.join(", "))]),
                 action: Pending::Quit,
             };
         }
@@ -875,7 +875,8 @@ impl App {
     pub fn error(&mut self, title: &str, body: &str) {
         let mut body = body.to_string();
         if body.contains("terminal prompts disabled") || body.contains("Permission denied") || body.contains("could not read Username") {
-            body.push_str("\n\nAuthentification requise : lance la commande une fois dans un terminal pour enregistrer tes identifiants.");
+            body.push_str("\n\n");
+            body.push_str(i18n::tr("Authentification requise : lance la commande une fois dans un terminal pour enregistrer tes identifiants."));
         }
         self.modal = Modal::Error { title: title.to_string(), body, scroll: 0 };
         self.dirty = true;
@@ -949,9 +950,9 @@ impl App {
         let Some(project) = self.project() else { return };
         let Some(repo) = project.repo.clone() else {
             if project.discovered {
-                self.toast("Ce dossier n'est pas un dépôt git");
+                self.toast(i18n::tr("Ce dossier n'est pas un dépôt git"));
             } else {
-                self.toast("Lecture du dépôt…");
+                self.toast(i18n::tr("Lecture du dépôt…"));
             }
             return;
         };
@@ -993,7 +994,13 @@ impl App {
                     if o.code == 0 { Ok(String::new()) } else { Err(String::from_utf8_lossy(&o.stderr).into_owned()) }
                 })
             };
-            let _ = tx.send(AppEvent::Git(GitMsg::Done { project: path, desc: "Initialisation".into(), result, success: Some("Dépôt git initialisé".into()), commit: false }));
+            let _ = tx.send(AppEvent::Git(GitMsg::Done {
+                project: path,
+                desc: i18n::tr("Initialisation").into(),
+                result,
+                success: Some(i18n::tr("Dépôt git initialisé").into()),
+                commit: false,
+            }));
         });
     }
 
@@ -1026,15 +1033,15 @@ impl App {
     fn open_change(&mut self, change: Change) {
         let Some(repo) = self.project().and_then(|p| p.repo.clone()) else { return };
         let name = Path::new(&change.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let suffix = match change.group {
-            Group::Staged => " (indexé)",
-            Group::Untracked => " (nouveau)",
-            Group::Conflict => " (conflit)",
-            Group::Unstaged => "",
+        let label = match change.group {
+            Group::Staged => i18n::trf("{name} (indexé)", &[("name", &name)]),
+            Group::Untracked => i18n::trf("{name} (nouveau)", &[("name", &name)]),
+            Group::Conflict => i18n::trf("{name} (conflit)", &[("name", &name)]),
+            Group::Unstaged => name,
         };
         let key = format!("diff:{:?}:{}", change.group, change.path);
         let subtitle = format!("{} — {}", change.path, change.label());
-        self.open_document(key, format!("Δ {name}{suffix}"), subtitle, Box::new(move || repo.diff_change(&change)));
+        self.open_document(key, format!("Δ {label}"), subtitle, Box::new(move || repo.diff_change(&change)));
     }
 
     fn open_commit(&mut self, commit: Commit) {
@@ -1057,49 +1064,60 @@ impl App {
     fn stage_toggle(&mut self, change: Change) {
         let paths = change.paths();
         if change.group == Group::Staged {
-            self.git_op("Retrait de l'index", None, false, move |r| r.unstage(&paths).map(|_| String::new()));
+            self.git_op(i18n::tr("Retrait de l'index"), None, false, move |r| r.unstage(&paths).map(|_| String::new()));
         } else {
-            self.git_op("Indexation", None, false, move |r| r.stage(&paths).map(|_| String::new()));
+            self.git_op(i18n::tr("Indexation"), None, false, move |r| r.stage(&paths).map(|_| String::new()));
         }
     }
 
     fn ask_discard(&mut self, changes: Vec<Change>) {
         let changes: Vec<Change> = changes.into_iter().filter(|c| matches!(c.group, Group::Unstaged | Group::Untracked)).collect();
         if changes.is_empty() {
-            self.toast("Rien à annuler ici (fichier indexé : retire-le d'abord de l'index)");
+            self.toast(i18n::tr("Rien à annuler ici (fichier indexé : retire-le d'abord de l'index)"));
             return;
         }
         let untracked = changes.iter().filter(|c| c.group == Group::Untracked).count();
         let title = if changes.len() == 1 {
-            format!("Annuler les modifications de « {} » ?", changes[0].path)
+            i18n::trf("Annuler les modifications de « {name} » ?", &[("name", &changes[0].path)])
         } else {
-            format!("Annuler les modifications de {} fichiers ?", changes.len())
+            i18n::trf("Annuler les modifications de {n} fichiers ?", &[("n", &changes.len().to_string())])
         };
-        let mut body = "Les modifications non indexées seront perdues.".to_string();
-        if untracked > 0 {
-            body.push_str(&format!(" {untracked} fichier(s) non suivi(s) seront supprimés définitivement."));
-        }
+        let body = if untracked > 0 {
+            // Mêmes phrases que la version GTK.
+            i18n::tr_n(
+                "Les modifications non indexées seront perdues. {n} fichier non suivi sera supprimé définitivement.",
+                "Les modifications non indexées seront perdues. {n} fichiers non suivis seront supprimés définitivement.",
+                untracked as u64,
+                &[],
+            )
+        } else {
+            i18n::tr("Les modifications non indexées seront perdues.").to_string()
+        };
         self.modal = Modal::Confirm { title, body, action: Pending::Discard(changes) };
     }
 
     fn commit(&mut self, message: String, amend: bool, push: bool) {
         let Some(st) = self.project().and_then(|p| p.status.clone()) else { return };
         if !st.conflicts.is_empty() {
-            self.toast("Résous et indexe d'abord les conflits");
+            self.toast(i18n::tr("Résous et indexe d'abord les conflits"));
             return;
         }
         if message.trim().is_empty() && !amend {
-            self.toast("Écris d'abord un message de commit (c)");
+            self.toast(i18n::tr("Écris d'abord un message de commit (c)"));
             return;
         }
         let stage_all = st.staged.is_empty() && !amend;
         if stage_all && st.unstaged.is_empty() && st.untracked.is_empty() {
-            self.toast("Rien à committer");
+            self.toast(i18n::tr("Rien à committer"));
             return;
         }
-        let verb = if amend { "Commit modifié" } else { "Commit créé" };
-        let success = format!("{verb}{}", if push { " et poussé" } else { "" });
-        self.git_op("Commit", Some(success), true, move |r| {
+        let success = match (amend, push) {
+            (true, true) => i18n::tr("Commit modifié et poussé"),
+            (true, false) => i18n::tr("Commit modifié"),
+            (false, true) => i18n::tr("Commit créé et poussé"),
+            (false, false) => i18n::tr("Commit créé"),
+        };
+        self.git_op(i18n::tr("Commit"), Some(success.into()), true, move |r| {
             let out = r.commit(&message, amend, stage_all)?;
             if push {
                 r.push()?;
@@ -1109,7 +1127,8 @@ impl App {
     }
 
     fn network(&mut self, label: &'static str, which: &'static str) {
-        self.spawn_git_op(label, Some(format!("{label} terminé")), false, GitLock::None, move |r| match which {
+        let label = i18n::tr(label);
+        self.spawn_git_op(label, Some(i18n::trf("{op} terminé", &[("op", label)])), false, GitLock::None, move |r| match which {
             "fetch" => r.fetch(),
             "pull" => r.pull(),
             "push" => r.push(),
@@ -1119,7 +1138,7 @@ impl App {
 
     fn generate_message(&mut self) {
         if !self.ai_available {
-            self.toast("Claude Code (commande claude) introuvable");
+            self.toast(i18n::tr("Claude Code (commande claude) introuvable"));
             return;
         }
         let Some(project) = self.project() else { return };
@@ -1128,7 +1147,7 @@ impl App {
         let command = self.settings.commit_message_command.clone();
         let tx = self.tx.clone();
         self.ai_busy = true;
-        self.toast("Claude rédige le message…");
+        self.toast(i18n::tr("Claude rédige le message…"));
         thread::spawn(move || {
             let result = git::generate_commit_message(&repo, command.as_deref());
             let _ = tx.send(AppEvent::Git(GitMsg::AiMessage { project: path, result }));
@@ -1152,9 +1171,9 @@ impl App {
         let Some(project) = self.project() else { return };
         if project.repo.is_none() {
             if project.discovered {
-                self.toast("Ce dossier n'est pas un dépôt git");
+                self.toast(i18n::tr("Ce dossier n'est pas un dépôt git"));
             } else {
-                self.toast("Lecture du dépôt…");
+                self.toast(i18n::tr("Lecture du dépôt…"));
             }
             return;
         }
@@ -1300,7 +1319,7 @@ impl App {
                             self.toast(msg);
                         }
                     }
-                    Err(e) => self.error(&format!("{desc} : échec"), &e),
+                    Err(e) => self.error(&i18n::trf("{op} : échec", &[("op", &desc)]), &e),
                 }
                 if let Some(i) = index {
                     self.request_refresh(i, Duration::ZERO, false);
@@ -1317,7 +1336,7 @@ impl App {
                             *loading = false;
                         }
                     }
-                    Err(e) => self.error("Branches", &e),
+                    Err(e) => self.error(i18n::tr("Branches"), &e),
                 }
             }
             GitMsg::Document { project, key, result } => {
@@ -1328,7 +1347,7 @@ impl App {
                             *loading = false;
                             *lines = match &result {
                                 Ok(text) => ui::render_diff(text),
-                                Err(e) => vec![Line::from(format!("Impossible d'afficher le diff : {e}"))],
+                                Err(e) => vec![Line::from(i18n::trf("Impossible d'afficher le diff : {err}", &[("err", e)]))],
                             };
                             if *scroll >= lines.len() {
                                 *scroll = 0;
@@ -1351,9 +1370,9 @@ impl App {
                                 self.modal = Modal::Message { input: TextInput::new(&text), amend: false };
                             }
                         }
-                        self.toast("Message généré : Entrée pour valider le commit");
+                        self.toast(i18n::tr("Message généré : Entrée pour valider le commit"));
                     }
-                    Err(e) => self.error("Génération du message", &e),
+                    Err(e) => self.error(i18n::tr("Génération du message"), &e),
                 }
             }
         }
@@ -1523,59 +1542,63 @@ impl App {
         if kind == PaletteKind::Themes {
             let current = self.theme.as_ref().map(|t| t.id.clone());
             let mark = |id: Option<&str>| if current.as_deref() == id { "✓" } else { "" };
-            v.push(e("Système (couleurs du terminal hôte)", mark(None), Action::SetTheme(None)));
+            v.push(e(i18n::tr("Système (couleurs du terminal hôte)"), mark(None), Action::SetTheme(None)));
             for t in themes::all() {
                 let m = mark(Some(&t.id));
                 v.push(e(t.name.clone(), m, Action::SetTheme(Some(t.id.clone()))));
             }
             return v;
         }
-        v.push(e("Terminal : nouvel onglet", "Alt+Maj+T", Action::NewTab));
-        v.push(e("Terminal : diviser à droite", "Alt+Maj+D", Action::SplitRight));
-        v.push(e("Terminal : diviser en bas", "Alt+Maj+E", Action::SplitDown));
-        v.push(e("Terminal : fermer le panneau", "Alt+Maj+W", Action::ClosePane));
-        v.push(e("Terminal : fermer l'onglet", "", Action::CloseTab));
-        v.push(e("Terminal : plein écran du panneau", "Alt+Maj+Z", Action::Zoom));
-        v.push(e("Terminal : égaliser les panneaux", "", Action::Equalize));
-        v.push(e("Terminal : onglet suivant", "Alt+Maj+N", Action::NextTab));
-        v.push(e("Terminal : onglet précédent", "Alt+Maj+P", Action::PrevTab));
-        v.push(e("Projet : ajouter un dossier…", "Alt+Maj+O", Action::AddProject));
-        v.push(e("Projet : suivant", "Alt+Maj+PgSuiv", Action::NextProject));
-        v.push(e("Projet : précédent", "Alt+Maj+PgPréc", Action::PrevProject));
+        v.push(e(i18n::tr("Terminal : nouvel onglet"), i18n::tr("Alt+Maj+T"), Action::NewTab));
+        v.push(e(i18n::tr("Terminal : diviser à droite"), i18n::tr("Alt+Maj+D"), Action::SplitRight));
+        v.push(e(i18n::tr("Terminal : diviser en bas"), i18n::tr("Alt+Maj+E"), Action::SplitDown));
+        v.push(e(i18n::tr("Terminal : fermer le panneau"), i18n::tr("Alt+Maj+W"), Action::ClosePane));
+        v.push(e(i18n::tr("Terminal : fermer l'onglet"), "", Action::CloseTab));
+        v.push(e(i18n::tr("Terminal : plein écran du panneau"), i18n::tr("Alt+Maj+Z"), Action::Zoom));
+        v.push(e(i18n::tr("Terminal : égaliser les panneaux"), "", Action::Equalize));
+        v.push(e(i18n::tr("Terminal : onglet suivant"), i18n::tr("Alt+Maj+N"), Action::NextTab));
+        v.push(e(i18n::tr("Terminal : onglet précédent"), i18n::tr("Alt+Maj+P"), Action::PrevTab));
+        v.push(e(i18n::tr("Projet : ajouter un dossier…"), i18n::tr("Alt+Maj+O"), Action::AddProject));
+        v.push(e(i18n::tr("Projet : suivant"), i18n::tr("Alt+Maj+PgSuiv"), Action::NextProject));
+        v.push(e(i18n::tr("Projet : précédent"), i18n::tr("Alt+Maj+PgPréc"), Action::PrevProject));
         for (i, p) in self.projects.iter().enumerate() {
-            v.push(e(format!("Projet : ouvrir « {} »", p.name), "", Action::OpenProject(i)));
+            v.push(e(i18n::trf("Projet : ouvrir « {name} »", &[("name", &p.name)]), "", Action::OpenProject(i)));
         }
-        v.push(e("Git : aller au panneau git", "Alt+Maj+G", Action::GitPanel));
-        v.push(e("Git : écrire le message de commit", "Alt+Maj+C", Action::CommitMessage));
-        v.push(e("Git : commit", "", Action::Commit));
-        v.push(e("Git : commit et push", "", Action::CommitPush));
-        v.push(e("Git : modifier le dernier commit (amend)", "", Action::Amend));
+        v.push(e(i18n::tr("Git : aller au panneau git"), i18n::tr("Alt+Maj+G"), Action::GitPanel));
+        v.push(e(i18n::tr("Git : écrire le message de commit"), i18n::tr("Alt+Maj+C"), Action::CommitMessage));
+        v.push(e(i18n::tr("Git : commit"), "", Action::Commit));
+        v.push(e(i18n::tr("Git : commit et push"), "", Action::CommitPush));
+        v.push(e(i18n::tr("Git : modifier le dernier commit (amend)"), "", Action::Amend));
         if self.ai_available {
-            v.push(e("Git : rédiger le message avec Claude", "", Action::Generate));
+            v.push(e(i18n::tr("Git : rédiger le message avec Claude"), "", Action::Generate));
         }
-        v.push(e("Git : synchroniser (pull puis push)", "", Action::Sync));
-        v.push(e("Git : pull", "", Action::Pull));
-        v.push(e("Git : push", "", Action::Push));
-        v.push(e("Git : fetch", "", Action::Fetch));
-        v.push(e("Git : branches…", "", Action::Branches));
-        v.push(e("Git : tout indexer", "", Action::StageAll));
-        v.push(e("Git : tout retirer de l'index", "", Action::UnstageAll));
-        v.push(e("Git : remiser les modifications (stash)", "", Action::Stash));
-        v.push(e("Git : appliquer la dernière remise (stash pop)", "", Action::StashPop));
-        v.push(e("Git : actualiser", "Alt+Maj+R", Action::Refresh));
+        v.push(e(i18n::tr("Git : synchroniser (pull puis push)"), "", Action::Sync));
+        v.push(e(i18n::tr("Git : pull"), "", Action::Pull));
+        v.push(e(i18n::tr("Git : push"), "", Action::Push));
+        v.push(e(i18n::tr("Git : fetch"), "", Action::Fetch));
+        v.push(e(i18n::tr("Git : branches…"), "", Action::Branches));
+        v.push(e(i18n::tr("Git : tout indexer"), "", Action::StageAll));
+        v.push(e(i18n::tr("Git : tout retirer de l'index"), "", Action::UnstageAll));
+        v.push(e(i18n::tr("Git : remiser les modifications (stash)"), "", Action::Stash));
+        v.push(e(i18n::tr("Git : appliquer la dernière remise (stash pop)"), "", Action::StashPop));
+        v.push(e(i18n::tr("Git : actualiser"), i18n::tr("Alt+Maj+R"), Action::Refresh));
         v.push(e(
-            if self.all_branches { "Git : graphe, branche courante seulement" } else { "Git : graphe, toutes les branches" },
+            if self.all_branches {
+                i18n::tr("Git : graphe, branche courante seulement")
+            } else {
+                i18n::tr("Git : graphe, toutes les branches")
+            },
             "",
             Action::ToggleAllBranches,
         ));
-        v.push(e("Affichage : barre latérale", "Alt+Maj+B", Action::ToggleSidebar));
-        v.push(e("Affichage : élargir la barre latérale", "", Action::SidebarWider));
-        v.push(e("Affichage : rétrécir la barre latérale", "", Action::SidebarNarrower));
-        v.push(e("Affichage : agrandir le graphe", "", Action::GraphBigger));
-        v.push(e("Affichage : réduire le graphe", "", Action::GraphSmaller));
-        v.push(e("Affichage : thème…", "", Action::ThemeMenu));
-        v.push(e("Aide : raccourcis clavier", "Alt+Maj+H", Action::Help));
-        v.push(e("Quitter sidetty", "Alt+Maj+Q", Action::Quit));
+        v.push(e(i18n::tr("Affichage : barre latérale"), i18n::tr("Alt+Maj+B"), Action::ToggleSidebar));
+        v.push(e(i18n::tr("Affichage : élargir la barre latérale"), "", Action::SidebarWider));
+        v.push(e(i18n::tr("Affichage : rétrécir la barre latérale"), "", Action::SidebarNarrower));
+        v.push(e(i18n::tr("Affichage : agrandir le graphe"), "", Action::GraphBigger));
+        v.push(e(i18n::tr("Affichage : réduire le graphe"), "", Action::GraphSmaller));
+        v.push(e(i18n::tr("Affichage : thème…"), "", Action::ThemeMenu));
+        v.push(e(i18n::tr("Aide : raccourcis clavier"), i18n::tr("Alt+Maj+H"), Action::Help));
+        v.push(e(i18n::tr("Quitter sidetty"), i18n::tr("Alt+Maj+Q"), Action::Quit));
         v
     }
 
@@ -1625,15 +1648,15 @@ impl App {
             }
             Action::Amend => self.open_message(true),
             Action::Generate => self.generate_message(),
-            Action::Sync => self.network("Synchronisation", "sync"),
-            Action::Pull => self.network("Pull", "pull"),
-            Action::Push => self.network("Push", "push"),
-            Action::Fetch => self.network("Fetch", "fetch"),
+            Action::Sync => self.network(i18n::n_("Synchronisation"), "sync"),
+            Action::Pull => self.network(i18n::n_("Pull"), "pull"),
+            Action::Push => self.network(i18n::n_("Push"), "push"),
+            Action::Fetch => self.network(i18n::n_("Fetch"), "fetch"),
             Action::Branches => self.open_branches(),
-            Action::StageAll => self.git_op("Indexation", None, false, |r| r.stage_all().map(|_| String::new())),
-            Action::UnstageAll => self.git_op("Retrait de l'index", None, false, |r| r.unstage_all().map(|_| String::new())),
-            Action::Stash => self.git_op("Remise", Some("Modifications remisées (stash)".into()), false, |r| r.stash()),
-            Action::StashPop => self.git_op("Application de la remise", Some("Remise appliquée".into()), false, |r| r.stash_pop()),
+            Action::StageAll => self.git_op(i18n::tr("Indexation"), None, false, |r| r.stage_all().map(|_| String::new())),
+            Action::UnstageAll => self.git_op(i18n::tr("Retrait de l'index"), None, false, |r| r.unstage_all().map(|_| String::new())),
+            Action::Stash => self.git_op(i18n::tr("Remise"), Some(i18n::tr("Modifications remisées (stash)").into()), false, |r| r.stash()),
+            Action::StashPop => self.git_op(i18n::tr("Application de la remise"), Some(i18n::tr("Remise appliquée").into()), false, |r| r.stash_pop()),
             Action::Refresh => {
                 if let Some(i) = self.active {
                     self.request_refresh(i, Duration::ZERO, false);
@@ -1642,7 +1665,7 @@ impl App {
             }
             Action::ToggleAllBranches => {
                 self.all_branches = !self.all_branches;
-                self.toast(if self.all_branches { "Graphe : toutes les branches" } else { "Graphe : branche courante" });
+                self.toast(if self.all_branches { i18n::tr("Graphe : toutes les branches") } else { i18n::tr("Graphe : branche courante") });
                 self.save_state();
                 self.reload_graph(true);
             }
@@ -1669,8 +1692,8 @@ impl App {
             Action::ThemeMenu => self.open_palette(PaletteKind::Themes),
             Action::SetTheme(id) => {
                 self.theme = id.as_deref().and_then(themes::find);
-                let name = self.theme.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| "Système".into());
-                self.toast(format!("Thème : {name}"));
+                let name = self.theme.as_ref().map(|t| t.name.clone()).unwrap_or_else(|| i18n::tr("Système").into());
+                self.toast(i18n::trf("Thème : {name}", &[("name", &name)]));
                 self.save_state();
             }
             Action::Help => self.modal = Modal::Help,
@@ -1752,15 +1775,17 @@ impl App {
         match key.code {
             KeyCode::Char('c') => return self.open_message(false),
             KeyCode::Char('m') => return self.open_message(true),
-            KeyCode::Char('p') if !shift => return self.network("Push", "push"),
-            KeyCode::Char('P') => return self.network("Pull", "pull"),
-            KeyCode::Char('f') => return self.network("Fetch", "fetch"),
-            KeyCode::Char('y') => return self.network("Synchronisation", "sync"),
+            KeyCode::Char('p') if !shift => return self.network(i18n::n_("Push"), "push"),
+            KeyCode::Char('P') => return self.network(i18n::n_("Pull"), "pull"),
+            KeyCode::Char('f') => return self.network(i18n::n_("Fetch"), "fetch"),
+            KeyCode::Char('y') => return self.network(i18n::n_("Synchronisation"), "sync"),
             KeyCode::Char('b') => return self.open_branches(),
             KeyCode::Char('z') => {
-                return self.git_op("Remise", Some("Modifications remisées (stash)".into()), false, |r| r.stash());
+                return self.git_op(i18n::tr("Remise"), Some(i18n::tr("Modifications remisées (stash)").into()), false, |r| r.stash());
             }
-            KeyCode::Char('Z') => return self.git_op("Application de la remise", Some("Remise appliquée".into()), false, |r| r.stash_pop()),
+            KeyCode::Char('Z') => {
+                return self.git_op(i18n::tr("Application de la remise"), Some(i18n::tr("Remise appliquée").into()), false, |r| r.stash_pop());
+            }
             KeyCode::Char('g') => return self.generate_message(),
             KeyCode::Char('o') | KeyCode::Char('+') => return self.open_add_project(),
             KeyCode::Char('r') => {
@@ -1779,8 +1804,8 @@ impl App {
             KeyCode::Char('O') => {
                 if let Some(op) = self.project().and_then(|p| p.status.as_ref()).and_then(|s| s.operation.clone()) {
                     self.modal = Modal::Confirm {
-                        title: format!("Abandonner le {op} ?"),
-                        body: "Le dépôt reviendra à son état d'avant l'opération.".into(),
+                        title: i18n::trf("Abandonner le {op} ?", &[("op", &op)]),
+                        body: i18n::tr("Le dépôt reviendra à son état d'avant l'opération.").into(),
                         action: Pending::AbortOperation(op),
                     };
                 }
@@ -1789,7 +1814,7 @@ impl App {
             KeyCode::Char('C') => {
                 if let Some(op) = self.project().and_then(|p| p.status.as_ref()).and_then(|s| s.operation.clone()) {
                     if op != "merge" {
-                        self.git_op(&format!("Poursuite du {op}"), None, false, move |r| r.continue_operation(&op));
+                        self.git_op(&i18n::trf("Poursuite du {op}", &[("op", &op)]), None, false, move |r| r.continue_operation(&op));
                     }
                 }
                 return;
@@ -1814,11 +1839,15 @@ impl App {
                             .filter_map(|(id, _)| self.panes.get(id).and_then(|pane| pane.foreground_process()))
                             .collect();
                         let body = if running.is_empty() {
-                            "Ses terminaux seront fermés.".to_string()
+                            i18n::tr("Ses terminaux seront fermés.").to_string()
                         } else {
-                            format!("Ses terminaux seront fermés. Toujours en cours : {}.", running.join(", "))
+                            i18n::trf("Ses terminaux seront fermés. Toujours en cours : {list}.", &[("list", &running.join(", "))])
                         };
-                        self.modal = Modal::Confirm { title: format!("Retirer « {name} » de la liste ?"), body, action: Pending::RemoveProject(path) };
+                        self.modal = Modal::Confirm {
+                            title: i18n::trf("Retirer « {name} » de la liste ?", &[("name", &name)]),
+                            body,
+                            action: Pending::RemoveProject(path),
+                        };
                     }
                 }
                 _ => {}
@@ -1851,8 +1880,8 @@ impl App {
                         let all: Vec<Change> = changes.into_iter().filter(|c| matches!(c.group, Group::Unstaged | Group::Untracked)).collect();
                         self.ask_discard(all);
                     }
-                    KeyCode::Char('a') => self.git_op("Indexation", None, false, |r| r.stage_all().map(|_| String::new())),
-                    KeyCode::Char('A') => self.git_op("Retrait de l'index", None, false, |r| r.unstage_all().map(|_| String::new())),
+                    KeyCode::Char('a') => self.git_op(i18n::tr("Indexation"), None, false, |r| r.stage_all().map(|_| String::new())),
+                    KeyCode::Char('A') => self.git_op(i18n::tr("Retrait de l'index"), None, false, |r| r.unstage_all().map(|_| String::new())),
                     _ => {}
                 }
             }
@@ -1864,7 +1893,7 @@ impl App {
                 }
                 KeyCode::Char('v') | KeyCode::Char('a') => {
                     self.all_branches = !self.all_branches;
-                    self.toast(if self.all_branches { "Graphe : toutes les branches" } else { "Graphe : branche courante" });
+                    self.toast(if self.all_branches { i18n::tr("Graphe : toutes les branches") } else { i18n::tr("Graphe : branche courante") });
                     self.save_state();
                     self.reload_graph(true);
                 }
@@ -2005,9 +2034,9 @@ impl App {
                     let path = util::expand_path(&input.text);
                     if path.is_dir() {
                         self.add_project(&path, true);
-                        self.toast(format!("Projet ajouté : {}", util::shorten_home(&path)));
+                        self.toast(i18n::trf("Projet ajouté : {path}", &[("path", &util::shorten_home(&path))]));
                     } else {
-                        self.toast("Ce dossier n'existe pas");
+                        self.toast(i18n::tr("Ce dossier n'existe pas"));
                         self.modal = Modal::AddProject { input };
                     }
                 }
@@ -2051,8 +2080,8 @@ impl App {
                         if let Some(branch) = visible.get(selected).filter(|b| !b.current) {
                             let current = self.project().and_then(|p| p.status.as_ref()).and_then(|s| s.branch.clone()).unwrap_or("HEAD".into());
                             self.modal = Modal::Confirm {
-                                title: "Fusionner la branche ?".into(),
-                                body: format!("Fusionner « {} » dans « {current} ».", branch.name),
+                                title: i18n::tr("Fusionner la branche ?").into(),
+                                body: i18n::trf("Fusionner « {branch} » dans « {current} ».", &[("branch", &branch.name), ("current", &current)]),
                                 action: Pending::Merge(branch.name.clone()),
                             };
                         }
@@ -2060,13 +2089,17 @@ impl App {
                     }
                     KeyCode::Char('d') if ctrl => {
                         if let Some(branch) = visible.get(selected).filter(|b| !b.current && !b.remote) {
+                            let body = if branch.merged {
+                                i18n::trf("La branche locale « {name} » sera supprimée.", &[("name", &branch.name)])
+                            } else {
+                                i18n::trf(
+                                    "La branche locale « {name} » sera supprimée (git refusera si elle n'est pas fusionnée).",
+                                    &[("name", &branch.name)],
+                                )
+                            };
                             self.modal = Modal::Confirm {
-                                title: "Supprimer la branche ?".into(),
-                                body: format!(
-                                    "La branche locale « {} » sera supprimée{}",
-                                    branch.name,
-                                    if branch.merged { "." } else { " (git refusera si elle n'est pas fusionnée)." }
-                                ),
+                                title: i18n::tr("Supprimer la branche ?").into(),
+                                body,
                                 action: Pending::DeleteBranch(branch.name.clone()),
                             };
                         }
@@ -2085,34 +2118,42 @@ impl App {
 
     fn switch_branch(&mut self, branch: Branch) {
         let name = branch.name.clone();
+        let desc = i18n::trf("Basculer sur {name}", &[("name", &name)]);
+        let success = Some(i18n::trf("Sur {name}", &[("name", &name)]));
         if branch.remote {
-            self.git_op(&format!("Basculer sur {name}"), Some(format!("Sur {name}")), false, move |r| r.switch_remote(&name));
+            self.git_op(&desc, success, false, move |r| r.switch_remote(&name));
         } else {
-            self.git_op(&format!("Basculer sur {name}"), Some(format!("Sur {name}")), false, move |r| r.switch(&name));
+            self.git_op(&desc, success, false, move |r| r.switch(&name));
         }
     }
 
     fn create_branch(&mut self, name: String) {
-        let msg = format!("Branche « {name} » créée");
-        self.git_op(&format!("Créer la branche {name}"), Some(msg), false, move |r| r.create_branch(&name));
+        let msg = i18n::trf("Branche « {name} » créée", &[("name", &name)]);
+        let desc = i18n::trf("Créer la branche {name}", &[("name", &name)]);
+        self.git_op(&desc, Some(msg), false, move |r| r.create_branch(&name));
     }
 
     fn run_pending(&mut self, action: Pending) {
         match action {
-            Pending::Discard(changes) => self.git_op("Annulation", None, false, move |r| r.discard(&changes).map(|_| String::new())),
+            Pending::Discard(changes) => self.git_op(i18n::tr("Annulation"), None, false, move |r| r.discard(&changes).map(|_| String::new())),
             Pending::RemoveProject(path) => self.remove_project(&path),
             Pending::Quit => self.quit = true,
             Pending::ClosePane(id) => self.close_pane(id, false),
             Pending::CloseTab(index) => self.close_tab(index, false),
             Pending::Merge(name) => {
-                let msg = format!("« {name} » fusionnée");
-                self.git_op(&format!("Fusion de {name}"), Some(msg), false, move |r| r.merge(&name));
+                let msg = i18n::trf("« {name} » fusionnée", &[("name", &name)]);
+                let desc = i18n::trf("Fusion de {name}", &[("name", &name)]);
+                self.git_op(&desc, Some(msg), false, move |r| r.merge(&name));
             }
             Pending::DeleteBranch(name) => {
-                let msg = format!("Branche « {name} » supprimée");
-                self.git_op(&format!("Suppression de {name}"), Some(msg), false, move |r| r.delete_branch(&name));
+                let msg = i18n::trf("Branche « {name} » supprimée", &[("name", &name)]);
+                let desc = i18n::trf("Suppression de {name}", &[("name", &name)]);
+                self.git_op(&desc, Some(msg), false, move |r| r.delete_branch(&name));
             }
-            Pending::AbortOperation(op) => self.git_op(&format!("Abandon du {op}"), None, false, move |r| r.abort_operation(&op)),
+            Pending::AbortOperation(op) => {
+                let desc = i18n::trf("Abandon du {op}", &[("op", &op)]);
+                self.git_op(&desc, None, false, move |r| r.abort_operation(&op));
+            }
         }
     }
 
@@ -2298,7 +2339,7 @@ impl App {
                 } else if let (MouseButton::Left, Some(id)) = (button, self.selecting.take()) {
                     if let Some(text) = self.panes.get_mut(&id).and_then(|p| p.selection_end()) {
                         util::copy_to_clipboard(&text, &mut self.clipboard);
-                        self.toast(format!("Copié ({} caractères)", text.chars().count()));
+                        self.toast(i18n::trf("Copié ({n} caractères)", &[("n", &text.chars().count().to_string())]));
                     }
                 }
             }

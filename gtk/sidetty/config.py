@@ -8,6 +8,8 @@ from pathlib import Path
 
 from gi.repository import Gio, GLib
 
+from .i18n import tr
+
 APP_ID = os.environ.get("SIDETTY_APP_ID", "io.github.LambertMondo.Sidetty")
 CONFIG_DIR = Path(
     os.environ.get("SIDETTY_CONFIG_DIR")
@@ -42,6 +44,8 @@ DEFAULT_SETTINGS = {
     "shell": "",
     # "system", "dark" ou "light".
     "theme": "system",
+    # Langue de l'interface : "auto" (système), "fr" ou "en".
+    "language": "auto",
     # Intervalle (secondes) de rafraîchissement de git quand la fenêtre est active.
     "poll_interval": 3,
     # Commande qui reçoit sur l'entrée standard le diff et renvoie un message de
@@ -71,7 +75,20 @@ def load_settings():
     except FileNotFoundError:
         pass
     except (OSError, tomllib.TOMLDecodeError) as exc:
-        print(f"sidetty : {path} ignoré ({exc})", file=sys.stderr)
+        print(tr("sidetty : {path} ignoré ({err})", path=path, err=exc), file=sys.stderr)
+    raw_lang = settings.get("language", "auto")
+    if isinstance(raw_lang, str):
+        val = raw_lang.strip().lower()
+        if val in ("", "auto"):
+            settings["language"] = "auto"
+        elif val in ("fr", "en"):
+            settings["language"] = val
+        else:
+            print(tr("sidetty : language inconnu (« {val} ») : utilisation de « auto »", val=raw_lang.strip()), file=sys.stderr)
+            settings["language"] = "auto"
+    else:
+        print(tr("sidetty : language invalide : utilisation de « auto »"), file=sys.stderr)
+        settings["language"] = "auto"
     if not settings.get("font"):
         settings["font"] = system_monospace_font()
     return settings
@@ -101,4 +118,4 @@ class State:
             tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self.path)
         except OSError as exc:
-            print(f"sidetty : impossible d'enregistrer l'état ({exc})", file=sys.stderr)
+            print(tr("sidetty : impossible d'enregistrer l'état ({err})", err=exc), file=sys.stderr)

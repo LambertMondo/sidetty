@@ -36,6 +36,9 @@ def _scrub_environment():
 
 def main():
     _scrub_environment()
+    from . import i18n
+
+    i18n.init()
     try:
         import gi
 
@@ -48,9 +51,12 @@ def main():
         gi.require_version("PangoCairo", "1.0")
     except (ImportError, ValueError) as exc:
         sys.stderr.write(
-            f"sidetty : dépendance manquante ({exc}).\n"
-            "Sur Ubuntu/Debian : sudo apt install python3-gi gir1.2-gtk-4.0 "
-            "gir1.2-adw-1 gir1.2-vte-3.91\n"
+            i18n.tr(
+                "sidetty : dépendance manquante ({err}).\n"
+                "Sur Ubuntu/Debian : sudo apt install python3-gi gir1.2-gtk-4.0 "
+                "gir1.2-adw-1 gir1.2-vte-3.91\n",
+                err=exc,
+            )
         )
         return 1
 

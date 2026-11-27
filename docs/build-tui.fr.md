@@ -81,5 +81,6 @@ tui/
     graph.rs    graphe des commits en caractères de dessin
     config.rs   lit ~/.config/sidetty/config.toml
     themes.rs   lit ../themes/themes.toml (intégré au binaire)
+    i18n.rs     lit ../i18n/ (traductions et consignes de commit, intégrées au binaire)
     logo.rs     le logo dessiné dans les espaces vides
 ```

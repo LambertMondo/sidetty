@@ -174,14 +174,15 @@ Dans le panneau git (Alt+Maj+G, Échap pour revenir au terminal) :
 
 Facultatif : `~/.config/sidetty/config.toml` (partagé par les deux versions ;
 `font` et `theme` ne valent que pour l'application de bureau, tandis que
-`scrollback`, `shell`, `poll_interval` et `commit_message_command` valent pour
-les deux) :
+`scrollback`, `shell`, `language`, `poll_interval` et `commit_message_command`
+valent pour les deux) :
 
 ```toml
 font = "JetBrains Mono 12"     # application de bureau seulement ; défaut : police à chasse fixe du système
 scrollback = 10000             # les deux versions
 shell = "/usr/bin/zsh"         # les deux versions ; défaut : ton shell de connexion
 theme = "system"               # application de bureau seulement : "system", "dark" ou "light"
+language = "auto"              # les deux versions : "auto" (système), "fr" ou "en"
 poll_interval = 3              # les deux versions ; secondes entre deux sondages git avec le focus (min : 1)
 # Les deux versions : commande (chaîne ou tableau de chaînes) qui reçoit consigne + diff sur stdin
 # et renvoie un message de commit :
@@ -193,7 +194,9 @@ Le thème choisi, les projets et la taille des panneaux sont mémorisés.
 
 ## À savoir
 
-- L'interface est en **français** pour l'instant. Les traductions sont les bienvenues.
+- L'interface est en **anglais** ou en **français** selon la langue du système ;
+  le réglage `language` dans `config.toml` permet de forcer l'une ou l'autre.
+  D'autres traductions sont les bienvenues.
 - **Linux uniquement.** Les portages macOS et Windows sont des contributions
   bienvenues : la version terminal s'appuie sur des bibliothèques qui gèrent déjà
   les deux, voir [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -209,6 +212,7 @@ Le thème choisi, les projets et la taille des panneaux sont mémorisés.
 gtk/      application de bureau (Python, GTK 4, libadwaita, VTE)
 tui/      version terminal (Rust, ratatui, alacritty_terminal)
 themes/   thèmes de couleurs partagés par les deux
+i18n/     traductions partagées par les deux
 docs/     guides de compilation, captures, logo
 ```
 

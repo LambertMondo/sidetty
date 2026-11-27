@@ -79,5 +79,6 @@ tui/
     graph.rs    commit graph drawn with box characters
     config.rs   reads ~/.config/sidetty/config.toml
     themes.rs   reads ../themes/themes.toml (built into the binary)
+    i18n.rs     reads ../i18n/ (translations and commit prompts, built into the binary)
     logo.rs     the logo drawn in empty spaces
 ```

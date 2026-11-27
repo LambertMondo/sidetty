@@ -10,6 +10,8 @@ import subprocess
 import threading
 from dataclasses import dataclass, field
 
+from .i18n import N_, tr
+
 NETWORK_TIMEOUT = 180
 MAX_OUTPUT_CHARS = 3_000_000
 
@@ -51,12 +53,12 @@ def run_git(args, cwd, input=None, timeout=30, check=True):
     try:
         proc = subprocess.run(cmd, **kwargs)
     except subprocess.TimeoutExpired:
-        raise GitError(f"git {args[0]} : délai dépassé ({timeout} s).") from None
+        raise GitError(tr("{label} : délai dépassé ({secs} s).", label=f"git {args[0]}", secs=timeout)) from None
     except OSError as exc:
-        raise GitError(f"Impossible de lancer git dans {cwd} : {exc.strerror}") from None
+        raise GitError(tr("Impossible de lancer git dans {cwd} : {err}", cwd=cwd, err=exc.strerror)) from None
     if check and proc.returncode != 0:
         message = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
-        raise GitError(message or f"git {args[0]} a échoué (code {proc.returncode}).")
+        raise GitError(message or tr("git {what} a échoué (code {code}).", what=args[0], code=proc.returncode))
     return proc
 
 
@@ -69,14 +71,14 @@ def _decode(data):
 # --------------------------------------------------------------------------- #
 
 STATUS_LABELS = {
-    "M": "modifié",
-    "A": "ajouté",
-    "D": "supprimé",
-    "R": "renommé",
-    "C": "copié",
-    "T": "type modifié",
-    "U": "non suivi",
-    "!": "en conflit",
+    "M": N_("modifié"),
+    "A": N_("ajouté"),
+    "D": N_("supprimé"),
+    "R": N_("renommé"),
+    "C": N_("copié"),
+    "T": N_("type modifié"),
+    "U": N_("non suivi"),
+    "!": N_("en conflit"),
 }
 
 
@@ -95,8 +97,10 @@ class Change:
     @property
     def label(self):
         if self.group == "conflict":
-            return f"en conflit ({self.conflict_kind})"
-        return STATUS_LABELS.get(self.code, self.code)
+            kind = self.conflict_kind
+            return tr("en conflit ({kind})", kind=tr(kind))
+        label = STATUS_LABELS.get(self.code)
+        return tr(label) if label is not None else self.code
 
 
 @dataclass
@@ -164,13 +168,13 @@ class Commit:
 # --------------------------------------------------------------------------- #
 
 CONFLICT_KINDS = {
-    "UU": "modifié des deux côtés",
-    "AA": "ajouté des deux côtés",
-    "DD": "supprimé des deux côtés",
-    "AU": "ajouté par nous",
-    "UA": "ajouté par eux",
-    "DU": "supprimé par nous",
-    "UD": "supprimé par eux",
+    "UU": N_("modifié des deux côtés"),
+    "AA": N_("ajouté des deux côtés"),
+    "DD": N_("supprimé des deux côtés"),
+    "AU": N_("ajouté par nous"),
+    "UA": N_("ajouté par eux"),
+    "DU": N_("supprimé par nous"),
+    "UD": N_("supprimé par eux"),
 }
 
 
@@ -363,7 +367,7 @@ class Repo:
             return self.git(*args, "-F", "-", input=message, timeout=300)
         if amend:
             return self.git(*args, "--no-edit", timeout=300)
-        raise GitError("Le message de commit est vide.")
+        raise GitError(tr("Le message de commit est vide."))
 
     def recent_subjects(self, count=12):
         if not self.has_head():
@@ -387,12 +391,12 @@ class Repo:
     def push(self):
         st = self.status()
         if st.detached:
-            raise GitError("HEAD détachée : place-toi sur une branche avant de pousser.")
+            raise GitError(tr("HEAD détachée : place-toi sur une branche avant de pousser."))
         if st.upstream:
             return self.git("push", timeout=NETWORK_TIMEOUT)
         remote = self.default_remote()
         if not remote:
-            raise GitError("Aucun dépôt distant configuré (git remote add origin <url>).")
+            raise GitError(tr("Aucun dépôt distant configuré (git remote add origin <url>)."))
         return self.git("push", "-u", remote, st.branch, timeout=NETWORK_TIMEOUT)
 
     def sync(self):
@@ -514,7 +518,7 @@ class Repo:
     @staticmethod
     def _limit(text):
         if len(text) > MAX_OUTPUT_CHARS:
-            return text[:MAX_OUTPUT_CHARS] + "\n\n… (diff tronqué : trop volumineux)\n"
+            return text[:MAX_OUTPUT_CHARS] + "\n\n" + tr("… (diff tronqué : trop volumineux)") + "\n"
         return text
 
     def diff_change(self, change):
@@ -525,20 +529,22 @@ class Repo:
             except OSError:
                 size = 0
             if size > MAX_OUTPUT_CHARS:
-                return f"Fichier non suivi trop volumineux pour l'aperçu ({size // 1024} Kio).\n"
+                return tr("Fichier non suivi trop volumineux pour l'aperçu ({size} Kio).", size=size // 1024) + "\n"
             out = self.git("diff", "--no-index", "--no-color", "--", "/dev/null", change.path, check=False)
-            return self._limit(out) or "(fichier vide)\n"
+            return self._limit(out) or tr("(fichier vide)") + "\n"
         args = ["diff", "--no-color", "--no-ext-diff", "-M"]
         if change.group == "staged":
             args.append("--cached")
         out = self.git(*args, "--", *change.paths)
-        return self._limit(out) or "(aucune différence de contenu : changement de mode ou de type)\n"
+        return self._limit(out) or tr("(aucune différence de contenu : changement de mode ou de type)") + "\n"
 
     def show_commit(self, sha):
-        fmt = "commit %H%nParents : %P%nAuteur  : %an <%ae>%nDate    : %ad%n%n%B"
+        # Libellés déjà alignés dans chaque langue (« Auteur  : » / « Author:  »).
+        fmt = f"commit %H%n{tr('Parents : ')}%P%n{tr('Auteur  : ')}%an <%ae>%n{tr('Date    : ')}%ad%n%n%B"
+        date_fmt = tr("%d/%m/%Y %H:%M")
         out = self.git(
             "show", "--no-color", "--no-ext-diff", "-M", "--patch-with-stat",
-            "--diff-merges=first-parent", "--date=format:%d/%m/%Y %H:%M",
+            "--diff-merges=first-parent", f"--date=format:{date_fmt}",
             f"--format={fmt}", sha,
         )
         return self._limit(out)
@@ -551,7 +557,7 @@ class Repo:
             diff = self.git("diff", "--no-color", "--no-ext-diff", "--stat", "--patch", *base, check=False)
             untracked = self.git("ls-files", "--others", "--exclude-standard")
             if untracked.strip():
-                diff += "\nNouveaux fichiers non suivis :\n" + untracked
+                diff += "\n" + tr("Nouveaux fichiers non suivis :") + "\n" + untracked
         if len(diff) > limit:
-            diff = diff[:limit] + "\n… (diff tronqué)\n"
+            diff = diff[:limit] + "\n" + tr("… (diff tronqué)") + "\n"
         return diff

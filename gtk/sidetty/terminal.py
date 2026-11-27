@@ -7,6 +7,7 @@ import time
 
 from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango, Vte
 
+from .i18n import tr
 from .logo import LogoArea
 
 BUSY_WINDOW = 1.5  # secondes : un programme qui vient d'écrire est « au travail »
@@ -118,7 +119,8 @@ class Terminal(Vte.Terminal):
 
     def _on_spawned(self, _terminal, pid, error, *_args):
         if error is not None:
-            self.feed(f"\r\nsidetty : impossible de lancer le shell ({error.message})\r\n".encode())
+            msg = tr("sidetty : impossible de lancer le shell ({err})", err=error.message)
+            self.feed(f"\r\n{msg}\r\n".encode())
             return
         self.child_pid = pid
 
@@ -258,22 +260,22 @@ class Terminal(Vte.Terminal):
         self._menu_link = self._link_at(x, y)
         menu = Gio.Menu()
         edit = Gio.Menu()
-        edit.append("Copier", "term.copy")
-        edit.append("Coller", "term.paste")
-        edit.append("Tout sélectionner", "term.select-all")
+        edit.append(tr("Copier"), "term.copy")
+        edit.append(tr("Coller"), "term.paste")
+        edit.append(tr("Tout sélectionner"), "term.select-all")
         menu.append_section(None, edit)
         if self._menu_link:
             link = Gio.Menu()
-            link.append("Ouvrir le lien", "term.open-link")
-            link.append("Copier le lien", "term.copy-link")
+            link.append(tr("Ouvrir le lien"), "term.open-link")
+            link.append(tr("Copier le lien"), "term.copy-link")
             menu.append_section(None, link)
         layout = Gio.Menu()
-        layout.append("Diviser à droite", "win.split-right")
-        layout.append("Diviser en bas", "win.split-down")
-        layout.append("Nouvel onglet", "win.new-tab")
+        layout.append(tr("Diviser à droite"), "win.split-right")
+        layout.append(tr("Diviser en bas"), "win.split-down")
+        layout.append(tr("Nouvel onglet"), "win.new-tab")
         menu.append_section(None, layout)
         close = Gio.Menu()
-        close.append("Fermer ce terminal", "win.close-pane")
+        close.append(tr("Fermer ce terminal"), "win.close-pane")
         menu.append_section(None, close)
 
         if self._popover is not None:
@@ -413,7 +415,7 @@ class TerminalTab(Gtk.Box):
         """Titre d'onglet : ○ repos ou ● programme lancé, puis le nom (comme la version terminal)."""
         term = self.active
         if term is None:
-            return "Terminal"
+            return tr("Terminal")
         symbol = "○" if term.state() == "idle" else "●"
         title = f"{symbol} {term.label()}"
         count = len(self.terminals())

@@ -4,6 +4,7 @@ import os
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
+from . import i18n
 from .config import APP_ID, DATA_DIR, State, load_settings
 from .window import SidettyWindow
 
@@ -45,7 +46,9 @@ class SidettyApp(Adw.Application):
         super().__init__(application_id=APP_ID, flags=flags)
         GLib.set_application_name("Sidetty")
         GLib.set_prgname("sidetty")
+        i18n.init()
         self.settings = load_settings()
+        i18n.init(self.settings.get("language"))
         self.state = State()
 
     def do_startup(self):

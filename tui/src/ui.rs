@@ -8,15 +8,22 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{filter_branches, filter_entries, Action, Activity, App, Focus, HitMap, Modal, PaletteKind, Section, Tab, TextInput};
+use crate::git::{Group, RefKind};
+use crate::i18n;
+use crate::layout::Dir;
 use crate::logo::{self, Tone};
 use crate::pane::PaneState;
-use crate::git::{Group, RefKind};
-use crate::layout::Dir;
 use crate::util;
 
 const ACCENT: Color = Color::Cyan;
 const DIM: Color = Color::DarkGray;
 const LANE_COLORS: [Color; 7] = [Color::Blue, Color::Yellow, Color::Green, Color::Magenta, Color::Cyan, Color::Red, Color::LightBlue];
+
+const PALETTE_SIZE: (u16, u16) = (78, 24);
+const MESSAGE_SIZE: (u16, u16) = (76, 14);
+const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
+const BRANCHES_SIZE: (u16, u16) = (74, 22);
+const HELP_SIZE: (u16, u16) = (94, 34);
 
 fn dim() -> Style {
     Style::new().fg(DIM)
@@ -114,7 +121,11 @@ impl App {
 
         // Boutons à droite de la barre d'onglets.
         let mut right = tabs_row.right();
-        for (label, action) in [("◫ droite", Action::SplitRight), ("⊟ bas", Action::SplitDown), ("☰ commandes", Action::OpenPalette)]
+        for (label, action) in [
+            (i18n::tr("◫ droite"), Action::SplitRight),
+            (i18n::tr("⊟ bas"), Action::SplitDown),
+            (i18n::tr("☰ commandes"), Action::OpenPalette),
+        ]
             .into_iter()
             .rev()
         {
@@ -134,8 +145,8 @@ impl App {
             let drawn = logo::draw(f.buffer_mut(), logo_area, Tone::Vivid, false);
             let y = drawn.map(|r| r.bottom() + 1).unwrap_or(content.y + 1);
             let text = vec![
-                Line::from(Span::styled("Le terminal au centre, git à côté.", Style::new().add_modifier(Modifier::BOLD))),
-                Line::from(Span::styled("Alt+Maj+O : ajouter un projet  ·  Ctrl+Espace : commandes", dim())),
+                Line::from(Span::styled(i18n::tr("Le terminal au centre, git à côté."), Style::new().add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(i18n::tr("Alt+Maj+O : ajouter un projet  ·  Ctrl+Espace : commandes"), dim())),
             ];
             f.render_widget(Paragraph::new(text).centered(), Rect::new(content.x, y, content.width, 2.min(content.bottom().saturating_sub(y))));
             return;
@@ -203,14 +214,14 @@ impl App {
                 let drawn = logo::draw(f.buffer_mut(), logo_area, Tone::Vivid, false);
                 let y = drawn.map(|r| r.bottom() + 1).unwrap_or(content.y + 1);
                 let text = vec![
-                    Line::from(format!("Aucun terminal ouvert dans {}", project.name)),
-                    Line::from(Span::styled("Entrée ou Alt+Maj+T : nouveau terminal", dim())),
+                    Line::from(i18n::trf("Aucun terminal ouvert dans {name}", &[("name", &project.name)])),
+                    Line::from(Span::styled(i18n::tr("Entrée ou Alt+Maj+T : nouveau terminal"), dim())),
                 ];
                 f.render_widget(Paragraph::new(text).centered(), Rect::new(content.x, y, content.width, 2.min(content.bottom().saturating_sub(y))));
             }
             Some(Tab::Doc { subtitle, lines, scroll, loading, .. }) => {
                 let [head, text] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);
-                let info = if *loading { format!("{subtitle}  (chargement…)") } else { subtitle.clone() };
+                let info = if *loading { i18n::trf("{subtitle}  (chargement…)", &[("subtitle", subtitle)]) } else { subtitle.clone() };
                 if head.width > 1 {
                     let max_w = (head.width as usize).saturating_sub(1);
                     f.buffer_mut().set_stringn(head.x + 1, head.y, fit(&info, max_w), max_w, dim());
@@ -305,7 +316,7 @@ impl App {
 
     fn render_projects(&mut self, f: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Sidebar && self.section == Section::Projects;
-        let b = block("Projets", focused).title(Line::from(Span::styled(" + ", Style::new().fg(ACCENT))).right_aligned());
+        let b = block(i18n::tr("Projets"), focused).title(Line::from(Span::styled(" + ", Style::new().fg(ACCENT))).right_aligned());
         let inner = b.inner(area);
         f.render_widget(b, area);
         self.hit.projects_area = area;
@@ -327,9 +338,9 @@ impl App {
             let mut right = Vec::new();
             match (p.discovered, &p.repo, &p.status) {
                 (false, _, _) => right.push(Span::styled("…", dim())),
-                (true, None, _) => right.push(Span::styled("sans git", dim())),
+                (true, None, _) => right.push(Span::styled(i18n::tr("sans git"), dim())),
                 (_, _, Some(st)) => {
-                    let branch = st.branch.clone().unwrap_or_else(|| "détachée".into());
+                    let branch = st.branch.clone().unwrap_or_else(|| i18n::tr("détachée").into());
                     right.push(Span::styled(fit(&branch, 14), dim()));
                     let total = st.total();
                     if total > 0 {
@@ -362,25 +373,28 @@ impl App {
         let inner = b.inner(area);
         if !project.discovered {
             f.render_widget(b.title(Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD))), area);
-            f.render_widget(Paragraph::new(Span::styled("Lecture du dépôt…", dim())), inner);
+            f.render_widget(Paragraph::new(Span::styled(i18n::tr("Lecture du dépôt…"), dim())), inner);
             return;
         }
         if project.repo.is_none() {
             f.render_widget(b.title(Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD))), area);
             let text = vec![
-                Line::from(Span::styled("Pas de dépôt git", Style::new().add_modifier(Modifier::BOLD))),
-                Line::from(Span::styled("i (dans cette zone) : initialiser", dim())),
+                Line::from(Span::styled(i18n::tr("Pas de dépôt git"), Style::new().add_modifier(Modifier::BOLD))),
+                Line::from(Span::styled(i18n::tr("i (dans cette zone) : initialiser"), dim())),
             ];
             f.render_widget(Paragraph::new(text), inner);
             return;
         }
         let Some(st) = project.status.clone() else {
             f.render_widget(b.title(Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD))), area);
-            f.render_widget(Paragraph::new(Span::styled("Lecture du dépôt…", dim())), inner);
+            f.render_widget(Paragraph::new(Span::styled(i18n::tr("Lecture du dépôt…"), dim())), inner);
             return;
         };
         // Branche et synchro dans le titre.
-        let branch = st.branch.clone().unwrap_or_else(|| format!("détachée {}", st.oid.as_deref().unwrap_or("").chars().take(7).collect::<String>()));
+        let branch = st.branch.clone().unwrap_or_else(|| {
+            let sha: String = st.oid.as_deref().unwrap_or("").chars().take(7).collect();
+            i18n::trf("détachée {sha}", &[("sha", &sha)])
+        });
         let mut title = vec![
             Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD)),
             Span::styled("· ⎇ ", Style::new().fg(ACCENT)),
@@ -391,7 +405,7 @@ impl App {
                 title.push(Span::styled(format!(" ↓{} ↑{}", st.behind, st.ahead), Style::new().fg(Color::Yellow)));
             }
         } else if !st.remotes.is_empty() && st.branch.is_some() {
-            title.push(Span::styled(" non publiée", dim()));
+            title.push(Span::styled(format!(" {}", i18n::tr("non publiée")), dim()));
         }
         title.push(Span::raw(" "));
         let b = b.title(Line::from(title));
@@ -402,7 +416,7 @@ impl App {
         // Message de commit.
         let first = project.draft.lines().next().unwrap_or("");
         let msg_line = if first.is_empty() {
-            Line::from(vec![Span::styled("✎ ", Style::new().fg(ACCENT)), Span::styled("Message du commit…  (c)", dim())])
+            Line::from(vec![Span::styled("✎ ", Style::new().fg(ACCENT)), Span::styled(i18n::tr("Message du commit…  (c)"), dim())])
         } else {
             Line::from(vec![Span::styled("✎ ", Style::new().fg(ACCENT)), Span::raw(fit(first, width.saturating_sub(2)))])
         };
@@ -411,11 +425,11 @@ impl App {
         }
         lines.push(msg_line);
         let label = if !st.staged.is_empty() {
-            "✓ Commit"
+            i18n::tr("✓ Commit")
         } else if !st.unstaged.is_empty() || !st.untracked.is_empty() {
-            "✓ Commit (tout)"
+            i18n::tr("✓ Commit (tout)")
         } else {
-            "✓ Commit"
+            i18n::tr("✓ Commit")
         };
         let ready = !project.draft.trim().is_empty() && st.has_changes();
         let button_style = if ready { Style::new().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD) } else { dim().add_modifier(Modifier::BOLD) };
@@ -426,14 +440,14 @@ impl App {
         }
         lines.push(Line::from(vec![
             Span::styled(button_text, button_style),
-            Span::styled(if self.ai_available { "  g : message par Claude" } else { "" }, dim()),
+            Span::styled(if self.ai_available { format!("  {}", i18n::tr("g : message par Claude")) } else { String::new() }, dim()),
         ]));
         if let Some(op) = &st.operation {
             let text = match op.as_str() {
-                "merge" => "⚠ Fusion en cours : résous, indexe, commit · O abandonner",
-                "rebase" => "⚠ Rebase en cours · C continuer · O abandonner",
-                "cherry-pick" => "⚠ Cherry-pick en cours · C continuer · O abandonner",
-                _ => "⚠ Revert en cours · C continuer · O abandonner",
+                "merge" => i18n::tr("⚠ Fusion en cours : résous, indexe, commit · O abandonner"),
+                "rebase" => i18n::tr("⚠ Rebase en cours · C continuer · O abandonner"),
+                "cherry-pick" => i18n::tr("⚠ Cherry-pick en cours · C continuer · O abandonner"),
+                _ => i18n::tr("⚠ Revert en cours · C continuer · O abandonner"),
             };
             lines.push(Line::from(Span::styled(fit(text, width), Style::new().fg(Color::Yellow))));
         }
@@ -451,9 +465,9 @@ impl App {
             if last_group != Some(group) {
                 last_group = Some(group);
                 let (name, count) = match group {
-                    Group::Conflict => ("Conflits", st.conflicts.len()),
-                    Group::Staged => ("Indexées", st.staged.len()),
-                    _ => ("Modifications", st.unstaged.len() + st.untracked.len()),
+                    Group::Conflict => (i18n::tr("Conflits"), st.conflicts.len()),
+                    Group::Staged => (i18n::tr("Indexées"), st.staged.len()),
+                    _ => (i18n::tr("Modifications"), st.unstaged.len() + st.untracked.len()),
                 };
                 rows.push((None, Line::from(Span::styled(format!("{name} ({count})"), Style::new().fg(Color::Gray).add_modifier(Modifier::BOLD)))));
             }
@@ -480,7 +494,7 @@ impl App {
             ));
         }
         if changes.is_empty() {
-            rows.push((None, Line::from(Span::styled("Aucune modification", dim()))));
+            rows.push((None, Line::from(Span::styled(i18n::tr("Aucune modification"), dim()))));
         }
         let list_height = (inner.height as usize).saturating_sub(header_rows);
         let selected_row = rows.iter().position(|(i, _)| *i == Some(self.sel_change)).unwrap_or(0);
@@ -509,13 +523,13 @@ impl App {
     fn render_graph(&mut self, f: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Sidebar && self.section == Section::Graph;
         self.hit.graph_area = area;
-        let scope = if self.all_branches { "toutes les branches" } else { "branche courante" };
-        let b = block("Graphe", focused).title(Line::from(Span::styled(format!(" {scope} "), dim())).right_aligned());
+        let scope = if self.all_branches { i18n::tr("toutes les branches") } else { i18n::tr("branche courante") };
+        let b = block(i18n::tr("Graphe"), focused).title(Line::from(Span::styled(format!(" {scope} "), dim())).right_aligned());
         let inner = b.inner(area);
         f.render_widget(b, area);
         let Some(project) = self.project() else { return };
         if project.graph.is_empty() {
-            let text = if project.repo.is_some() { "Aucun commit pour l'instant" } else { "" };
+            let text = if project.repo.is_some() { i18n::tr("Aucun commit pour l'instant") } else { "" };
             f.render_widget(Paragraph::new(Span::styled(text, dim())), inner);
             if inner.height > 2 {
                 logo::draw(f.buffer_mut(), Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1), Tone::Faded, false);
@@ -569,18 +583,18 @@ impl App {
         let in_doc = self.project().is_some_and(|p| matches!(p.tabs.get(p.active_tab), Some(Tab::Doc { .. })));
         let (badge, color, hints) = if self.focus == Focus::Sidebar {
             let hints = match self.section {
-                Section::Projects => "⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Ctrl+Espace commandes",
-                Section::Changes => "⏎ diff · espace indexer · x annuler · a tout indexer · c message · p push · b branches · Échap terminal",
-                Section::Graph => "⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Ctrl+Espace commandes",
+                Section::Projects => i18n::tr("⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Ctrl+Espace commandes"),
+                Section::Changes => i18n::tr("⏎ diff · espace indexer · x annuler · a tout indexer · c message · p push · b branches · Échap terminal"),
+                Section::Graph => i18n::tr("⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Ctrl+Espace commandes"),
             };
             (" GIT ", Color::Magenta, hints)
         } else if in_doc {
-            (" DIFF ", Color::Blue, "↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes")
+            (" DIFF ", Color::Blue, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
         } else {
             (
                 " TERMINAL ",
                 Color::Green,
-                "Ctrl+Espace commandes · Alt+Maj+D/E diviser · Alt+Maj+T onglet · Alt+Maj+←↑↓→ panneau · Alt+Maj+G git · Alt+Maj+H aide",
+                i18n::tr("Ctrl+Espace commandes · Alt+Maj+D/E diviser · Alt+Maj+T onglet · Alt+Maj+←↑↓→ panneau · Alt+Maj+G git · Alt+Maj+H aide"),
             )
         };
         let mut spans = vec![Span::styled(badge, Style::new().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD)), Span::raw(" ")];
@@ -606,18 +620,18 @@ impl App {
             Modal::None => {}
             Modal::Palette { filter, selected, kind } => {
                 let entries = filter_entries(self.palette_entries(*kind), &filter.text);
-                let rect = centered(area, 78, 24);
+                let rect = centered(area, PALETTE_SIZE.0, PALETTE_SIZE.1);
                 f.render_widget(Clear, rect);
-                let title = if *kind == PaletteKind::Themes { "Thème" } else { "Commandes" };
+                let title = if *kind == PaletteKind::Themes { i18n::tr("Thème") } else { i18n::tr("Commandes") };
                 let b = block(title, true)
-                    .title_bottom(Line::from(Span::styled(" ↑↓ choisir · Entrée exécuter · Échap fermer ", dim())).right_aligned());
+                    .title_bottom(Line::from(Span::styled(palette_footer(), dim())).right_aligned());
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
                 let [field, list_area] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
                 f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
                 let field_input = Rect::new(field.x + 2, field.y, field.width.saturating_sub(2), 1);
                 if filter.text.is_empty() {
-                    let hint = if *kind == PaletteKind::Themes { "filtrer les thèmes" } else { "tape pour filtrer : diviser, commit, thème, projet…" };
+                    let hint = palette_hint(*kind);
                     f.buffer_mut().set_string(field_input.x, field_input.y, hint, dim());
                     f.set_cursor_position(Position::new(field_input.x, field_input.y));
                 } else {
@@ -629,7 +643,7 @@ impl App {
                 let offset = selected.saturating_sub(height.saturating_sub(1));
                 let mut lines = Vec::new();
                 if entries.is_empty() {
-                    lines.push(Line::from(Span::styled("Aucune commande ne correspond", dim())));
+                    lines.push(Line::from(Span::styled(i18n::tr("Aucune commande ne correspond"), dim())));
                 }
                 for (i, entry) in entries.iter().enumerate().skip(offset).take(height) {
                     lines.push(list_line(
@@ -643,52 +657,54 @@ impl App {
                 f.render_widget(Paragraph::new(lines), list_area);
             }
             Modal::Message { input, amend } => {
-                let rect = centered(area, 76, 14);
+                let rect = centered(area, MESSAGE_SIZE.0, MESSAGE_SIZE.1);
                 f.render_widget(Clear, rect);
-                let title = if *amend { "Modifier le dernier commit (amend)" } else { "Message de commit" };
+                let title = if *amend { i18n::tr("Modifier le dernier commit (amend)") } else { i18n::tr("Message de commit") };
                 let b = block(title, true);
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
                 let [info, text_area, help] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(2)]).areas(inner);
                 let st = self.project().and_then(|p| p.status.as_ref());
                 let branch = st.and_then(|s| s.branch.clone()).unwrap_or_else(|| "HEAD".into());
-                let scope = match st {
-                    Some(s) if !s.staged.is_empty() => format!("{} fichier(s) indexé(s)", s.staged.len()),
-                    Some(s) if s.has_changes() => "rien d'indexé : toutes les modifications seront incluses".to_string(),
-                    _ => "aucune modification".to_string(),
+                let info_text = match st {
+                    Some(s) if !s.staged.is_empty() => {
+                        i18n::tr_n(
+                            "Sur « {branch} » · {n} fichier indexé",
+                            "Sur « {branch} » · {n} fichiers indexés",
+                            s.staged.len() as u64,
+                            &[("branch", &branch)],
+                        )
+                    }
+                    Some(s) if s.has_changes() => {
+                        i18n::trf("Sur « {branch} » · rien d'indexé : toutes les modifications seront incluses", &[("branch", &branch)])
+                    }
+                    _ => i18n::trf("Sur « {branch} » · aucune modification", &[("branch", &branch)]),
                 };
-                f.render_widget(Paragraph::new(Span::styled(fit(&format!("Sur « {branch} » · {scope}"), info.width as usize), dim())), info);
+                f.render_widget(Paragraph::new(Span::styled(fit(&info_text, info.width as usize), dim())), info);
                 render_input(f, input, text_area, true);
-                let hint = vec![
-                    Line::from(Span::styled("Entrée : commit · Alt+Entrée : nouvelle ligne · Ctrl+P : commit et push", dim())),
-                    Line::from(Span::styled(
-                        if self.ai_busy { "Claude rédige le message…" } else { "Ctrl+G : générer avec Claude · Échap : fermer (brouillon gardé)" },
-                        dim(),
-                    )),
-                ];
-                f.render_widget(Paragraph::new(hint), help);
+                f.render_widget(Paragraph::new(message_help_lines(self.ai_busy)), help);
             }
             Modal::AddProject { input } => {
-                let rect = centered(area, 80, 6);
+                let rect = centered(area, ADD_PROJECT_SIZE.0, ADD_PROJECT_SIZE.1);
                 f.render_widget(Clear, rect);
-                let b = block("Ajouter un projet", true);
+                let b = block(i18n::tr("Ajouter un projet"), true);
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
                 let [field, help] = Layout::vertical([Constraint::Length(2), Constraint::Length(1)]).areas(inner);
                 render_input(f, input, field, true);
-                f.render_widget(Paragraph::new(Span::styled("Tab : compléter · Entrée : ajouter · Échap : annuler", dim())), help);
+                f.render_widget(Paragraph::new(Span::styled(add_project_help(), dim())), help);
             }
             Modal::Branches { filter, list, selected, loading } => {
-                let rect = centered(area, 72, 22);
+                let rect = centered(area, BRANCHES_SIZE.0, BRANCHES_SIZE.1);
                 f.render_widget(Clear, rect);
-                let b = block("Branches", true);
+                let b = block(i18n::tr("Branches"), true);
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
                 let [field, list_area, help] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(2)]).areas(inner);
                 f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
                 let field_input = Rect::new(field.x + 2, field.y, field.width.saturating_sub(2), 1);
                 if filter.text.is_empty() {
-                    f.buffer_mut().set_string(field_input.x, field_input.y, "filtrer, ou nom d'une nouvelle branche", dim());
+                    f.buffer_mut().set_string(field_input.x, field_input.y, branches_hint(), dim());
                     f.set_cursor_position(Position::new(field_input.x, field_input.y));
                 } else {
                     render_input(f, filter, field_input, true);
@@ -699,11 +715,15 @@ impl App {
                 let offset = selected.saturating_sub(height.saturating_sub(1));
                 let mut lines = Vec::new();
                 if *loading {
-                    lines.push(Line::from(Span::styled("Chargement…", dim())));
+                    lines.push(Line::from(Span::styled(i18n::tr("Chargement…"), dim())));
                 } else if visible.is_empty() {
                     let name = filter.text.trim();
                     lines.push(Line::from(Span::styled(
-                        if name.is_empty() { "Aucune branche".to_string() } else { format!("Entrée : créer la branche « {name} »") },
+                        if name.is_empty() {
+                            i18n::tr("Aucune branche").to_string()
+                        } else {
+                            i18n::trf("Entrée : créer la branche « {name} »", &[("name", name)])
+                        },
                         Style::new().fg(Color::Green),
                     )));
                 }
@@ -712,7 +732,7 @@ impl App {
                     let name_style = if branch.remote { Style::new().fg(Color::Magenta) } else { Style::new().add_modifier(Modifier::BOLD) };
                     let mut right = Vec::new();
                     if branch.merged && !branch.current && !branch.remote {
-                        right.push(Span::styled("fusionnée ", Style::new().fg(Color::Green)));
+                        right.push(Span::styled(format!("{} ", i18n::tr("fusionnée")), Style::new().fg(Color::Green)));
                     }
                     if let Some(up) = &branch.upstream {
                         right.push(Span::styled(format!("→ {} ", fit(up, 18)), dim()));
@@ -726,11 +746,7 @@ impl App {
                     ));
                 }
                 f.render_widget(Paragraph::new(lines), list_area);
-                let hint = vec![
-                    Line::from(Span::styled("Entrée : basculer (ou créer) · Ctrl+N : créer « filtre »", dim())),
-                    Line::from(Span::styled("Ctrl+F : fusionner dans la branche courante · Ctrl+D : supprimer · Échap", dim())),
-                ];
-                f.render_widget(Paragraph::new(hint), help);
+                f.render_widget(Paragraph::new(branches_help_lines()), help);
             }
             Modal::Confirm { title, body, .. } => {
                 let rect = centered(area, 70, 8);
@@ -742,10 +758,10 @@ impl App {
                     Line::from(body.clone()),
                     Line::from(""),
                     Line::from(vec![
-                        Span::styled(" o ", Style::new().fg(Color::Black).bg(Color::Red).add_modifier(Modifier::BOLD)),
-                        Span::raw(" oui    "),
-                        Span::styled(" n ", Style::new().fg(Color::Black).bg(Color::Gray).add_modifier(Modifier::BOLD)),
-                        Span::raw(" non"),
+                        Span::styled(format!(" {} ", i18n::tr("o")), Style::new().fg(Color::Black).bg(Color::Red).add_modifier(Modifier::BOLD)),
+                        Span::raw(format!(" {}    ", i18n::tr("oui"))),
+                        Span::styled(format!(" {} ", i18n::tr("n")), Style::new().fg(Color::Black).bg(Color::Gray).add_modifier(Modifier::BOLD)),
+                        Span::raw(format!(" {}", i18n::tr("non"))),
                     ]),
                 ];
                 f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
@@ -757,15 +773,16 @@ impl App {
                     .border_type(BorderType::Rounded)
                     .border_style(Style::new().fg(Color::Red))
                     .title(Span::styled(format!(" {title} "), Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)))
-                    .title_bottom(Line::from(Span::styled(" Échap : fermer ", dim())).right_aligned());
+                    .title_bottom(Line::from(Span::styled(format!(" {} ", i18n::tr("Échap : fermer")), dim())).right_aligned());
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
                 f.render_widget(Paragraph::new(body.clone()).wrap(Wrap { trim: false }).scroll((*scroll, 0)), inner);
             }
             Modal::Help => {
-                let rect = centered(area, 86, 34);
+                let rect = centered(area, HELP_SIZE.0, HELP_SIZE.1);
                 f.render_widget(Clear, rect);
-                let b = block("Aide — Sidetty", true).title_bottom(Line::from(Span::styled(" Échap : fermer ", dim())).right_aligned());
+                let b = block(i18n::tr("Aide — Sidetty"), true)
+                    .title_bottom(Line::from(Span::styled(format!(" {} ", i18n::tr("Échap : fermer")), dim())).right_aligned());
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
                 f.render_widget(Paragraph::new(help_lines()), inner);
@@ -812,41 +829,99 @@ fn render_input(f: &mut Frame, input: &TextInput, area: Rect, show_cursor: bool)
     }
 }
 
-fn help_lines() -> Vec<Line<'static>> {
-    let key = |k: &str, d: &str| {
-        Line::from(vec![Span::styled(format!("  {k:<26}"), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)), Span::raw(d.to_string())])
-    };
-    let head = |t: &str| Line::from(Span::styled(t.to_string(), Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)));
+fn palette_footer() -> String {
+    format!(" {} ", i18n::tr("↑↓ choisir · Entrée exécuter · Échap fermer"))
+}
+
+fn palette_hint(kind: PaletteKind) -> &'static str {
+    if kind == PaletteKind::Themes {
+        i18n::tr("filtrer les thèmes")
+    } else {
+        i18n::tr("tape pour filtrer : diviser, commit, thème, projet…")
+    }
+}
+
+fn message_help_lines(ai_busy: bool) -> Vec<Line<'static>> {
     vec![
-        head("Partout"),
-        key("Ctrl+Espace", "palette de commandes : toutes les actions, avec recherche"),
-        key("Alt+Maj+D · Alt+Maj+E", "diviser à droite · en bas (autant de fois que voulu)"),
-        key("Alt+Maj+T · Alt+Maj+W", "nouvel onglet · fermer le panneau"),
-        key("Alt+Maj+Z", "plein écran du panneau (et retour)"),
-        key("Alt+Maj+← ↑ ↓ →", "aller au panneau voisin"),
-        key("Alt+Maj+N · Alt+Maj+P", "onglet suivant · précédent"),
-        key("Alt+Maj+PgSuiv · PgPréc", "projet suivant · précédent"),
-        key("Alt+Maj+O", "ajouter un projet (dossier)"),
-        key("Alt+Maj+G · Alt+Maj+C", "panneau git · message de commit"),
-        key("Alt+Maj+B · Alt+Maj+R", "barre latérale · actualiser git"),
-        key("Alt+Maj+H · Alt+Maj+Q", "cette aide · quitter"),
-        Line::from(""),
-        head("Panneau git (Alt+Maj+G, Échap pour revenir au terminal)"),
-        key("Tab · ↑ ↓", "section suivante · se déplacer"),
-        key("Entrée", "ouvrir le projet / le diff du fichier / le commit"),
-        key("espace (ou s) · u", "indexer ou retirer de l'index · retirer"),
-        key("x · X", "annuler les modifications du fichier · de tous"),
-        key("a · A", "tout indexer · tout retirer de l'index"),
-        key("c · m · g", "message de commit · amend · message rédigé par Claude"),
-        key("p · P · f · y", "push · pull · fetch · synchroniser"),
-        key("b · z · Z", "branches · remiser (stash) · appliquer la remise"),
-        key("v (graphe)", "toutes les branches / branche courante"),
-        Line::from(""),
-        head("Souris"),
-        key("clic", "projet, fichier (diff), commit, onglet, panneau, boutons ◫ ⊟ ☰"),
-        key("glisser une bordure", "redimensionner : barre latérale, graphe, panneaux"),
-        key("glisser (terminal)", "sélectionner et copier · Maj+glisser : sélection native"),
+        Line::from(Span::styled(i18n::tr("Entrée : commit · Alt+Entrée : nouvelle ligne · Ctrl+P : commit et push"), dim())),
+        Line::from(Span::styled(
+            if ai_busy {
+                i18n::tr("Claude rédige le message…")
+            } else {
+                i18n::tr("Ctrl+G : générer avec Claude · Échap : fermer (brouillon gardé)")
+            },
+            dim(),
+        )),
     ]
+}
+
+fn add_project_help() -> &'static str {
+    i18n::tr("Tab : compléter · Entrée : ajouter · Échap : annuler")
+}
+
+fn branches_hint() -> &'static str {
+    i18n::tr("filtrer, ou nom d'une nouvelle branche")
+}
+
+fn branches_help_lines() -> Vec<Line<'static>> {
+    vec![
+        Line::from(Span::styled(i18n::tr("Entrée : basculer (ou créer) · Ctrl+N : créer « filtre »"), dim())),
+        Line::from(Span::styled(i18n::tr("Ctrl+F : fusionner dans la branche courante · Ctrl+D : supprimer · Échap"), dim())),
+    ]
+}
+
+fn help_lines() -> Vec<Line<'static>> {
+    // Une ligne d'aide : titre de section, touches + description, ou ligne vide.
+    enum Row {
+        Head(&'static str),
+        Key(&'static str, &'static str),
+        Blank,
+    }
+    let key = Row::Key;
+    let head = Row::Head;
+    let rows = [
+        head(i18n::tr("Partout")),
+        key(i18n::tr("Ctrl+Espace"), i18n::tr("palette de commandes : toutes les actions, avec recherche")),
+        key(i18n::tr("Alt+Maj+D · Alt+Maj+E"), i18n::tr("diviser à droite · en bas (autant de fois que voulu)")),
+        key(i18n::tr("Alt+Maj+T · Alt+Maj+W"), i18n::tr("nouvel onglet · fermer le panneau")),
+        key(i18n::tr("Alt+Maj+Z"), i18n::tr("plein écran du panneau (et retour)")),
+        key(i18n::tr("Alt+Maj+← ↑ ↓ →"), i18n::tr("aller au panneau voisin")),
+        key(i18n::tr("Alt+Maj+N · Alt+Maj+P"), i18n::tr("onglet suivant · précédent")),
+        key(i18n::tr("Alt+Maj+PgSuiv · PgPréc"), i18n::tr("projet suivant · précédent")),
+        key(i18n::tr("Alt+Maj+O"), i18n::tr("ajouter un projet (dossier)")),
+        key(i18n::tr("Alt+Maj+G · Alt+Maj+C"), i18n::tr("panneau git · message de commit")),
+        key(i18n::tr("Alt+Maj+B · Alt+Maj+R"), i18n::tr("barre latérale · actualiser git")),
+        key(i18n::tr("Alt+Maj+H · Alt+Maj+Q"), i18n::tr("cette aide · quitter")),
+        Row::Blank,
+        head(i18n::tr("Panneau git (Alt+Maj+G, Échap pour revenir au terminal)")),
+        key("Tab · ↑ ↓", i18n::tr("section suivante · se déplacer")),
+        key(i18n::tr("Entrée"), i18n::tr("ouvrir le projet / le diff du fichier / le commit")),
+        key(i18n::tr("espace (ou s) · u"), i18n::tr("indexer ou retirer de l'index · retirer")),
+        key("x · X", i18n::tr("annuler les modifications du fichier · de tous")),
+        key("a · A", i18n::tr("tout indexer · tout retirer de l'index")),
+        key("c · m · g", i18n::tr("message de commit · amend · message rédigé par Claude")),
+        key("p · P · f · y", i18n::tr("push · pull · fetch · synchroniser")),
+        key("b · z · Z", i18n::tr("branches · remiser (stash) · appliquer la remise")),
+        key(i18n::tr("v (graphe)"), i18n::tr("toutes les branches / branche courante")),
+        Row::Blank,
+        head(i18n::tr("Souris")),
+        key(i18n::tr("clic"), i18n::tr("projet, fichier (diff), commit, onglet, panneau, boutons ◫ ⊟ ☰")),
+        key(i18n::tr("glisser une bordure"), i18n::tr("redimensionner : barre latérale, graphe, panneaux")),
+        key(i18n::tr("glisser (terminal)"), i18n::tr("sélectionner et copier · Maj+glisser : sélection native")),
+    ];
+    // Colonne des touches assez large pour la langue active (« Shift » est plus long que
+    // « Maj ») ; 26 colonnes au minimum, comme avant.
+    let col = rows.iter().filter_map(|r| if let Row::Key(k, _) = r { Some(k.width()) } else { None }).max().unwrap_or(0).max(24) + 2;
+    rows.into_iter()
+        .map(|row| match row {
+            Row::Head(t) => Line::from(Span::styled(t, Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED))),
+            Row::Key(k, d) => Line::from(vec![
+                Span::styled(format!("  {k}{}", " ".repeat(col - k.width())), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::raw(d),
+            ]),
+            Row::Blank => Line::from(""),
+        })
+        .collect()
 }
 
 /// Diff → lignes colorées avec numéros de ligne (ancien / nouveau).
@@ -929,5 +1004,52 @@ mod tests {
         assert_ne!(del_style, ctx_style);
         assert_ne!(add_style, ctx_style);
         assert_ne!(add_style, del_style);
+    }
+
+    #[test]
+    fn fixed_modals_fit_in_both_languages() {
+        for lang in [i18n::Lang::Fr, i18n::Lang::En] {
+            i18n::with_lang(lang, || {
+                // Aide : cadre HELP_SIZE (bordure de 1 cellule de chaque côté).
+                let help_inner_w = (HELP_SIZE.0 - 2) as usize;
+                let help_inner_h = (HELP_SIZE.1 - 2) as usize;
+                let lines = help_lines();
+                assert!(lines.len() <= help_inner_h, "{lang:?} aide : {} lignes > {help_inner_h}", lines.len());
+                for (i, line) in lines.iter().enumerate() {
+                    let w = line.width();
+                    assert!(w <= help_inner_w, "{lang:?} aide ligne {i} trop large ({w} > {help_inner_w}) : {line:?}");
+                }
+
+                // Palette : pied de cadre et indices de saisie (champ = inner_w - 2 pour « › »).
+                let pal_inner_w = (PALETTE_SIZE.0 - 2) as usize;
+                assert!(palette_footer().width() <= pal_inner_w, "{lang:?} pied de palette trop large");
+                for kind in [PaletteKind::Commands, PaletteKind::Themes] {
+                    assert!(palette_hint(kind).width() <= pal_inner_w - 2, "{lang:?} indice palette trop large");
+                }
+
+                // Message de commit : 2 lignes d'aide sans retour à la ligne.
+                let msg_inner_w = (MESSAGE_SIZE.0 - 2) as usize;
+                for busy in [false, true] {
+                    let h = message_help_lines(busy);
+                    assert_eq!(h.len(), 2);
+                    for line in h {
+                        assert!(line.width() <= msg_inner_w, "{lang:?} aide commit trop large ({} > {msg_inner_w}) : {line:?}", line.width());
+                    }
+                }
+
+                // Ajout de projet : 1 ligne d'aide.
+                let add_inner_w = (ADD_PROJECT_SIZE.0 - 2) as usize;
+                assert!(add_project_help().width() <= add_inner_w, "{lang:?} aide ajout projet trop large");
+
+                // Branches : indice de saisie et 2 lignes d'aide.
+                let br_inner_w = (BRANCHES_SIZE.0 - 2) as usize;
+                assert!(branches_hint().width() <= br_inner_w - 2, "{lang:?} indice branches trop large");
+                let bh = branches_help_lines();
+                assert_eq!(bh.len(), 2);
+                for line in bh {
+                    assert!(line.width() <= br_inner_w, "{lang:?} aide branches trop large ({} > {br_inner_w}) : {line:?}", line.width());
+                }
+            });
+        }
     }
 }

@@ -4,6 +4,7 @@ import re
 
 from gi.repository import Gtk, Pango
 
+from .i18n import tr
 from .util import run_async, safe_text
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -71,7 +72,7 @@ def render_diff(text):
             tag = "commit" if line.startswith("commit ") else None
             emit(line, tag)
     if truncated:
-        emit(f"… {len(lines) - MAX_LINES} lignes supplémentaires non affichées", "meta")
+        emit(tr("… {n} lignes supplémentaires non affichées", n=len(lines) - MAX_LINES), "meta")
     return "".join(out), ranges
 
 
@@ -89,7 +90,7 @@ class DiffView(Gtk.Box):
         self.subtitle.add_css_class("dim-label")
         self.subtitle.add_css_class("caption")
         self.spinner = Gtk.Spinner()
-        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Actualiser")
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=tr("Actualiser"))
         refresh.add_css_class("flat")
         refresh.connect("clicked", lambda *_: self.reload())
         bar.append(self.subtitle)
@@ -145,7 +146,7 @@ class DiffView(Gtk.Box):
                 return
             self.spinner.stop()
             if error is not None:
-                self.buffer.set_text(f"Impossible d'afficher le diff :\n\n{error}")
+                self.buffer.set_text(tr("Impossible d'afficher le diff :\n\n{err}", err=error))
                 return
             text, ranges = result
             self.buffer.set_text(text)

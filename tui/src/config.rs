@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::i18n;
 use crate::util::config_dir;
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
@@ -13,6 +14,7 @@ pub struct Settings {
     pub shell: Option<String>,
     pub poll_interval: Duration,
     pub commit_message_command: Option<Vec<String>>,
+    pub language: Option<String>,
 }
 
 impl Default for Settings {
@@ -22,6 +24,7 @@ impl Default for Settings {
             shell: None,
             poll_interval: Duration::from_secs(DEFAULT_POLL_SECS),
             commit_message_command: None,
+            language: None,
         }
     }
 }
@@ -52,7 +55,7 @@ pub fn split_command(input: &str) -> Result<Vec<String>, String> {
                     current.push(ch);
                 }
                 if !closed {
-                    return Err("guillemet simple non fermé".into());
+                    return Err(i18n::tr("guillemet simple non fermé").into());
                 }
             }
             '"' => {
@@ -77,7 +80,7 @@ pub fn split_command(input: &str) -> Result<Vec<String>, String> {
                     }
                 }
                 if !closed {
-                    return Err("guillemet double non fermé".into());
+                    return Err(i18n::tr("guillemet double non fermé").into());
                 }
             }
             '\\' => match chars.next() {
@@ -86,7 +89,7 @@ pub fn split_command(input: &str) -> Result<Vec<String>, String> {
                     in_token = true;
                     current.push(esc);
                 }
-                None => return Err("caractère échappé manquant après '\\'".into()),
+                None => return Err(i18n::tr("caractère échappé manquant après '\\'").into()),
             },
             other => {
                 in_token = true;
@@ -105,7 +108,7 @@ pub fn split_command(input: &str) -> Result<Vec<String>, String> {
 pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
     let table: toml::Table = content.parse().map_err(|e: toml::de::Error| e.message().to_string())?;
     let mut settings = Settings::default();
-    let mut warning = None;
+    let mut warnings: Vec<String> = Vec::new();
 
     // 0 vaut « valeur par défaut », comme `int(… or 10000)` côté GTK.
     if let Some(n) = table.get("scrollback").and_then(|v| v.as_integer()) {
@@ -128,11 +131,25 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
         }
     }
 
+    match table.get("language") {
+        Some(toml::Value::String(s)) => {
+            let trimmed = s.trim();
+            match trimmed.to_ascii_lowercase().as_str() {
+                "" | "auto" => {}
+                "fr" => settings.language = Some("fr".into()),
+                "en" => settings.language = Some("en".into()),
+                _ => warnings.push(i18n::trf("language inconnu (« {val} ») : utilisation de « auto »", &[("val", trimmed)])),
+            }
+        }
+        Some(_) => warnings.push(i18n::tr("language invalide : utilisation de « auto »").into()),
+        None => {}
+    }
+
     match table.get("commit_message_command") {
         Some(toml::Value::String(s)) => match split_command(s) {
             Ok(argv) if !argv.is_empty() => settings.commit_message_command = Some(argv),
             Ok(_) => {}
-            Err(e) => warning = Some(format!("commit_message_command ignorée : {e}")),
+            Err(e) => warnings.push(i18n::trf("commit_message_command ignorée : {err}", &[("err", &e)])),
         },
         Some(toml::Value::Array(arr)) => {
             let argv: Option<Vec<String>> = arr.iter().map(|v| v.as_str().map(String::from)).collect();
@@ -143,6 +160,7 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
         _ => {}
     }
 
+    let warning = (!warnings.is_empty()).then(|| warnings.join(" ; "));
     Ok((settings, warning))
 }
 
@@ -153,11 +171,11 @@ pub fn load() -> (Settings, Option<String>) {
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Settings::default(), None),
-        Err(e) => return (Settings::default(), Some(format!("config.toml ignoré : {e}"))),
+        Err(e) => return (Settings::default(), Some(i18n::trf("config.toml ignoré : {err}", &[("err", &e.to_string())]))),
     };
     match parse(&text) {
-        Ok((settings, warning)) => (settings, warning.map(|w| format!("config.toml : {w}"))),
-        Err(e) => (Settings::default(), Some(format!("config.toml ignoré : {e}"))),
+        Ok((settings, warning)) => (settings, warning.map(|w| i18n::trf("config.toml : {msg}", &[("msg", &w)]))),
+        Err(e) => (Settings::default(), Some(i18n::trf("config.toml ignoré : {err}", &[("err", &e)]))),
     }
 }
 
@@ -263,5 +281,28 @@ mod tests {
         assert!(split_command("cmd 'non fermé").is_err());
         assert!(split_command("cmd \"non fermé").is_err());
         assert!(split_command("cmd \\").is_err());
+    }
+
+    #[test]
+    fn language_key_valid_and_unknown() {
+        let (s, w) = parse(r#"language = "auto""#).unwrap();
+        assert_eq!(s.language, None);
+        assert_eq!(w, None);
+
+        let (s, w) = parse(r#"language = "fr""#).unwrap();
+        assert_eq!(s.language.as_deref(), Some("fr"));
+        assert_eq!(w, None);
+
+        let (s, w) = parse(r#"language = "EN""#).unwrap();
+        assert_eq!(s.language.as_deref(), Some("en"));
+        assert_eq!(w, None);
+
+        let (s, w) = parse(r#"language = "de""#).unwrap();
+        assert_eq!(s.language, None);
+        assert!(w.is_some_and(|m| m.contains("language") && m.contains("de")));
+
+        let (s, w) = parse("language = 42").unwrap();
+        assert_eq!(s.language, None);
+        assert!(w.is_some_and(|m| m.contains("language")));
     }
 }

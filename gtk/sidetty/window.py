@@ -7,6 +7,7 @@ from gi.repository import Adw, Gio, GLib, GObject, Gtk
 
 from .git_panel import GitPanel
 from .gitrepo import Repo
+from .i18n import tr
 from .project_view import ProjectView
 from . import themes as theme_store
 from .logo import LogoArea
@@ -185,7 +186,7 @@ class SidettyWindow(Adw.ApplicationWindow):
     def _build_ui(self):
         header = Adw.HeaderBar()
         self.sidebar_button = Gtk.ToggleButton(
-            icon_name="sidebar-show-symbolic", active=True, tooltip_text="Barre latérale (Alt+Maj+B)"
+            icon_name="sidebar-show-symbolic", active=True, tooltip_text=tr("Barre latérale (Alt+Maj+B)")
         )
         header.pack_start(self.sidebar_button)
         self.title_widget = Adw.WindowTitle(title="Sidetty", subtitle="")
@@ -193,38 +194,38 @@ class SidettyWindow(Adw.ApplicationWindow):
 
         menu = Gio.Menu()
         terminals = Gio.Menu()
-        terminals.append("Nouveau terminal", "win.new-tab")
-        terminals.append("Diviser à droite", "win.split-right")
-        terminals.append("Diviser en bas", "win.split-down")
+        terminals.append(tr("Nouveau terminal"), "win.new-tab")
+        terminals.append(tr("Diviser à droite"), "win.split-right")
+        terminals.append(tr("Diviser en bas"), "win.split-down")
         menu.append_section(None, terminals)
         projects = Gio.Menu()
-        projects.append("Ajouter un projet…", "win.add-project")
-        projects.append("Ouvrir le dossier du projet", "win.open-folder")
+        projects.append(tr("Ajouter un projet…"), "win.add-project")
+        projects.append(tr("Ouvrir le dossier du projet"), "win.open-folder")
         menu.append_section(None, projects)
         theme_menu = Gio.Menu()
-        theme_menu.append("Système (Adwaita clair ou sombre)", "win.theme::system")
+        theme_menu.append(tr("Système (Adwaita clair ou sombre)"), "win.theme::system")
         for theme_id, theme in self.themes.items():
             theme_menu.append(theme.get("name", theme_id), f"win.theme::{theme_id}")
         view = Gio.Menu()
-        view.append("Commandes…", "win.palette")
-        view.append_submenu("Thème du terminal", theme_menu)
+        view.append(tr("Commandes…"), "win.palette")
+        view.append_submenu(tr("Thème du terminal"), theme_menu)
         menu.append_section(None, view)
         zoom = Gio.Menu()
-        zoom.append("Agrandir le texte", "win.zoom-in")
-        zoom.append("Réduire le texte", "win.zoom-out")
-        zoom.append("Taille normale", "win.zoom-reset")
+        zoom.append(tr("Agrandir le texte"), "win.zoom-in")
+        zoom.append(tr("Réduire le texte"), "win.zoom-out")
+        zoom.append(tr("Taille normale"), "win.zoom-reset")
         menu.append_section(None, zoom)
         about = Gio.Menu()
-        about.append("Raccourcis clavier", "win.shortcuts")
-        about.append("À propos de Sidetty", "win.about")
+        about.append(tr("Raccourcis clavier"), "win.shortcuts")
+        about.append(tr("À propos de Sidetty"), "win.about")
         menu.append_section(None, about)
-        menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True, tooltip_text="Menu")
+        menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True, tooltip_text=tr("Menu"))
         header.pack_end(menu_button)
         for icon, action, tip in (
-            ("system-search-symbolic", "win.palette", "Commandes (Ctrl+Espace)"),
-            ("sidetty-split-down-symbolic", "win.split-down", "Diviser en bas (Alt+Maj+E)"),
-            ("sidetty-split-right-symbolic", "win.split-right", "Diviser à droite (Alt+Maj+D)"),
-            ("tab-new-symbolic", "win.new-tab", "Nouveau terminal (Alt+Maj+T)"),
+            ("system-search-symbolic", "win.palette", tr("Commandes (Ctrl+Espace)")),
+            ("sidetty-split-down-symbolic", "win.split-down", tr("Diviser en bas (Alt+Maj+E)")),
+            ("sidetty-split-right-symbolic", "win.split-right", tr("Diviser à droite (Alt+Maj+D)")),
+            ("tab-new-symbolic", "win.new-tab", tr("Nouveau terminal (Alt+Maj+T)")),
         ):
             header.pack_end(Gtk.Button(icon_name=icon, action_name=action, tooltip_text=tip))
 
@@ -242,11 +243,11 @@ class SidettyWindow(Adw.ApplicationWindow):
 
         welcome = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER)
         welcome.append(LogoArea(size=84))
-        tagline = Gtk.Label(label="Le terminal au centre, git à côté.")
+        tagline = Gtk.Label(label=tr("Le terminal au centre, git à côté."))
         tagline.add_css_class("title-3")
-        hint = Gtk.Label(label="Ajoute un dossier de projet : ses terminaux s'ouvrent ici, son arbre git à gauche.")
+        hint = Gtk.Label(label=tr("Ajoute un dossier de projet : ses terminaux s'ouvrent ici, son arbre git à gauche."))
         hint.add_css_class("dim-label")
-        button = Gtk.Button(label="Ajouter un projet…", halign=Gtk.Align.CENTER, action_name="win.add-project")
+        button = Gtk.Button(label=tr("Ajouter un projet…"), halign=Gtk.Align.CENTER, action_name="win.add-project")
         button.add_css_class("pill")
         button.add_css_class("suggested-action")
         for widget in (tagline, hint, button):
@@ -376,16 +377,16 @@ class SidettyWindow(Adw.ApplicationWindow):
 
         if running:
             self.confirm(
-                f"Retirer « {project.name} » ?",
-                f"Ses terminaux seront fermés. Toujours en cours : {', '.join(sorted(set(running)))}.",
-                "Retirer",
+                tr("Retirer « {name} » ?", name=project.name),
+                tr("Ses terminaux seront fermés. Toujours en cours : {list}.", list=", ".join(sorted(set(running)))),
+                tr("Retirer"),
                 do_remove,
             )
         else:
             do_remove()
 
     def choose_project(self):
-        dialog = Gtk.FileDialog(title="Choisir le dossier d'un projet", modal=True)
+        dialog = Gtk.FileDialog(title=tr("Choisir le dossier d'un projet"), modal=True)
         if self.active is not None:
             dialog.set_initial_folder(Gio.File.new_for_path(os.path.dirname(self.active.path)))
 
@@ -443,7 +444,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         if self.is_active() and project is self.active:
             return
         notification = Gio.Notification.new(f"Sidetty — {project.name}")
-        notification.set_body("Un terminal demande ton attention.")
+        notification.set_body(tr("Un terminal demande ton attention."))
         notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
         self.app.send_notification(f"bell-{project.path}", notification)
 
@@ -525,8 +526,8 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.lookup_action("theme").set_state(GLib.Variant("s", self.theme_id))
         self.apply_color_scheme()
         self._on_theme_changed()
-        name = self.themes[self.theme_id].get("name", self.theme_id) if self.theme_id in self.themes else "Système"
-        self.toast(f"Thème : {name}")
+        name = self.themes[self.theme_id].get("name", self.theme_id) if self.theme_id in self.themes else tr("Système")
+        self.toast(tr("Thème : {name}", name=name))
         self.save_state()
 
     def _on_theme_changed(self, *_args):
@@ -553,54 +554,54 @@ class SidettyWindow(Adw.ApplicationWindow):
         act = lambda name: (lambda: self.activate_action(name, None))  # noqa: E731
         git = lambda name: (lambda: self.git_panel.activate_action(f"git.{name}", None))  # noqa: E731
         entries = [
-            ("Terminal : nouvel onglet", "Alt+Maj+T", act("win.new-tab")),
-            ("Terminal : diviser à droite", "Alt+Maj+D", act("win.split-right")),
-            ("Terminal : diviser en bas", "Alt+Maj+E", act("win.split-down")),
-            ("Terminal : fermer le panneau", "Alt+Maj+W", act("win.close-pane")),
-            ("Terminal : fermer l'onglet", "", lambda: self._with_view(lambda v: v.close_current_tab())),
-            ("Terminal : plein écran du panneau", "Alt+Maj+Z", act("win.zoom-pane")),
-            ("Terminal : égaliser les panneaux", "", act("win.equalize")),
-            ("Terminal : onglet suivant", "Alt+Maj+N", act("win.next-tab")),
-            ("Terminal : onglet précédent", "Alt+Maj+P", act("win.prev-tab")),
-            ("Projet : ajouter un dossier…", "Alt+Maj+O", act("win.add-project")),
-            ("Projet : suivant", "Alt+Maj+PgSuiv", act("win.next-project")),
-            ("Projet : précédent", "Alt+Maj+PgPréc", act("win.prev-project")),
+            (tr("Terminal : nouvel onglet"), tr("Alt+Maj+T"), act("win.new-tab")),
+            (tr("Terminal : diviser à droite"), tr("Alt+Maj+D"), act("win.split-right")),
+            (tr("Terminal : diviser en bas"), tr("Alt+Maj+E"), act("win.split-down")),
+            (tr("Terminal : fermer le panneau"), tr("Alt+Maj+W"), act("win.close-pane")),
+            (tr("Terminal : fermer l'onglet"), "", lambda: self._with_view(lambda v: v.close_current_tab())),
+            (tr("Terminal : plein écran du panneau"), tr("Alt+Maj+Z"), act("win.zoom-pane")),
+            (tr("Terminal : égaliser les panneaux"), "", act("win.equalize")),
+            (tr("Terminal : onglet suivant"), tr("Alt+Maj+N"), act("win.next-tab")),
+            (tr("Terminal : onglet précédent"), tr("Alt+Maj+P"), act("win.prev-tab")),
+            (tr("Projet : ajouter un dossier…"), tr("Alt+Maj+O"), act("win.add-project")),
+            (tr("Projet : suivant"), tr("Alt+Maj+PgSuiv"), act("win.next-project")),
+            (tr("Projet : précédent"), tr("Alt+Maj+PgPréc"), act("win.prev-project")),
         ]
         for project in self.projects:
-            entries.append((f"Projet : ouvrir « {project.name} »", "", lambda p=project: self.activate_project(p)))
+            entries.append((tr("Projet : ouvrir « {name} »", name=project.name), "", lambda p=project: self.activate_project(p)))
         entries += [
-            ("Git : aller au panneau git", "Alt+Maj+G", act("win.git-panel")),
-            ("Git : écrire le message de commit", "Alt+Maj+C", act("win.focus-commit")),
-            ("Git : commit", "", git("commit")),
-            ("Git : commit et push", "", git("commit-push")),
-            ("Git : modifier le dernier commit (amend)", "", git("commit-amend")),
+            (tr("Git : aller au panneau git"), tr("Alt+Maj+G"), act("win.git-panel")),
+            (tr("Git : écrire le message de commit"), tr("Alt+Maj+C"), act("win.focus-commit")),
+            (tr("Git : commit"), "", git("commit")),
+            (tr("Git : commit et push"), "", git("commit-push")),
+            (tr("Git : modifier le dernier commit (amend)"), "", git("commit-amend")),
         ]
         if self.git_panel.has_ai():
-            entries.append(("Git : rédiger le message avec Claude", "", self.git_panel.generate_message))
+            entries.append((tr("Git : rédiger le message avec Claude"), "", self.git_panel.generate_message))
         entries += [
-            ("Git : synchroniser (pull puis push)", "", git("sync")),
-            ("Git : pull", "", git("pull")),
-            ("Git : push", "", git("push")),
-            ("Git : fetch", "", git("fetch")),
-            ("Git : branches…", "", self.git_panel.open_branches),
-            ("Git : tout indexer", "", git("stage-all")),
-            ("Git : tout retirer de l'index", "", git("unstage-all")),
-            ("Git : remiser les modifications (stash)", "", git("stash")),
-            ("Git : appliquer la dernière remise (stash pop)", "", git("stash-pop")),
-            ("Git : actualiser", "Alt+Maj+R", act("win.refresh-git")),
+            (tr("Git : synchroniser (pull puis push)"), "", git("sync")),
+            (tr("Git : pull"), "", git("pull")),
+            (tr("Git : push"), "", git("push")),
+            (tr("Git : fetch"), "", git("fetch")),
+            (tr("Git : branches…"), "", self.git_panel.open_branches),
+            (tr("Git : tout indexer"), "", git("stage-all")),
+            (tr("Git : tout retirer de l'index"), "", git("unstage-all")),
+            (tr("Git : remiser les modifications (stash)"), "", git("stash")),
+            (tr("Git : appliquer la dernière remise (stash pop)"), "", git("stash-pop")),
+            (tr("Git : actualiser"), tr("Alt+Maj+R"), act("win.refresh-git")),
             (
-                "Git : graphe, branche courante seulement" if self.git_panel.graph.all_branches else "Git : graphe, toutes les branches",
+                tr("Git : graphe, branche courante seulement") if self.git_panel.graph.all_branches else tr("Git : graphe, toutes les branches"),
                 "",
                 lambda: self.git_panel.graph.all_toggle.set_active(not self.git_panel.graph.all_branches),
             ),
-            ("Affichage : barre latérale", "Alt+Maj+B", act("win.toggle-sidebar")),
-            ("Affichage : élargir la barre latérale", "", act("win.sidebar-wider")),
-            ("Affichage : rétrécir la barre latérale", "", act("win.sidebar-narrower")),
-            ("Affichage : agrandir le graphe", "", act("win.graph-bigger")),
-            ("Affichage : réduire le graphe", "", act("win.graph-smaller")),
-            ("Affichage : thème…", "", act("win.theme-menu")),
-            ("Aide : raccourcis clavier", "Alt+Maj+H", act("win.shortcuts")),
-            ("Quitter sidetty", "Alt+Maj+Q", lambda: self.close()),
+            (tr("Affichage : barre latérale"), tr("Alt+Maj+B"), act("win.toggle-sidebar")),
+            (tr("Affichage : élargir la barre latérale"), "", act("win.sidebar-wider")),
+            (tr("Affichage : rétrécir la barre latérale"), "", act("win.sidebar-narrower")),
+            (tr("Affichage : agrandir le graphe"), "", act("win.graph-bigger")),
+            (tr("Affichage : réduire le graphe"), "", act("win.graph-smaller")),
+            (tr("Affichage : thème…"), "", act("win.theme-menu")),
+            (tr("Aide : raccourcis clavier"), tr("Alt+Maj+H"), act("win.shortcuts")),
+            (tr("Quitter sidetty"), tr("Alt+Maj+Q"), lambda: self.close()),
         ]
         return entries
 
@@ -609,10 +610,10 @@ class SidettyWindow(Adw.ApplicationWindow):
 
     def show_theme_palette(self):
         mark = lambda tid: "✓" if self.theme_id == tid else ""  # noqa: E731
-        entries = [("Système (Adwaita clair ou sombre)", mark("system"), lambda: self.set_theme("system"))]
+        entries = [(tr("Système (Adwaita clair ou sombre)"), mark("system"), lambda: self.set_theme("system"))]
         for theme_id, theme in self.themes.items():
             entries.append((theme.get("name", theme_id), mark(theme_id), lambda t=theme_id: self.set_theme(t)))
-        CommandPalette(entries, title="Thème", placeholder="Filtrer les thèmes").present(self)
+        CommandPalette(entries, title=tr("Thème"), placeholder=tr("Filtrer les thèmes")).present(self)
 
     def _zoom(self, direction):
         if direction == 0:
@@ -637,7 +638,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         first_line = details.strip().splitlines()[0] if details.strip() else ""
         toast = Adw.Toast(title=f"{title}{' — ' + first_line if first_line else ''}", timeout=7)
         toast.set_use_markup(False)
-        toast.set_button_label("Détails")
+        toast.set_button_label(tr("Détails"))
         toast.connect("button-clicked", lambda *_: self._error_dialog(title, details))
         self.toast_overlay.add_toast(toast)
 
@@ -648,12 +649,12 @@ class SidettyWindow(Adw.ApplicationWindow):
         scroller = Gtk.ScrolledWindow(propagate_natural_height=True, max_content_height=320, min_content_width=420)
         scroller.set_child(label)
         dialog.set_extra_child(scroller)
-        dialog.add_response("close", "Fermer")
+        dialog.add_response("close", tr("Fermer"))
         dialog.present(self)
 
     def confirm(self, heading, body, accept_label, on_accept, on_cancel=None, destructive=True):
         dialog = Adw.AlertDialog(heading=heading, body=body)
-        dialog.add_response("cancel", "Annuler")
+        dialog.add_response("cancel", tr("Annuler"))
         dialog.add_response("accept", accept_label)
         dialog.set_response_appearance(
             "accept", Adw.ResponseAppearance.DESTRUCTIVE if destructive else Adw.ResponseAppearance.SUGGESTED
@@ -676,26 +677,26 @@ class SidettyWindow(Adw.ApplicationWindow):
             return
         dialog = Adw.ShortcutsDialog()
         sections = {
-            "Partout (mêmes touches que la version terminal)": [
-                ("Palette de commandes", "<Ctrl>space"),
-                ("Diviser à droite / en bas", "<Alt><Shift>d <Alt><Shift>e"),
-                ("Nouvel onglet / fermer le panneau", "<Alt><Shift>t <Alt><Shift>w"),
-                ("Plein écran du panneau", "<Alt><Shift>z"),
-                ("Aller au panneau voisin", "<Alt><Shift>Left <Alt><Shift>Right"),
-                ("Onglet suivant / précédent", "<Alt><Shift>n <Alt><Shift>p"),
-                ("Projet suivant / précédent", "<Alt><Shift>Page_Down <Alt><Shift>Page_Up"),
-                ("Ajouter un projet", "<Alt><Shift>o"),
-                ("Panneau git / message de commit", "<Alt><Shift>g <Alt><Shift>c"),
-                ("Barre latérale / actualiser git", "<Alt><Shift>b <Alt><Shift>r"),
-                ("Aide / quitter", "<Alt><Shift>h <Alt><Shift>q"),
+            tr("Partout (mêmes touches que la version terminal)"): [
+                (tr("Palette de commandes"), "<Ctrl>space"),
+                (tr("Diviser à droite / en bas"), "<Alt><Shift>d <Alt><Shift>e"),
+                (tr("Nouvel onglet / fermer le panneau"), "<Alt><Shift>t <Alt><Shift>w"),
+                (tr("Plein écran du panneau"), "<Alt><Shift>z"),
+                (tr("Aller au panneau voisin"), "<Alt><Shift>Left <Alt><Shift>Right"),
+                (tr("Onglet suivant / précédent"), "<Alt><Shift>n <Alt><Shift>p"),
+                (tr("Projet suivant / précédent"), "<Alt><Shift>Page_Down <Alt><Shift>Page_Up"),
+                (tr("Ajouter un projet"), "<Alt><Shift>o"),
+                (tr("Panneau git / message de commit"), "<Alt><Shift>g <Alt><Shift>c"),
+                (tr("Barre latérale / actualiser git"), "<Alt><Shift>b <Alt><Shift>r"),
+                (tr("Aide / quitter"), "<Alt><Shift>h <Alt><Shift>q"),
             ],
-            "Version graphique uniquement": [
-                ("Les mêmes actions avec Ctrl+Maj (T, W, D, E, Z, O, B, G, R)", "<Ctrl><Shift>d"),
-                ("Palette de commandes", "<Ctrl><Shift>p"),
-                ("Valider le commit (dans le message)", "<Ctrl>Return"),
-                ("Copier / coller", "<Ctrl><Shift>c <Ctrl><Shift>v"),
-                ("Agrandir / réduire / taille normale du texte", "<Ctrl>plus <Ctrl>minus <Ctrl>0"),
-                ("Ouvrir un lien", "Ctrl + clic"),
+            tr("Version graphique uniquement"): [
+                (tr("Les mêmes actions avec Ctrl+Maj (T, W, D, E, Z, O, B, G, R)"), "<Ctrl><Shift>d"),
+                (tr("Palette de commandes"), "<Ctrl><Shift>p"),
+                (tr("Valider le commit (dans le message)"), "<Ctrl>Return"),
+                (tr("Copier / coller"), "<Ctrl><Shift>c <Ctrl><Shift>v"),
+                (tr("Agrandir / réduire / taille normale du texte"), "<Ctrl>plus <Ctrl>minus <Ctrl>0"),
+                (tr("Ouvrir un lien"), tr("Ctrl + clic")),
             ],
         }
         for title, items in sections.items():
@@ -712,7 +713,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             application_name="Sidetty",
             application_icon=self.app.get_application_id(),
             version=__version__,
-            comments="Un terminal léger avec tes projets et leur arbre git à côté.",
+            comments=tr("Un terminal léger avec tes projets et leur arbre git à côté."),
         )
         dialog.present(self)
 
@@ -753,9 +754,9 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.close()
 
         self.confirm(
-            "Quitter Sidetty ?",
-            "Toujours en cours d'exécution : " + ", ".join(running) + ".",
-            "Quitter",
+            tr("Quitter Sidetty ?"),
+            tr("Toujours en cours d'exécution : {list}.", list=", ".join(running)),
+            tr("Quitter"),
             accept,
         )
         return True

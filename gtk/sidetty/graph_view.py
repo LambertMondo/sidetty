@@ -6,6 +6,7 @@ from gi.repository import Gdk, Gio, GObject, Gtk, Pango
 import cairo
 
 from .graph import BOTTOM, MID, TOP, build_graph
+from .i18n import tr
 from .logo import LogoArea
 from .util import clear_box, format_date, relative_time, run_async, safe_text
 
@@ -116,14 +117,14 @@ class GraphView(Gtk.Box):
 
         header = Gtk.Box(spacing=2)
         header.add_css_class("section-header")
-        title = Gtk.Label(label="GRAPHE", xalign=0, hexpand=True)
+        title = Gtk.Label(label=tr("GRAPHE"), xalign=0, hexpand=True)
         title.add_css_class("section-title")
-        self.all_toggle = Gtk.ToggleButton(icon_name="sidetty-branch-symbolic", tooltip_text="Afficher toutes les branches")
+        self.all_toggle = Gtk.ToggleButton(icon_name="sidetty-branch-symbolic", tooltip_text=tr("Afficher toutes les branches"))
         self.all_toggle.add_css_class("flat")
         self.all_toggle.add_css_class("mini-button")
         self.all_toggle.set_active(bool(window.state.get("graph_all_branches", True)))
         self.all_toggle.connect("toggled", self._on_toggle_all)
-        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Actualiser le graphe")
+        refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=tr("Actualiser le graphe"))
         refresh.add_css_class("flat")
         refresh.add_css_class("mini-button")
         refresh.connect("clicked", lambda *_: self.reload(force=True))
@@ -145,7 +146,7 @@ class GraphView(Gtk.Box):
         self.scroller.get_vadjustment().connect("value-changed", self._on_scrolled)
 
         self.empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, vexpand=True, margin_top=12)
-        empty_label = Gtk.Label(label="Aucun commit pour l'instant")
+        empty_label = Gtk.Label(label=tr("Aucun commit pour l'instant"))
         empty_label.add_css_class("dim-label")
         self.empty.append(empty_label)
         self.empty.append(LogoArea(size=30, faded=True))
@@ -197,7 +198,7 @@ class GraphView(Gtk.Box):
                 return
             self.loading = False
             if error is not None:
-                self.window.show_error("Graphe git", str(error))
+                self.window.show_error(tr("Graphe git"), str(error))
                 return
             rows, lanes, count = result
             self.has_more = count >= limit
