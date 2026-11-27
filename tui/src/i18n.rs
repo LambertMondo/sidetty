@@ -28,7 +28,7 @@ thread_local! {
     static THREAD_LANG: Cell<Option<Lang>> = const { Cell::new(None) };
 }
 
-fn current() -> Lang {
+pub fn current() -> Lang {
     #[cfg(test)]
     if let Some(lang) = THREAD_LANG.with(Cell::get) {
         return lang;

@@ -52,6 +52,12 @@ pub fn small_size() -> (u16, u16) {
 /// recouvre que les cellules vides (logo « en fond » d'un terminal).
 /// Renvoie la zone occupée, ou None si rien ne tient.
 pub fn draw(buf: &mut Buffer, area: Rect, tone: Tone, only_blank: bool) -> Option<Rect> {
+    draw_revealed(buf, area, tone, only_blank, None)
+}
+
+/// Comme `draw`, en limitant éventuellement le dessin aux `reveal_fraction` (0.0..=1.0)
+/// premières colonnes du logo (apparition progressive de gauche à droite).
+pub fn draw_revealed(buf: &mut Buffer, area: Rect, tone: Tone, only_blank: bool, reveal_fraction: Option<f32>) -> Option<Rect> {
     let (rows, split, shadow_is_box): (&[&str], usize, bool) = {
         let (bw, bh) = big_size();
         let (sw, sh) = small_size();
@@ -65,12 +71,16 @@ pub fn draw(buf: &mut Buffer, area: Rect, tone: Tone, only_blank: bool) -> Optio
     };
     let width = rows[0].width() as u16;
     let height = rows.len() as u16;
+    let max_cols = match reveal_fraction {
+        Some(f) => ((width as f32) * f.clamp(0.0, 1.0)).ceil() as usize,
+        None => width as usize,
+    };
     let x0 = area.x + (area.width - width) / 2;
     let y0 = area.y + (area.height - height) / 2;
     let (side, tty, shadow) = colors(tone);
     for (dy, row) in rows.iter().enumerate() {
         for (dx, ch) in row.chars().enumerate() {
-            if ch == ' ' {
+            if dx >= max_cols || ch == ' ' {
                 continue;
             }
             let x = x0 + dx as u16;

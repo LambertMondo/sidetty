@@ -26,6 +26,7 @@ use crate::layout::{Dir, Node, Sep};
 use crate::markdown::{self, Block as MdBlock};
 use crate::themes::{self, Theme};
 use crate::pane::{Pane, PaneId, Size};
+use crate::setup::{self, SetupAction, SetupOutcome, SetupState};
 use crate::state::State;
 use crate::ui;
 use crate::util;
@@ -422,6 +423,7 @@ pub enum Modal {
     Help,
     Instructions { targets: Vec<InstructionTarget>, selected: usize },
     Palette { filter: TextInput, selected: usize, kind: PaletteKind },
+    Setup(Box<SetupState>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -480,6 +482,7 @@ pub enum Action {
     GraphSmaller,
     ThemeMenu,
     SetTheme(Option<String>),
+    SetupAssistant,
     Help,
     OpenPalette,
     Quit,
@@ -598,6 +601,8 @@ pub struct HitMap {
     pub split_area: Rect,
     pub buttons: Vec<(Action, Rect)>,
     pub palette_items: Vec<(usize, Rect)>,
+    pub setup_items: Vec<(usize, Rect)>,
+    pub setup_actions: Vec<(SetupAction, Rect)>,
 }
 
 pub struct App {
@@ -759,6 +764,9 @@ impl App {
         let index = target.and_then(|t| app.projects.iter().position(|p| p.path == t)).unwrap_or(0);
         if !app.projects.is_empty() {
             app.activate(index);
+        }
+        if setup::should_run_setup_from_env(app.state.setup_done) {
+            app.open_setup(true);
         }
         app
     }
@@ -1166,10 +1174,104 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        // Quitter pendant l'assistant : annule les aperçus et ne marque pas l'assistant comme terminé.
+        if let Modal::Setup(setup) = std::mem::replace(&mut self.modal, Modal::None) {
+            let cancel = setup.cancel();
+            i18n::init(cancel.restore_lang);
+            self.theme = cancel.restore_theme_id.as_deref().and_then(themes::find);
+        }
         self.save_state();
         for pane in self.panes.values() {
             pane.shutdown();
         }
+    }
+
+    // ------------------------------------------------------------------ //
+    // Assistant de premier lancement
+    // ------------------------------------------------------------------ //
+
+    pub fn open_setup(&mut self, first_run: bool) {
+        let env = |k: &str| std::env::var(k).ok();
+        let system_lang = i18n::detect(None, env);
+        let original_lang = i18n::current();
+        let current_theme_id = self.theme.as_ref().map(|t| t.id.clone());
+        let items = setup::collect_instruction_items(&util::home_dir());
+        let state = SetupState::new(
+            first_run,
+            self.settings.language.as_deref(),
+            original_lang,
+            system_lang,
+            current_theme_id,
+            self.settings.agents,
+            themes::all(),
+            items,
+        );
+        i18n::init(state.preview_lang());
+        self.modal = Modal::Setup(Box::new(state));
+        self.dirty = true;
+    }
+
+    fn sync_setup_preview(&mut self, setup: &SetupState) {
+        i18n::init(setup.preview_lang());
+        self.theme = setup.preview_theme_id().and_then(themes::find);
+        self.dirty = true;
+    }
+
+    fn cancel_setup(&mut self, setup: SetupState) {
+        let cancel = setup.cancel();
+        i18n::init(cancel.restore_lang);
+        self.theme = cancel.restore_theme_id.as_deref().and_then(themes::find);
+        self.state.setup_done = true;
+        self.save_state();
+        self.dirty = true;
+    }
+
+    fn apply_agents_enabled(&mut self, enabled: bool) {
+        self.settings.agents = enabled;
+        if enabled {
+            let now = Instant::now();
+            self.last_agents_all_poll = now - AGENTS_POLL_ALL;
+            self.last_agents_poll = now - AGENTS_POLL_ACTIVE;
+        } else {
+            for p in &mut self.projects {
+                p.agents.clear();
+                p.last_active_agent = None;
+            }
+            if self.section == Section::Agents {
+                self.section = Section::Changes;
+            }
+        }
+    }
+
+    fn apply_setup_outcome(&mut self, outcome: SetupOutcome) {
+        let config_path = util::config_dir().join("config.toml");
+        let agents_toml = if outcome.agents_enabled { "true" } else { "false" };
+        let mut errors: Vec<String> = Vec::new();
+        if let Err(e) = crate::config::set_config_values(
+            &config_path,
+            &[("language", outcome.language_toml), ("agents", agents_toml)],
+        ) {
+            errors.push(e);
+        }
+
+        self.settings.language = outcome.language_setting;
+        i18n::init(outcome.effective_lang);
+        self.apply_agents_enabled(outcome.agents_enabled);
+        self.theme = outcome.theme_id.as_deref().and_then(themes::find);
+        self.state.setup_done = true;
+        self.save_state();
+
+        for path in &outcome.instruction_files_to_write {
+            if let Err(e) = agents::upsert_instructions(path) {
+                let shown = util::shorten_home(path);
+                errors.push(format!("{shown} : {e}"));
+            }
+        }
+
+        if !errors.is_empty() {
+            self.error(i18n::tr("Assistant de configuration"), &errors.join("\n"));
+        }
+        self.dirty = true;
     }
 
     // ------------------------------------------------------------------ //
@@ -2263,6 +2365,11 @@ impl App {
     /// Appelé régulièrement : rafraîchissements git, pastilles d'activité, messages.
     pub fn tick(&mut self) {
         let now = Instant::now();
+        if let Modal::Setup(setup) = &self.modal {
+            if setup.is_logo_animating(now) {
+                self.dirty = true;
+            }
+        }
         // Surveillance légère de .git sans dépendance : git met à jour index, HEAD et
         // refs par renommage de fichiers .lock, ce qui modifie le mtime des dossiers.
         if now.duration_since(self.last_git_watch) >= GIT_WATCH_INTERVAL {
@@ -2618,6 +2725,7 @@ impl App {
         v.push(e(i18n::tr("Affichage : agrandir le graphe"), "", Action::GraphBigger));
         v.push(e(i18n::tr("Affichage : réduire le graphe"), "", Action::GraphSmaller));
         v.push(e(i18n::tr("Affichage : thème…"), "", Action::ThemeMenu));
+        v.push(e(i18n::tr("Réglages : assistant de configuration…"), "", Action::SetupAssistant));
         v.push(e(i18n::tr("Aide : raccourcis clavier"), i18n::tr("Alt+Maj+H"), Action::Help));
         v.push(e(i18n::tr("Quitter sidetty"), i18n::tr("Alt+Maj+Q"), Action::Quit));
         v
@@ -2767,6 +2875,7 @@ impl App {
                 self.toast(i18n::trf("Thème : {name}", &[("name", &name)]));
                 self.save_state();
             }
+            Action::SetupAssistant => self.open_setup(false),
             Action::Help => self.modal = Modal::Help,
             Action::OpenPalette => self.open_palette(PaletteKind::Commands),
             Action::Quit => self.request_quit(),
@@ -3317,6 +3426,43 @@ impl App {
                 }
                 self.modal = Modal::Branches { filter, list, selected, loading };
             }
+            Modal::Setup(mut setup) => {
+                if matches!(shortcut_action(&key), Some(Action::Quit)) {
+                    let cancel = setup.cancel();
+                    i18n::init(cancel.restore_lang);
+                    self.theme = cancel.restore_theme_id.as_deref().and_then(themes::find);
+                    self.request_quit();
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        self.cancel_setup(*setup);
+                        return;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        setup.move_up();
+                        self.sync_setup_preview(&setup);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        setup.move_down();
+                        self.sync_setup_preview(&setup);
+                    }
+                    KeyCode::Char(' ') => {
+                        setup.toggle_current();
+                    }
+                    KeyCode::Left | KeyCode::Backspace => {
+                        setup.back();
+                    }
+                    KeyCode::Enter => {
+                        if let Some(outcome) = setup.next() {
+                            self.apply_setup_outcome(outcome);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                self.modal = Modal::Setup(setup);
+            }
         }
     }
 
@@ -3383,6 +3529,52 @@ impl App {
         let (x, y) = (mouse.column, mouse.row);
         let inside = |r: &Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         if !matches!(self.modal, Modal::None) {
+            if matches!(self.modal, Modal::Setup(_)) {
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some(action) = self.hit.setup_actions.iter().find(|(_, r)| inside(r)).map(|(a, _)| *a) {
+                            if let Modal::Setup(mut setup) = std::mem::replace(&mut self.modal, Modal::None) {
+                                match action {
+                                    SetupAction::Skip => self.cancel_setup(*setup),
+                                    SetupAction::Back => {
+                                        setup.back();
+                                        self.modal = Modal::Setup(setup);
+                                    }
+                                    SetupAction::NextOrStart => {
+                                        if let Some(outcome) = setup.next() {
+                                            self.apply_setup_outcome(outcome);
+                                        } else {
+                                            self.modal = Modal::Setup(setup);
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        if let Some(idx) = self.hit.setup_items.iter().find(|(_, r)| inside(r)).map(|(i, _)| *i) {
+                            if let Modal::Setup(mut setup) = std::mem::replace(&mut self.modal, Modal::None) {
+                                setup.click_item(idx);
+                                self.sync_setup_preview(&setup);
+                                self.modal = Modal::Setup(setup);
+                            }
+                        }
+                    }
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+                        if let Modal::Setup(mut setup) = std::mem::replace(&mut self.modal, Modal::None) {
+                            if up {
+                                setup.move_up();
+                            } else {
+                                setup.move_down();
+                            }
+                            self.sync_setup_preview(&setup);
+                            self.modal = Modal::Setup(setup);
+                        }
+                    }
+                    _ => {}
+                }
+                return;
+            }
             if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                 if let Modal::Palette { filter, kind, .. } = &self.modal {
                     let (filter, kind) = (filter.text.clone(), *kind);
@@ -3817,5 +4009,131 @@ mod tests {
         assert_eq!(split.len(), 1);
         assert_eq!(split[0].label, "Terminal : diviser à droite");
         assert!(filter_entries(entries(), "inexistant").is_empty());
+    }
+
+    #[test]
+    fn setup_modal_keys_and_clicks_drive_steps_and_cancel() {
+        use std::sync::mpsc;
+
+        // Crée un App minimal sans lancer de PTY (args vides, pas d'état sur disque dans ce test :
+        // on injecte directement Modal::Setup sur une instance construite avec des champs sûrs).
+        let (tx, _rx) = mpsc::channel();
+        let now = Instant::now();
+        let mut app = App {
+            tx,
+            projects: Vec::new(),
+            active: None,
+            panes: HashMap::new(),
+            pane_project: HashMap::new(),
+            next_pane: 1,
+            focus: Focus::Main,
+            section: Section::Changes,
+            git_tab: GitTab::Changes,
+            sel_project: 0,
+            sel_agent: 0,
+            sel_change: 0,
+            sel_file: 0,
+            sel_file_path: None,
+            sel_md: 0,
+            sel_md_path: None,
+            sel_commit: 0,
+            agent_offset: 0,
+            change_offset: 0,
+            file_offset: 0,
+            md_offset: 0,
+            graph_offset: 0,
+            modal: Modal::None,
+            toast: None,
+            sidebar_visible: true,
+            sidebar_width: 42,
+            viewer_width: None,
+            all_branches: true,
+            busy: 0,
+            ai_busy: false,
+            ai_available: false,
+            hit: HitMap::default(),
+            focused_window: true,
+            theme: themes::find("nord"),
+            graph_height: None,
+            drag: None,
+            clipboard: None,
+            selecting: None,
+            mouse_target: None,
+            settings: Settings::default(),
+            state: State::default(),
+            quit: false,
+            dirty: false,
+            last_others_poll: now,
+            last_git_watch: now,
+            git_watch_state: None,
+            agents_inflight: false,
+            last_agents_poll: now,
+            last_agents_all_poll: now,
+            last_agents_cleanup: now,
+            last_agents_anim: now,
+            files_inflight: false,
+            md_inflight: false,
+            last_files_poll: now,
+            last_md_poll: now,
+            last_viewer_check: now,
+        };
+
+        let items = vec![setup::InstructionItem {
+            label: "Codex",
+            path: PathBuf::from("/tmp/nonexistent-codex.md"),
+            already_added: false,
+            checked: false,
+        }];
+        app.modal = Modal::Setup(Box::new(SetupState::new(
+            true,
+            None,
+            i18n::Lang::Fr,
+            i18n::Lang::Fr,
+            Some("nord".into()),
+            true,
+            themes::all(),
+            items,
+        )));
+
+        let press = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Étape 1 → Étape 2 → changement de thème en aperçu → Étape 3 → coche/décoche.
+        app.handle_key(press(KeyCode::Char('j'))); // Français
+        app.handle_key(press(KeyCode::Enter)); // → Theme
+        app.handle_key(press(KeyCode::Up)); // change de thème
+        let previewed = app.theme.as_ref().map(|t| t.id.clone());
+        assert_ne!(previewed.as_deref(), Some("nord"));
+
+        app.handle_key(press(KeyCode::Enter)); // → Agents
+        app.handle_key(press(KeyCode::Down)); // sélectionne Codex
+        app.handle_key(press(KeyCode::Char(' '))); // coche Codex
+        if let Modal::Setup(ref s) = app.modal {
+            assert_eq!(s.step, setup::Step::Agents);
+            assert!(s.instruction_items[0].checked);
+        } else {
+            panic!("Modal::Setup attendue");
+        }
+
+        // Retour arrière → Theme, puis clic sur le bouton Suivant via HitMap.
+        app.handle_key(press(KeyCode::Backspace));
+        if let Modal::Setup(ref s) = app.modal {
+            assert_eq!(s.step, setup::Step::Theme);
+        }
+        app.hit.setup_actions.push((SetupAction::NextOrStart, Rect::new(10, 10, 8, 1)));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+        if let Modal::Setup(ref s) = app.modal {
+            assert_eq!(s.step, setup::Step::Agents);
+        }
+
+        // Quitter avec Alt+Maj+Q pendant l'assistant : annule les aperçus sans marquer setup_done.
+        app.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::ALT | KeyModifiers::SHIFT));
+        assert!(app.quit);
+        assert!(!app.state.setup_done);
+        assert_eq!(app.theme.as_ref().map(|t| t.id.as_str()), Some("nord"));
     }
 }

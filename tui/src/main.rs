@@ -14,6 +14,7 @@ mod layout;
 mod logo;
 mod markdown;
 mod pane;
+mod setup;
 mod state;
 mod themes;
 mod ui;

@@ -1,5 +1,7 @@
 //! Dessin de l'interface : barre latérale (projets, git, graphe), onglets, terminaux, fenêtres.
 
+use std::time::Instant;
+
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -16,6 +18,7 @@ use crate::layout::Dir;
 use crate::logo::{self, Tone};
 use crate::markdown;
 use crate::pane::PaneState;
+use crate::setup::{self, SetupAction, SetupState, Step};
 use crate::util;
 
 pub(crate) const ACCENT: Color = Color::Cyan;
@@ -1400,8 +1403,12 @@ impl App {
     // ------------------------------------------------------------------ //
 
     fn render_modal(&mut self, f: &mut Frame, area: Rect) {
+        if let Modal::Setup(setup) = &mut self.modal {
+            render_setup(f, area, setup, &mut self.hit, Instant::now());
+            return;
+        }
         match &self.modal {
-            Modal::None => {}
+            Modal::None | Modal::Setup(_) => {}
             Modal::Palette { filter, selected, kind } => {
                 let entries = filter_entries(self.palette_entries(*kind), &filter.text);
                 let rect = centered(area, PALETTE_SIZE.0, PALETTE_SIZE.1);
@@ -1608,6 +1615,451 @@ impl App {
                 }
                 f.render_widget(Paragraph::new(tlines), targets_area);
             }
+        }
+    }
+}
+
+/// Estime le nombre de lignes nécessaires après retour à la ligne par mots.
+fn wrapped_lines(text: &str, width: usize) -> u16 {
+    if width == 0 || text.is_empty() {
+        return 0;
+    }
+    let mut lines = 1usize;
+    let mut cur = 0usize;
+    for word in text.split_whitespace() {
+        let w = word.width();
+        if cur == 0 {
+            cur = w;
+        } else if cur + 1 + w <= width {
+            cur += 1 + w;
+        } else {
+            lines += 1;
+            cur = w;
+        }
+    }
+    lines as u16
+}
+
+/// Dessine l'assistant de premier lancement en plein écran (carte centrée d'au plus 72 colonnes).
+/// Renvoie la zone de la carte, ou `None` si le terminal est trop petit (< 40 × 14).
+pub fn render_setup(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &mut HitMap, now: Instant) -> Option<Rect> {
+    f.render_widget(Clear, area);
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    if area.width < 40 || area.height < 14 {
+        let msg = i18n::tr("Agrandis la fenêtre pour l'assistant · Échap : passer");
+        let lines_needed = wrapped_lines(msg, area.width as usize).min(area.height);
+        let y = area.y + area.height.saturating_sub(lines_needed) / 2;
+        let msg_area = Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y));
+        f.render_widget(Paragraph::new(Span::styled(msg, dim())).centered().wrap(Wrap { trim: true }), msg_area);
+        return None;
+    }
+
+    let card_w = area.width.min(72);
+    let card_h = area.height.min(30);
+    let card = Rect::new(area.x + (area.width - card_w) / 2, area.y + (area.height - card_h) / 2, card_w, card_h);
+    let title = if setup.first_run {
+        i18n::tr("Bienvenue dans Sidetty")
+    } else {
+        i18n::tr("Assistant de configuration")
+    };
+    let b = block(title, true);
+    let inner = b.inner(card);
+    f.render_widget(b, card);
+
+    let pad: u16 = if inner.width >= 50 { 2 } else if inner.width >= 42 { 1 } else { 0 };
+    let content = Rect::new(inner.x + pad, inner.y, inner.width.saturating_sub(pad * 2), inner.height);
+    if content.width == 0 || content.height < 4 {
+        return Some(card);
+    }
+
+    let (bw, bh) = logo::big_size();
+    let (sw, sh) = logo::small_size();
+    let logo_h: u16 = if content.width >= bw && content.height >= bh + 1 + 14 {
+        bh + 1
+    } else if content.width >= sw && content.height >= sh + 1 + 12 {
+        sh + 1
+    } else {
+        0
+    };
+    let spacer_h: u16 = if content.height >= 16 { 1 } else { 0 };
+    let [logo_area, progress_area, body_area, _spacer, footer_area] = Layout::vertical([
+        Constraint::Length(logo_h),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(spacer_h),
+        Constraint::Length(1),
+    ])
+    .areas(content);
+
+    if logo_h > 0 {
+        let draw_rect = Rect::new(logo_area.x, logo_area.y, logo_area.width, logo_h.saturating_sub(1));
+        logo::draw_revealed(f.buffer_mut(), draw_rect, Tone::Vivid, false, Some(setup.logo_progress(now)));
+    }
+
+    let step_str = setup.step.number().to_string();
+    let total_str = setup::STEP_COUNT.to_string();
+    let step_label = i18n::trf("Étape {step} sur {total}", &[("step", &step_str), ("total", &total_str)]);
+    let progress_line = Line::from(vec![
+        Span::styled(setup.step.dots(), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::raw("  "),
+        Span::styled(step_label, dim()),
+    ]);
+    f.render_widget(Paragraph::new(progress_line), progress_area);
+
+    match setup.step {
+        Step::Language => render_setup_language(f, body_area, setup, hit),
+        Step::Theme => render_setup_theme(f, body_area, setup, hit),
+        Step::Agents => render_setup_agents(f, body_area, setup, hit),
+        Step::Ready => render_setup_ready(f, body_area),
+    }
+
+    render_setup_footer(f, footer_area, setup.step, hit);
+    Some(card)
+}
+
+fn render_setup_language(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut HitMap) {
+    let w = area.width as usize;
+    let mut y = area.y;
+    let bottom = area.bottom();
+    let buf_push = |f: &mut Frame, row_y: u16, line: Line<'static>| {
+        if row_y < bottom {
+            f.render_widget(Paragraph::new(line), Rect::new(area.x, row_y, area.width, 1));
+        }
+    };
+
+    if area.height >= 10 {
+        y += 1;
+    }
+    buf_push(f, y, Line::from(Span::styled(fit(i18n::tr("Langue"), w), Style::new().add_modifier(Modifier::BOLD))));
+    y += 1;
+
+    let desc = i18n::tr("Choisis la langue de l'interface. L'aperçu change en direct.");
+    let desc_h = wrapped_lines(desc, w).min(2).min(bottom.saturating_sub(y + 3));
+    if desc_h > 0 {
+        f.render_widget(Paragraph::new(Span::styled(desc, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
+        y += desc_h;
+    }
+    if y + 4 <= bottom {
+        y += 1;
+    }
+
+    let sys_name = setup::native_lang_name(setup.system_lang);
+    let sys_label = i18n::trf("Langue du système (actuellement : {lang})", &[("lang", sys_name)]);
+    let options: [&str; 3] = ["English", "Français", &sys_label];
+    for (idx, label) in options.iter().enumerate() {
+        if y >= bottom {
+            break;
+        }
+        let selected = idx == setup.language_idx;
+        let mark = if selected { "(●) " } else { "( ) " };
+        let row_text = fit(&format!(" {mark}{label}"), w);
+        let style = if selected {
+            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        let pad_right = " ".repeat(w.saturating_sub(row_text.width()));
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(format!("{row_text}{pad_right}"), style))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        hit.setup_items.push((idx, Rect::new(area.x, y, area.width, 1)));
+        y += 1;
+    }
+}
+
+fn render_setup_theme(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &mut HitMap) {
+    let w = area.width as usize;
+    let mut y = area.y;
+    let bottom = area.bottom();
+
+    if area.height >= 12 {
+        y += 1;
+    }
+    if y < bottom {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(fit(i18n::tr("Thème"), w), Style::new().add_modifier(Modifier::BOLD)))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+
+    let desc = i18n::tr("Choisis les couleurs de tes terminaux. Tu pourras changer plus tard : palette → Affichage : thème…");
+    let sample_h: u16 = 3;
+    let min_list_h: u16 = 3;
+    let max_desc_h = bottom.saturating_sub(y + sample_h + min_list_h).min(2);
+    let desc_h = wrapped_lines(desc, w).min(max_desc_h);
+    if desc_h > 0 {
+        f.render_widget(Paragraph::new(Span::styled(desc, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
+        y += desc_h;
+    }
+
+    let remaining = bottom.saturating_sub(y);
+    let gap_h: u16 = if remaining >= sample_h + 6 { 1 } else { 0 };
+    let list_h = remaining.saturating_sub(sample_h + gap_h) as usize;
+    let total = setup.themes.len();
+    if list_h > 0 && total > 0 {
+        if setup.theme_idx < setup.theme_scroll {
+            setup.theme_scroll = setup.theme_idx;
+        } else if setup.theme_idx >= setup.theme_scroll + list_h {
+            setup.theme_scroll = (setup.theme_idx + 1).saturating_sub(list_h);
+        }
+        setup.theme_scroll = setup.theme_scroll.min(total.saturating_sub(list_h));
+
+        for (offset_row, idx) in (setup.theme_scroll..total).take(list_h).enumerate() {
+            let row_y = y + offset_row as u16;
+            let selected = idx == setup.theme_idx;
+            let mark = if selected { "(●) " } else { "( ) " };
+            let label = match &setup.themes[idx].name {
+                Some(name) => name.as_str(),
+                None => i18n::tr("Système (couleurs du terminal hôte)"),
+            };
+            let row_text = fit(&format!(" {mark}{label}"), w);
+            let pad_right = " ".repeat(w.saturating_sub(row_text.width()));
+            let style = if selected {
+                Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::new()
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(Span::styled(format!("{row_text}{pad_right}"), style))),
+                Rect::new(area.x, row_y, area.width, 1),
+            );
+            hit.setup_items.push((idx, Rect::new(area.x, row_y, area.width, 1)));
+        }
+        y += list_h as u16;
+    }
+
+    y += gap_h;
+    if y + sample_h <= bottom {
+        let swatch_w = if w >= 28 { 3 } else { 2 };
+        let block_str = " ".repeat(swatch_w);
+        for row_idx in 0..2u16 {
+            let mut spans = vec![Span::raw(" ")];
+            for col in 0..8u8 {
+                let ansi_idx = row_idx as u8 * 8 + col;
+                spans.push(Span::styled(block_str.clone(), Style::new().bg(Color::Indexed(ansi_idx))));
+            }
+            f.render_widget(Paragraph::new(Line::from(spans)), Rect::new(area.x, y + row_idx, area.width, 1));
+        }
+        let sample_text = fit(&format!(" {}", i18n::tr("Texte d'exemple")), w);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(sample_text, Style::new().fg(Color::Reset).bg(Color::Reset)))),
+            Rect::new(area.x, y + 2, area.width, 1),
+        );
+    }
+}
+
+fn render_setup_agents(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut HitMap) {
+    let w = area.width as usize;
+    let mut y = area.y;
+    let bottom = area.bottom();
+
+    if area.height >= 12 {
+        y += 1;
+    }
+    if y < bottom {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(fit(i18n::tr("Agents d'IA"), w), Style::new().add_modifier(Modifier::BOLD)))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+
+    if y < bottom {
+        let mark = if setup.agents_enabled { "[✓] " } else { "[ ] " };
+        let label = i18n::tr("Afficher les agents qui travaillent pour tes projets (carré Agents)");
+        let row_text = fit(&format!(" {mark}{label}"), w);
+        let pad_right = " ".repeat(w.saturating_sub(row_text.width()));
+        let style = if setup.agents_sel == 0 {
+            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(format!("{row_text}{pad_right}"), style))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        hit.setup_items.push((0, Rect::new(area.x, y, area.width, 1)));
+        y += 1;
+    }
+
+    let desc = i18n::tr("Un carré apparaît dans la barre latérale dès qu'un agent tourne en arrière-plan, pour suivre son journal en direct.");
+    let reserve_after: u16 = if setup.agents_enabled {
+        (setup.instruction_items.len().clamp(1, 3) as u16) + 1
+    } else {
+        0
+    };
+    let desc_budget = bottom.saturating_sub(y + reserve_after).min(2);
+    let desc_h = wrapped_lines(desc, w).min(desc_budget);
+    if desc_h > 0 {
+        f.render_widget(Paragraph::new(Span::styled(desc, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
+        y += desc_h;
+    }
+
+    if !setup.agents_enabled || y >= bottom {
+        return;
+    }
+    if y + reserve_after + 2 <= bottom {
+        y += 1;
+    }
+    if y < bottom {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                fit(i18n::tr("Prévenir tes outils d'IA"), w),
+                Style::new().add_modifier(Modifier::BOLD),
+            ))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+
+    let sub = i18n::tr("Un court paragraphe est ajouté à leur fichier d'instructions pour qu'ils lancent leurs longues tâches là où tu peux les regarder.");
+    let items_need = setup.instruction_items.len().max(1) as u16;
+    let sub_budget = bottom.saturating_sub(y + items_need).min(2);
+    let sub_h = wrapped_lines(sub, w).min(sub_budget);
+    if sub_h > 0 {
+        f.render_widget(Paragraph::new(Span::styled(sub, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, sub_h));
+        y += sub_h;
+    }
+
+    if setup.instruction_items.is_empty() {
+        let empty = i18n::tr("Aucun fichier d'instructions trouvé. Tu pourras le faire plus tard : palette → Agents : instructions pour les IA.");
+        let rem = bottom.saturating_sub(y);
+        if rem > 0 {
+            f.render_widget(Paragraph::new(Span::styled(empty, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, rem));
+        }
+        return;
+    }
+
+    for (k, item) in setup.instruction_items.iter().enumerate() {
+        if y >= bottom {
+            break;
+        }
+        let item_idx = k + 1;
+        let mark = if item.checked { "[✓] " } else { "[ ] " };
+        let shown = util::shorten_home(&item.path);
+        let suffix = if item.already_added {
+            format!(" {}", i18n::tr("(déjà ajouté)"))
+        } else {
+            String::new()
+        };
+        let row_text = fit(&format!(" {mark}{} — {shown}{suffix}", item.label), w);
+        let pad_right = " ".repeat(w.saturating_sub(row_text.width()));
+        let selected = setup.agents_sel == item_idx;
+        let style = match (selected, item.already_added) {
+            (true, true) => dim().add_modifier(Modifier::REVERSED),
+            (true, false) => Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            (false, true) => dim(),
+            (false, false) => Style::new(),
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(format!("{row_text}{pad_right}"), style))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        hit.setup_items.push((item_idx, Rect::new(area.x, y, area.width, 1)));
+        y += 1;
+    }
+}
+
+fn render_setup_ready(f: &mut Frame, area: Rect) {
+    let w = area.width as usize;
+    let mut y = area.y;
+    let bottom = area.bottom();
+
+    if area.height >= 14 {
+        y += 1;
+    }
+    if y < bottom {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(fit(i18n::tr("Tout est prêt"), w), Style::new().add_modifier(Modifier::BOLD)))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+
+    let shortcuts = setup::essential_shortcuts();
+    if bottom.saturating_sub(y) >= shortcuts.len() as u16 + 2 {
+        let intro = fit(i18n::tr("Les raccourcis essentiels pour démarrer :"), w);
+        f.render_widget(Paragraph::new(Line::from(Span::styled(intro, dim()))), Rect::new(area.x, y, area.width, 1));
+        y += 1;
+    }
+
+    let max_key_w = shortcuts
+        .iter()
+        .map(|(k, _)| i18n::tr(k).width())
+        .max()
+        .unwrap_or(10)
+        .min(w.saturating_sub(12).max(8));
+    let key_col = max_key_w + 2;
+
+    for (key_id, desc_id) in shortcuts {
+        if y >= bottom {
+            break;
+        }
+        let k_str = fit(i18n::tr(key_id), max_key_w);
+        let pad = " ".repeat(key_col.saturating_sub(k_str.width()));
+        let desc_budget = w.saturating_sub(2 + key_col);
+        let d_str = fit(i18n::tr(desc_id), desc_budget);
+        let line = Line::from(vec![
+            Span::raw("  "),
+            Span::styled(k_str, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::raw(pad),
+            Span::raw(d_str),
+        ]);
+        f.render_widget(Paragraph::new(line), Rect::new(area.x, y, area.width, 1));
+        y += 1;
+    }
+
+    let rem = bottom.saturating_sub(y);
+    if rem > 0 {
+        if rem >= 3 {
+            y += 1;
+        }
+        let note = i18n::tr("Tu peux relancer cet assistant à tout moment : palette → Réglages : assistant de configuration…");
+        let note_h = bottom.saturating_sub(y);
+        if note_h == 1 {
+            f.render_widget(Paragraph::new(Line::from(Span::styled(fit(note, w), dim()))), Rect::new(area.x, y, area.width, 1));
+        } else if note_h > 1 {
+            f.render_widget(Paragraph::new(Span::styled(note, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, note_h));
+        }
+    }
+}
+
+fn render_setup_footer(f: &mut Frame, area: Rect, step: Step, hit: &mut HitMap) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let buf = f.buffer_mut();
+    let back_text = format!(" ← {} ", i18n::tr("Retour"));
+    let next_label = if step == Step::Ready { i18n::tr("Commencer") } else { i18n::tr("Suivant") };
+    let next_text = format!(" {next_label} ");
+    let skip_text = format!(" {} ", i18n::tr("Passer"));
+
+    let back_w = (back_text.width() as u16).min(area.width);
+    let back_style = if step == Step::Language {
+        dim()
+    } else {
+        Style::new().fg(Color::Reset).bg(Color::Indexed(236))
+    };
+    buf.set_stringn(area.x, area.y, &back_text, back_w as usize, back_style);
+    hit.setup_actions.push((SetupAction::Back, Rect::new(area.x, area.y, back_w, 1)));
+
+    let skip_w = (skip_text.width() as u16).min(area.width.saturating_sub(back_w + 1));
+    if skip_w > 0 {
+        let skip_x = area.right() - skip_w;
+        buf.set_stringn(skip_x, area.y, &skip_text, skip_w as usize, dim());
+        hit.setup_actions.push((SetupAction::Skip, Rect::new(skip_x, area.y, skip_w, 1)));
+
+        let next_avail = skip_x.saturating_sub(area.x + back_w + 2);
+        let next_w = (next_text.width() as u16).min(next_avail);
+        if next_w > 0 {
+            let next_x = skip_x - 1 - next_w;
+            let next_style = Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
+            buf.set_stringn(next_x, area.y, &next_text, next_w as usize, next_style);
+            hit.setup_actions.push((SetupAction::NextOrStart, Rect::new(next_x, area.y, next_w, 1)));
         }
     }
 }
@@ -2066,6 +2518,91 @@ mod tests {
                         assert!(!hits.is_empty());
                         for (_, rx, rw) in hits {
                             assert!((rx + rw) as usize <= w);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn render_setup_all_sizes_steps_and_languages_within_bounds() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        use std::path::PathBuf;
+
+        let sizes = [(120u16, 40u16), (80, 24), (60, 20), (40, 14), (30, 10)];
+        let items = vec![
+            setup::InstructionItem {
+                label: "Claude Code",
+                path: PathBuf::from("/home/user/.claude/CLAUDE.md"),
+                already_added: true,
+                checked: true,
+            },
+            setup::InstructionItem {
+                label: "Codex",
+                path: PathBuf::from("/home/user/.codex/AGENTS.md"),
+                already_added: false,
+                checked: false,
+            },
+        ];
+
+        for lang in [i18n::Lang::Fr, i18n::Lang::En] {
+            i18n::with_lang(lang, || {
+                for &(w, h) in &sizes {
+                    for &step in &Step::ALL {
+                        for with_items in [false, true] {
+                            let mut state = SetupState::new(
+                                true,
+                                None,
+                                lang,
+                                lang,
+                                None,
+                                true,
+                                crate::themes::all(),
+                                if with_items { items.clone() } else { Vec::new() },
+                            );
+                            state.step = step;
+                            let mut hit = HitMap::default();
+                            let backend = TestBackend::new(w, h);
+                            let mut terminal = Terminal::new(backend).unwrap();
+                            let mut card_out = None;
+                            let now = state.opened_at + setup::LOGO_ANIM_DURATION;
+                            terminal
+                                .draw(|f| {
+                                    card_out = render_setup(f, f.area(), &mut state, &mut hit, now);
+                                })
+                                .unwrap();
+
+                            let buf = terminal.backend().buffer();
+                            let area = Rect::new(0, 0, w, h);
+                            if w < 40 || h < 14 {
+                                assert!(card_out.is_none(), "taille {w}×{h} doit afficher le message de repli");
+                                assert!(hit.setup_items.is_empty());
+                                assert!(hit.setup_actions.is_empty());
+                            } else {
+                                let card = card_out.expect("taille suffisante doit dessiner la carte");
+                                assert!(card.x >= area.x && card.y >= area.y);
+                                assert!(card.right() <= area.right() && card.bottom() <= area.bottom());
+                                assert!(card.width <= 72);
+                                // Toutes les zones cliquables sont strictement dans la carte.
+                                for (_, r) in &hit.setup_items {
+                                    assert!(r.x >= card.x && r.y >= card.y && r.right() <= card.right() && r.bottom() <= card.bottom());
+                                }
+                                assert_eq!(hit.setup_actions.len(), 3, "{lang:?} {w}×{h} {step:?} doit avoir 3 boutons");
+                                for (_, r) in &hit.setup_actions {
+                                    assert!(r.x >= card.x && r.y >= card.y && r.right() <= card.right() && r.bottom() <= card.bottom());
+                                }
+                                // Aucune cellule non vide en dehors de la carte.
+                                for y in 0..h {
+                                    for x in 0..w {
+                                        let in_card = x >= card.x && x < card.right() && y >= card.y && y < card.bottom();
+                                        if !in_card {
+                                            assert_eq!(buf[(x, y)].symbol(), " ", "débordement hors carte à ({x},{y}) pour {w}×{h}");
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -16,6 +16,7 @@ pub struct State {
     pub theme: Option<String>,
     pub graph_height: Option<u16>,
     pub viewer_width: Option<u16>,
+    pub setup_done: bool,
 }
 
 fn path() -> PathBuf {
@@ -65,5 +66,29 @@ impl State {
                 let _ = fs::rename(tmp, path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_json_without_setup_done_defaults_to_false() {
+        let legacy = r#"{"projects": ["/tmp/demo"], "theme": "nord"}"#;
+        let state: State = serde_json::from_str(legacy).unwrap();
+        assert!(!state.setup_done);
+        assert_eq!(state.theme.as_deref(), Some("nord"));
+    }
+
+    #[test]
+    fn setup_done_round_trips_in_json() {
+        let mut state = State::default();
+        state.setup_done = true;
+        state.theme = Some("dracula".into());
+        let json = serde_json::to_string(&state).unwrap();
+        let decoded: State = serde_json::from_str(&json).unwrap();
+        assert!(decoded.setup_done);
+        assert_eq!(decoded.theme.as_deref(), Some("dracula"));
     }
 }
