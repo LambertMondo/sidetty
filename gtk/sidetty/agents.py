@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import time
 
 from . import i18n
@@ -31,6 +32,8 @@ PROMPT_COLLAPSE_LINES = 8
 MAX_ENTRIES = 5_000
 PRUNE_ENTRIES_TO = 4_000
 AGY_TRANSCRIPT_WAIT_SECS = 10.0
+FORCE_STOP_DELAY_SECS = 5.0
+MAX_PID = (1 << 31) - 1
 
 INSTRUCTIONS_START = "<!-- sidetty:agents:start -->"
 INSTRUCTIONS_END = "<!-- sidetty:agents:end -->"
@@ -234,6 +237,73 @@ def is_pid_alive(pid: int, expected_start: int | None = None) -> bool:
     if expected_start is not None and start != expected_start:
         return False
     return True
+
+
+# ------------------------------------------------------------------ #
+# Arrêt d'un agent (SIGTERM / SIGKILL sécurisé par pid_start)
+# ------------------------------------------------------------------ #
+
+
+class StopError(Exception):
+    """Erreur traduite lors de la vérification ou de l'envoi d'un signal d'arrêt."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code  # "not_stoppable" | "already_finished" | "signal_failed"
+        self.message = message
+
+
+def stop_decision(last_term_at: float | None, now: float) -> str:
+    """Décide l'action à proposer lors d'une demande d'arrêt selon l'instant du dernier SIGTERM."""
+    if last_term_at is None:
+        return "ask_term"
+    if now - last_term_at >= FORCE_STOP_DELAY_SECS:
+        return "ask_kill"
+    return "already_requested"
+
+
+def stop_target(agent: Agent) -> int:
+    """Vérifie toutes les conditions de sécurité avant l'arrêt et renvoie le PID cible."""
+    if agent.source != "generic":
+        raise StopError("not_stoppable", i18n.tr("Cet agent ne peut pas être arrêté depuis sidetty"))
+    if agent.state != "running":
+        raise StopError("already_finished", i18n.tr("L'agent est déjà terminé"))
+    pid = agent.pid
+    pid_start = agent.pid_start
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or not isinstance(pid_start, int)
+        or isinstance(pid_start, bool)
+    ):
+        raise StopError("not_stoppable", i18n.tr("Cet agent ne peut pas être arrêté depuis sidetty"))
+    if pid < 2 or pid > MAX_PID or pid == os.getpid():
+        raise StopError("not_stoppable", i18n.tr("Cet agent ne peut pas être arrêté depuis sidetty"))
+    if not is_pid_alive(pid, pid_start):
+        raise StopError("already_finished", i18n.tr("L'agent est déjà terminé"))
+    return pid
+
+
+def is_stoppable(agent: Agent) -> bool:
+    """Vrai si l'agent peut être arrêté depuis sidetty."""
+    try:
+        stop_target(agent)
+    except StopError:
+        return False
+    return True
+
+
+def stop_agent(agent: Agent, force: bool = False) -> None:
+    """Envoie SIGTERM (ou SIGKILL si `force`) uniquement au PID vérifié de l'agent."""
+    pid = stop_target(agent)
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError as exc:
+        raise StopError("already_finished", i18n.tr("L'agent est déjà terminé")) from exc
+    except OSError as exc:
+        err_msg = exc.strerror or str(exc)
+        raise StopError("signal_failed", i18n.tr("Impossible d'arrêter l'agent : {err}", err=err_msg)) from exc
 
 
 # ------------------------------------------------------------------ #

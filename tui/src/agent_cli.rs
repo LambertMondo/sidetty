@@ -850,4 +850,76 @@ mod tests {
             let _ = fs::remove_dir_all(d);
         }
     }
+
+    #[test]
+    fn stop_agent_integration_with_launcher_marks_cancelled_143() {
+        let bin = bin_path();
+        if !bin.is_file() {
+            return;
+        }
+        let dir = temp_dir("stop-int");
+        let proj = temp_dir("stop-proj").canonicalize().unwrap();
+        let mut launcher = Command::new(&bin)
+            .args(["agent", "--name", "arret-test", "--project"])
+            .arg(&proj)
+            .args(["--", "sleep", "30"])
+            .env("SIDETTY_AGENTS_DIR", &dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut found_agent = None;
+        while std::time::Instant::now() < deadline {
+            let scanned = agents::scan_generic_agents(&dir, std::slice::from_ref(&proj), util::now_secs());
+            if let Some(a) = scanned.into_iter().find(|a| a.state == agents::AgentState::Running && a.pid.is_some()) {
+                found_agent = Some(a);
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let agent = match found_agent {
+            Some(a) => a,
+            None => {
+                let _ = launcher.kill();
+                let _ = launcher.wait();
+                let _ = fs::remove_dir_all(&dir);
+                let _ = fs::remove_dir_all(&proj);
+                panic!("agent.json avec pid aurait dû apparaître");
+            }
+        };
+
+        assert_eq!(agents::stop_agent(&agent, false), Ok(()));
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut exit_status = None;
+        while std::time::Instant::now() < wait_deadline {
+            if let Some(st) = launcher.try_wait().unwrap() {
+                exit_status = Some(st);
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let status = match exit_status {
+            Some(st) => st,
+            None => {
+                let _ = launcher.kill();
+                let _ = launcher.wait();
+                let _ = fs::remove_dir_all(&dir);
+                let _ = fs::remove_dir_all(&proj);
+                panic!("le lanceur aurait dû se terminer après stop_agent");
+            }
+        };
+        assert_eq!(status.code(), Some(143));
+
+        let sub = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let rec: Value = serde_json::from_str(&fs::read_to_string(sub.join("agent.json")).unwrap()).unwrap();
+        assert_eq!(rec["state"], "cancelled");
+        assert_eq!(rec["exit_code"], 143);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&proj);
+    }
 }

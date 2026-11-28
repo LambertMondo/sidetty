@@ -227,21 +227,6 @@ class AgentsModelTest(unittest.TestCase):
             at_exp = (FIXTURES_ROOT / "conversations" / "expected" / "agy-transcript.txt").read_text(encoding="utf-8").splitlines()
             self.assertEqual(_serialize_entries(at_entries), at_exp)
 
-    def test_refresh_end_entry_follows_a_late_final_state(self):
-        agent = _make_test_agent("generic", Path("/tmp/inexistant.log"))
-        agent.state = "interrupted"
-        entries = [agents.LogEntry("plain", "ligne"), agents.end_line(agent, 0)]
-        self.assertEqual(entries[1].text, "? Interrompu")
-        agent.state = "cancelled"
-        self.assertTrue(agents.refresh_end_entry(entries, agent, 0))
-        self.assertEqual(entries[1].text, "■ Arrêté par l'utilisateur")
-        self.assertEqual(entries[0].text, "ligne")
-        self.assertFalse(agents.refresh_end_entry(entries, agent, 0))
-        agent.state = "running"
-        self.assertFalse(agents.refresh_end_entry(entries, agent, 0))
-        agent.state = "succeeded"
-        self.assertFalse(agents.refresh_end_entry([agents.LogEntry("plain", "x")], agent, 0))
-
     def test_incremental_tailer_and_partial_line(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "agent.jsonl"
@@ -625,6 +610,130 @@ class AgentsModelTest(unittest.TestCase):
             self.assertIn("SIDETTY_AGENT_CMD", c3)
             self.assertNotIn("ancien", c3)
 
+    def test_stop_target_validation_and_decision(self):
+        agent = _make_test_agent("claude", Path("/tmp/x.log"))
+        agent.pid = 999_999
+        agent.pid_start = 123
+        with self.assertRaises(agents.StopError) as ctx:
+            agents.stop_target(agent)
+        self.assertEqual(ctx.exception.code, "not_stoppable")
+        self.assertEqual(ctx.exception.message, "Cet agent ne peut pas être arrêté depuis sidetty")
+
+        # Générique sans pid / sans pid_start.
+        agent.source = "generic"
+        agent.pid = None
+        with self.assertRaises(agents.StopError) as ctx:
+            agents.stop_target(agent)
+        self.assertEqual(ctx.exception.code, "not_stoppable")
+
+        agent.pid = 999_999
+        agent.pid_start = None
+        with self.assertRaises(agents.StopError) as ctx:
+            agents.stop_target(agent)
+        self.assertEqual(ctx.exception.code, "not_stoppable")
+
+        # PID hors bornes ou PID de sidetty lui-même.
+        my_pid = os.getpid()
+        my_start = agents.read_pid_start(my_pid)
+        for bad_pid in (0, 1, (1 << 31), my_pid):
+            agent.pid = bad_pid
+            agent.pid_start = my_start
+            with self.assertRaises(agents.StopError) as ctx:
+                agents.stop_target(agent)
+            self.assertEqual(ctx.exception.code, "not_stoppable", f"pid={bad_pid}")
+
+        # États non running → déjà terminé.
+        for st in ("succeeded", "failed", "cancelled", "interrupted", "stale"):
+            agent.state = st
+            with self.assertRaises(agents.StopError) as ctx:
+                agents.stop_target(agent)
+            self.assertEqual(ctx.exception.code, "already_finished", f"state={st}")
+            self.assertEqual(ctx.exception.message, "L'agent est déjà terminé")
+
+        # Décision selon l'horloge explicite.
+        self.assertEqual(agents.stop_decision(None, 100.0), "ask_term")
+        self.assertEqual(agents.stop_decision(100.0, 100.0), "already_requested")
+        self.assertEqual(agents.stop_decision(100.0, 104.9), "already_requested")
+        self.assertEqual(agents.stop_decision(100.0, 105.0), "ask_kill")
+        self.assertEqual(agents.stop_decision(100.0, 112.0), "ask_kill")
+
+    def test_stop_agent_real_child_pid_start_and_force(self):
+        # 1. Enfant sleep 30 : pid_start faux refusé (toujours vivant), pid_start juste → SIGTERM.
+        proc = subprocess.Popen(
+            ["sleep", "30"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            start = agents.read_pid_start(proc.pid)
+            self.assertIsNotNone(start)
+            agent = _make_test_agent("generic", Path("/tmp/sleep.log"))
+            agent.pid = proc.pid
+            agent.pid_start = start + 1
+
+            with self.assertRaises(agents.StopError) as ctx:
+                agents.stop_agent(agent, force=False)
+            self.assertEqual(ctx.exception.code, "already_finished")
+            self.assertTrue(agents.is_pid_alive(proc.pid, start))
+
+            agent.pid_start = start
+            self.assertEqual(agents.stop_target(agent), proc.pid)
+            agents.stop_agent(agent, force=False)
+            rc = proc.wait(timeout=3)
+            self.assertEqual(rc, -signal.SIGTERM)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+
+        # 2. Processus qui ignore SIGTERM : force=True envoie SIGKILL.
+        proc2 = subprocess.Popen(
+            ["sh", "-c", "trap '' TERM; echo pret; exec sleep 30"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            ready = proc2.stdout.readline().strip()
+            self.assertEqual(ready, "pret")
+            start2 = agents.read_pid_start(proc2.pid)
+            self.assertIsNotNone(start2)
+            agent2 = _make_test_agent("generic", Path("/tmp/trap.log"))
+            agent2.pid = proc2.pid
+            agent2.pid_start = start2
+
+            agents.stop_agent(agent2, force=False)
+            time.sleep(0.12)
+            self.assertIsNone(proc2.poll(), "SIGTERM doit être ignoré")
+
+            agents.stop_agent(agent2, force=True)
+            rc2 = proc2.wait(timeout=3)
+            self.assertEqual(rc2, -signal.SIGKILL)
+        finally:
+            if proc2.stdout is not None:
+                proc2.stdout.close()
+            if proc2.poll() is None:
+                proc2.kill()
+                proc2.wait(timeout=3)
+
+    def test_refresh_end_entry_follows_a_late_final_state(self):
+        agent = _make_test_agent("generic", Path("/tmp/inexistant.log"))
+        agent.state = "interrupted"
+        entries = [agents.LogEntry("plain", "ligne"), agents.end_line(agent, 0)]
+        self.assertEqual(entries[1].text, "? Interrompu")
+        agent.state = "cancelled"
+        self.assertTrue(agents.refresh_end_entry(entries, agent, 0))
+        self.assertEqual(entries[1].text, "■ Arrêté par l'utilisateur")
+        self.assertEqual(entries[0].text, "ligne")
+        self.assertFalse(agents.refresh_end_entry(entries, agent, 0))
+        agent.state = "running"
+        self.assertFalse(agents.refresh_end_entry(entries, agent, 0))
+        agent.state = "succeeded"
+        self.assertFalse(agents.refresh_end_entry([agents.LogEntry("plain", "x")], agent, 0))
+
+
 
 class AgentCliTest(unittest.TestCase):
     def _run_py_cli(self, agents_dir: Path, args: list[str]) -> subprocess.CompletedProcess:
@@ -788,6 +897,44 @@ class AgentCliTest(unittest.TestCase):
                 self.assertEqual(res_rs.returncode, 0)
                 rec_rs = json.loads((next(d_rs.iterdir()) / "agent.json").read_text(encoding="utf-8"))
                 self.assertEqual(set(rec_ok.keys()), set(rec_rs.keys()))
+
+    def test_stop_agent_integration_with_launcher_marks_cancelled_143(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            agents_dir = base / "agents"
+            proj = base / "proj"
+            proj.mkdir()
+            env = dict(os.environ, SIDETTY_AGENTS_DIR=str(agents_dir), PYTHONPATH=str(GTK_ROOT))
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "sidetty", "agent", "--name", "arret-py", "--project", str(proj), "--", "sleep", "30"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                found = None
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    scanned = agents.scan_generic_agents(agents_dir, [str(proj)], int(time.time()))
+                    running = [a for a in scanned if a.state == "running" and a.pid is not None]
+                    if running:
+                        found = running[0]
+                        break
+                    time.sleep(0.025)
+                self.assertIsNotNone(found, "agent.json avec pid aurait dû apparaître")
+                agents.stop_agent(found, force=False)
+                proc.communicate(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate(timeout=5)
+
+            self.assertEqual(proc.returncode, 143)
+            rec = json.loads((next(agents_dir.iterdir()) / "agent.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["state"], "cancelled")
+            self.assertEqual(rec["exit_code"], 143)
 
 
 if __name__ == "__main__":

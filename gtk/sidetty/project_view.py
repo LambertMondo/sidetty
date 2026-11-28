@@ -230,7 +230,7 @@ class ProjectView(Gtk.Box):
                 child.update_agent(agent)
             self.tab_view.set_selected_page(page)
             return
-        view = AgentView(agent, dark=self.window.is_dark())
+        view = AgentView(agent, dark=self.window.is_dark(), on_stop=self.window.request_stop_agent)
         page = self.tab_view.append(view)
         page.set_title(f"◆ {agent.name}")
         page.set_tooltip(agent.name)

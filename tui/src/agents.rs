@@ -29,6 +29,7 @@ pub const PROMPT_COLLAPSE_LINES: usize = 8;
 pub const MAX_ENTRIES: usize = 5_000;
 pub const PRUNE_ENTRIES_TO: usize = 4_000;
 pub const AGY_TRANSCRIPT_WAIT: Duration = Duration::from_secs(10);
+pub const FORCE_STOP_DELAY: Duration = Duration::from_secs(5);
 
 pub const INSTRUCTIONS_START: &str = "<!-- sidetty:agents:start -->";
 pub const INSTRUCTIONS_END: &str = "<!-- sidetty:agents:end -->";
@@ -380,6 +381,79 @@ pub fn is_pid_alive(pid: u32, expected_start: Option<u64>) -> bool {
         return false;
     }
     expected_start.is_none_or(|expected| expected == start)
+}
+
+// ------------------------------------------------------------------ //
+// Arrêt d'un agent (SIGTERM / SIGKILL sécurisé par pid_start)
+// ------------------------------------------------------------------ //
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopError {
+    NotStoppable,
+    AlreadyFinished,
+    SignalFailed(String),
+}
+
+impl StopError {
+    /// Message traduit destiné à l'utilisateur (affiché en toast).
+    pub fn user_message(&self) -> String {
+        match self {
+            StopError::NotStoppable => i18n::tr("Cet agent ne peut pas être arrêté depuis sidetty").to_string(),
+            StopError::AlreadyFinished => i18n::tr("L'agent est déjà terminé").to_string(),
+            StopError::SignalFailed(err) => i18n::trf("Impossible d'arrêter l'agent : {err}", &[("err", err)]),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StopDecision {
+    AskTerm,
+    AlreadyRequested,
+    AskKill,
+}
+
+/// Décide l'action à proposer lors d'une demande d'arrêt selon l'instant du dernier SIGTERM.
+pub fn stop_decision(last_term_at: Option<Instant>, now: Instant) -> StopDecision {
+    match last_term_at {
+        None => StopDecision::AskTerm,
+        Some(at) if now.saturating_duration_since(at) >= FORCE_STOP_DELAY => StopDecision::AskKill,
+        Some(_) => StopDecision::AlreadyRequested,
+    }
+}
+
+/// Vérifie toutes les conditions de sécurité avant l'arrêt et renvoie le PID cible.
+pub fn stop_target(agent: &Agent) -> Result<u32, StopError> {
+    if agent.source != AgentSource::Generic {
+        return Err(StopError::NotStoppable);
+    }
+    if agent.state != AgentState::Running {
+        return Err(StopError::AlreadyFinished);
+    }
+    let (Some(pid), Some(pid_start)) = (agent.pid, agent.pid_start) else {
+        return Err(StopError::NotStoppable);
+    };
+    if pid < 2 || pid > i32::MAX as u32 || pid == std::process::id() {
+        return Err(StopError::NotStoppable);
+    }
+    if !is_pid_alive(pid, Some(pid_start)) {
+        return Err(StopError::AlreadyFinished);
+    }
+    Ok(pid)
+}
+
+/// Envoie SIGTERM (ou SIGKILL si `force`) uniquement au PID vérifié de l'agent.
+pub fn stop_agent(agent: &Agent, force: bool) -> Result<(), StopError> {
+    let pid = stop_target(agent)?;
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
+    let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return Err(StopError::AlreadyFinished);
+    }
+    Err(StopError::SignalFailed(err.to_string()))
 }
 
 // ------------------------------------------------------------------ //
@@ -2179,27 +2253,6 @@ mod tests {
     }
 
     #[test]
-    fn refresh_end_entry_follows_a_late_final_state() {
-        i18n::with_lang(i18n::Lang::Fr, || {
-            let tmp = TempDir::new("endfix");
-            let mut agent = make_test_agent(AgentSource::Generic, tmp.0.join("output.log"), Vec::new());
-            agent.state = AgentState::Interrupted;
-            let mut entries = vec![LogEntry { kind: EntryKind::Plain, text: "ligne".into() }, end_line(&agent, 0).unwrap()];
-            assert_eq!(entries[1].text, "? Interrompu");
-            agent.state = AgentState::Cancelled;
-            assert!(refresh_end_entry(&mut entries, &agent, 0));
-            assert_eq!(entries[1].text, "■ Arrêté par l'utilisateur");
-            assert_eq!(entries[0].text, "ligne");
-            assert!(!refresh_end_entry(&mut entries, &agent, 0));
-            agent.state = AgentState::Running;
-            assert!(!refresh_end_entry(&mut entries, &agent, 0));
-            let mut no_end = vec![LogEntry { kind: EntryKind::Plain, text: "x".into() }];
-            agent.state = AgentState::Succeeded;
-            assert!(!refresh_end_entry(&mut no_end, &agent, 0));
-        });
-    }
-
-    #[test]
     fn shared_fixtures_discovery_states_and_rendering() {
         i18n::with_lang(i18n::Lang::Fr, || {
             let tmp = TempDir::new("fixtures");
@@ -2790,5 +2843,163 @@ mod tests {
         assert!(path_is_within(Path::new("/a/proj/sub/dir"), Path::new("/a/proj")));
         assert!(!path_is_within(Path::new("/a/proj-other"), Path::new("/a/proj")));
         assert!(!path_is_within(Path::new("/a/proj-other/sub"), Path::new("/a/proj")));
+    }
+
+    #[test]
+    fn refresh_end_entry_follows_a_late_final_state() {
+        i18n::with_lang(i18n::Lang::Fr, || {
+            let tmp = TempDir::new("endfix");
+            let mut agent = make_test_agent(AgentSource::Generic, tmp.0.join("output.log"), Vec::new());
+            agent.state = AgentState::Interrupted;
+            let mut entries = vec![LogEntry { kind: EntryKind::Plain, text: "ligne".into() }, end_line(&agent, 0).unwrap()];
+            assert_eq!(entries[1].text, "? Interrompu");
+            agent.state = AgentState::Cancelled;
+            assert!(refresh_end_entry(&mut entries, &agent, 0));
+            assert_eq!(entries[1].text, "■ Arrêté par l'utilisateur");
+            assert_eq!(entries[0].text, "ligne");
+            assert!(!refresh_end_entry(&mut entries, &agent, 0));
+            agent.state = AgentState::Running;
+            assert!(!refresh_end_entry(&mut entries, &agent, 0));
+            let mut no_end = vec![LogEntry { kind: EntryKind::Plain, text: "x".into() }];
+            agent.state = AgentState::Succeeded;
+            assert!(!refresh_end_entry(&mut no_end, &agent, 0));
+        });
+    }
+
+    #[test]
+    fn stop_target_validation_and_stop_decision() {
+        i18n::with_lang(i18n::Lang::Fr, || {
+            let mut agent = make_test_agent(AgentSource::ClaudeCode, PathBuf::from("/tmp/x.log"), Vec::new());
+            agent.pid = Some(999_999);
+            agent.pid_start = Some(123);
+            assert_eq!(stop_target(&agent), Err(StopError::NotStoppable));
+            assert_eq!(StopError::NotStoppable.user_message(), "Cet agent ne peut pas être arrêté depuis sidetty");
+
+            // Générique sans pid / sans pid_start.
+            agent.source = AgentSource::Generic;
+            agent.pid = None;
+            assert_eq!(stop_target(&agent), Err(StopError::NotStoppable));
+            agent.pid = Some(999_999);
+            agent.pid_start = None;
+            assert_eq!(stop_target(&agent), Err(StopError::NotStoppable));
+
+            // PID hors bornes (0, 1, i32::MAX + 1) ou PID de sidetty lui-même.
+            let my_pid = std::process::id();
+            let my_start = read_pid_start(my_pid).unwrap();
+            for bad_pid in [0u32, 1u32, i32::MAX as u32 + 1, my_pid] {
+                agent.pid = Some(bad_pid);
+                agent.pid_start = Some(my_start);
+                assert_eq!(stop_target(&agent), Err(StopError::NotStoppable), "pid={bad_pid}");
+            }
+
+            // États non running → déjà terminé.
+            for st in [AgentState::Succeeded, AgentState::Failed, AgentState::Cancelled, AgentState::Interrupted, AgentState::Stale] {
+                agent.state = st;
+                assert_eq!(stop_target(&agent), Err(StopError::AlreadyFinished), "state={st:?}");
+            }
+            assert_eq!(StopError::AlreadyFinished.user_message(), "L'agent est déjà terminé");
+
+            // Décision SIGTERM / déjà demandé / SIGKILL selon horloge explicite.
+            let t0 = Instant::now();
+            assert_eq!(stop_decision(None, t0), StopDecision::AskTerm);
+            assert_eq!(stop_decision(Some(t0), t0), StopDecision::AlreadyRequested);
+            assert_eq!(stop_decision(Some(t0), t0 + Duration::from_millis(4_999)), StopDecision::AlreadyRequested);
+            assert_eq!(stop_decision(Some(t0), t0 + Duration::from_secs(5)), StopDecision::AskKill);
+            assert_eq!(stop_decision(Some(t0), t0 + Duration::from_secs(12)), StopDecision::AskKill);
+        });
+    }
+
+    #[test]
+    fn stop_agent_respects_pid_start_and_terminates_or_forces_child() {
+        use std::io::BufRead;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Child, Command, Stdio};
+
+        struct ChildGuard(Option<Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    if c.try_wait().ok().flatten().is_none() {
+                        let _ = c.kill();
+                    }
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        // 1. Enfant sleep 30 : pid_start faux refusé (toujours vivant), pid_start juste → SIGTERM.
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut guard = ChildGuard(Some(child));
+        let start = read_pid_start(pid).expect("pid_start de l'enfant sleep");
+
+        let mut agent = make_test_agent(AgentSource::Generic, PathBuf::from("/tmp/sleep.log"), Vec::new());
+        agent.pid = Some(pid);
+        agent.pid_start = Some(start + 1);
+        assert_eq!(stop_agent(&agent, false), Err(StopError::AlreadyFinished));
+        assert!(is_pid_alive(pid, Some(start)), "un pid_start faux ne doit pas tuer le processus");
+
+        agent.pid_start = Some(start);
+        assert_eq!(stop_target(&agent), Ok(pid));
+        assert_eq!(stop_agent(&agent, false), Ok(()));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut status = None;
+        while Instant::now() < deadline {
+            if let Some(st) = guard.0.as_mut().unwrap().try_wait().unwrap() {
+                status = Some(st);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let st = status.expect("sleep 30 aurait dû se terminer après SIGTERM");
+        assert_eq!(st.signal(), Some(libc::SIGTERM));
+        guard.0 = None;
+
+        // 2. Processus qui ignore SIGTERM : force=true envoie SIGKILL.
+        let mut child2 = Command::new("sh")
+            .args(["-c", "trap '' TERM; echo pret; exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ready_line = String::new();
+        let mut reader = BufReader::new(child2.stdout.take().unwrap());
+        reader.read_line(&mut ready_line).unwrap();
+        assert_eq!(ready_line.trim(), "pret");
+        let pid2 = child2.id();
+        let mut guard2 = ChildGuard(Some(child2));
+        let start2 = read_pid_start(pid2).expect("pid_start de sh/sleep");
+
+        let mut agent2 = make_test_agent(AgentSource::Generic, PathBuf::from("/tmp/trap.log"), Vec::new());
+        agent2.pid = Some(pid2);
+        agent2.pid_start = Some(start2);
+
+        // SIGTERM ignoré : le processus reste vivant.
+        assert_eq!(stop_agent(&agent2, false), Ok(()));
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(guard2.0.as_mut().unwrap().try_wait().unwrap().is_none(), "SIGTERM doit être ignoré");
+
+        // SIGKILL force l'arrêt.
+        assert_eq!(stop_agent(&agent2, true), Ok(()));
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        let mut status2 = None;
+        while Instant::now() < deadline2 {
+            if let Some(st) = guard2.0.as_mut().unwrap().try_wait().unwrap() {
+                status2 = Some(st);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let st2 = status2.expect("le processus aurait dû être tué par SIGKILL");
+        assert_eq!(st2.signal(), Some(libc::SIGKILL));
+        guard2.0 = None;
     }
 }

@@ -411,6 +411,7 @@ pub enum Pending {
     DeleteBranch(String),
     AbortOperation(String),
     WriteInstructions(PathBuf),
+    StopAgent { agent: Agent, force: bool },
 }
 
 pub enum Modal {
@@ -452,6 +453,7 @@ pub enum Action {
     OpenProject(usize),
     AgentsFocus,
     OpenAgent(String),
+    StopAgent(String),
     AgentHistory,
     AgentInstructions,
     GitPanel,
@@ -659,6 +661,8 @@ pub struct App {
     last_agents_all_poll: Instant,
     last_agents_cleanup: Instant,
     last_agents_anim: Instant,
+    /// Instant du dernier SIGTERM envoyé par cette instance, par clé d'agent (en mémoire seulement).
+    stop_requests: HashMap<String, Instant>,
     files_inflight: bool,
     md_inflight: bool,
     last_files_poll: Instant,
@@ -725,6 +729,7 @@ impl App {
             last_agents_all_poll: now - AGENTS_POLL_ALL,
             last_agents_cleanup: now,
             last_agents_anim: now,
+            stop_requests: HashMap::new(),
             files_inflight: false,
             md_inflight: false,
             last_files_poll: now - FILES_POLL_INTERVAL,
@@ -1640,6 +1645,43 @@ impl App {
         self.dirty = true;
     }
 
+    pub fn request_stop_agent(&mut self, agent: Agent) {
+        let pid = match agents::stop_target(&agent) {
+            Ok(pid) => pid,
+            Err(err) => {
+                if matches!(err, agents::StopError::AlreadyFinished) {
+                    self.stop_requests.remove(&agent.key);
+                }
+                self.toast(err.user_message());
+                return;
+            }
+        };
+        match agents::stop_decision(self.stop_requests.get(&agent.key).copied(), Instant::now()) {
+            agents::StopDecision::AskTerm => {
+                let pid_str = pid.to_string();
+                self.modal = Modal::Confirm {
+                    title: i18n::tr("Arrêter l'agent ?").into(),
+                    body: i18n::trf(
+                        "sidetty va envoyer un signal d'arrêt (SIGTERM) à « {name} » (PID {pid}).",
+                        &[("name", &agent.name), ("pid", &pid_str)],
+                    ),
+                    action: Pending::StopAgent { agent, force: false },
+                };
+            }
+            agents::StopDecision::AlreadyRequested => {
+                self.toast(i18n::trf("Arrêt déjà demandé : {name}", &[("name", &agent.name)]));
+            }
+            agents::StopDecision::AskKill => {
+                self.modal = Modal::Confirm {
+                    title: i18n::tr("L'agent ne répond pas").into(),
+                    body: i18n::trf("Forcer l'arrêt de « {name} » (SIGKILL) ?", &[("name", &agent.name)]),
+                    action: Pending::StopAgent { agent, force: true },
+                };
+            }
+        }
+        self.dirty = true;
+    }
+
     fn poll_agent_tab(&mut self, proj_index: usize, project_path: &Path, key: &str) {
         let Some(tab) = self.projects[proj_index]
             .tabs
@@ -1715,6 +1757,12 @@ impl App {
                     }
                     if agents::active_count(&p.agents) > 0 {
                         p.last_active_agent = Some(now);
+                    }
+                    // Nettoie la mémoire des demandes d'arrêt pour les agents terminés.
+                    for agent in &p.agents {
+                        if !agent.state.is_active() {
+                            self.stop_requests.remove(&agent.key);
+                        }
                     }
                     // Met à jour les métadonnées des onglets d'agent ouverts.
                     for tab in &mut p.tabs {
@@ -2680,12 +2728,22 @@ impl App {
         if self.settings.agents {
             let now = util::now_secs();
             if let Some(p) = self.project() {
-                for agent in p.visible_agents(now) {
+                let visible = p.visible_agents(now);
+                for agent in &visible {
                     v.push(e(
                         i18n::trf("Agents : {name}", &[("name", &agent.name)]),
                         "",
                         Action::OpenAgent(agent.key.clone()),
                     ));
+                }
+                for agent in &visible {
+                    if agents::stop_target(agent).is_ok() {
+                        v.push(e(
+                            i18n::trf("Agents : arrêter « {name} »", &[("name", &agent.name)]),
+                            "",
+                            Action::StopAgent(agent.key.clone()),
+                        ));
+                    }
                 }
             }
             v.push(e(i18n::tr("Agents : historique du projet"), i18n::tr("Alt+Maj+A"), Action::AgentHistory));
@@ -2781,6 +2839,11 @@ impl App {
             Action::OpenAgent(key) => {
                 if let Some(agent) = self.project().and_then(|p| p.agents.iter().find(|a| a.key == key).cloned()) {
                     self.open_agent(agent);
+                }
+            }
+            Action::StopAgent(key) => {
+                if let Some(agent) = self.project().and_then(|p| p.agents.iter().find(|a| a.key == key).cloned()) {
+                    self.request_stop_agent(agent);
                 }
             }
             Action::AgentHistory => {
@@ -2926,6 +2989,16 @@ impl App {
     }
 
     fn handle_agent_tab_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('x') {
+            let agent = self.project().and_then(|p| match p.tabs.get(p.active_tab) {
+                Some(Tab::Agent { agent, .. }) => Some(agent.clone()),
+                _ => None,
+            });
+            if let Some(agent) = agent {
+                self.request_stop_agent(agent);
+            }
+            return;
+        }
         let height = self.hit.agent_log_area.map(|r| r.height as usize).unwrap_or(20);
         let Some(project) = self.project_mut() else { return };
         let Some(Tab::Agent { agent, entries, cache, prompts_expanded, scroll, follow, .. }) =
@@ -3523,6 +3596,24 @@ impl App {
                     }
                 }
             }
+            Pending::StopAgent { agent, force } => match agents::stop_agent(&agent, force) {
+                Ok(()) => {
+                    if force {
+                        self.stop_requests.remove(&agent.key);
+                        self.toast(i18n::trf("Arrêt forcé : {name}", &[("name", &agent.name)]));
+                    } else {
+                        self.stop_requests.insert(agent.key.clone(), Instant::now());
+                        self.toast(i18n::trf("Arrêt demandé : {name}", &[("name", &agent.name)]));
+                    }
+                    self.last_agents_poll = Instant::now() - AGENTS_POLL_ACTIVE;
+                }
+                Err(err) => {
+                    if matches!(err, agents::StopError::AlreadyFinished) {
+                        self.stop_requests.remove(&agent.key);
+                    }
+                    self.toast(err.user_message());
+                }
+            },
         }
     }
 
@@ -4076,6 +4167,7 @@ mod tests {
             last_agents_all_poll: now,
             last_agents_cleanup: now,
             last_agents_anim: now,
+            stop_requests: HashMap::new(),
             files_inflight: false,
             md_inflight: false,
             last_files_poll: now,

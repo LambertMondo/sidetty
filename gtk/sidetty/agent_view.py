@@ -16,10 +16,11 @@ POLL_INTERVAL_MS = 350
 class AgentView(Gtk.Box):
     __gtype_name__ = "SidettyAgentView"
 
-    def __init__(self, agent, *, dark: bool = False, brain_dir=None):
+    def __init__(self, agent, *, dark: bool = False, brain_dir=None, on_stop=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.agent = agent
         self.page_key = f"agent:{agent.key}"
+        self._on_stop = on_stop
         self._tailer = agent_mod.LogTailer(agent, brain_dir=brain_dir)
         self._entries: list[agent_mod.LogEntry] = []
         self._prompts_expanded = False
@@ -45,9 +46,19 @@ class AgentView(Gtk.Box):
         self.expand_btn.add_css_class("mini-button")
         self.expand_btn.connect("toggled", self._on_expand_toggled)
 
+        self.stop_btn = Gtk.Button(
+            icon_name="process-stop-symbolic",
+            valign=Gtk.Align.CENTER,
+            tooltip_text=tr("Arrêter l'agent (x)"),
+        )
+        self.stop_btn.add_css_class("flat")
+        self.stop_btn.add_css_class("mini-button")
+        self.stop_btn.connect("clicked", lambda *_: self._request_stop())
+
         self.spinner = Gtk.Spinner()
         bar.append(self.subtitle)
         bar.append(self.expand_btn)
+        bar.append(self.stop_btn)
         bar.append(self.spinner)
 
         self.buffer = Gtk.TextBuffer()
@@ -171,6 +182,7 @@ class AgentView(Gtk.Box):
         parts.append(agent_mod.state_label(agent, now))
         parts.append(agent_mod.format_duration(agent.duration_secs(now)))
         self.subtitle.set_label(" · ".join(parts))
+        self.stop_btn.set_visible(agent_mod.is_stoppable(agent))
         if agent.is_active:
             self.spinner.start()
         else:
@@ -200,12 +212,19 @@ class AgentView(Gtk.Box):
         button.set_tooltip_text(tr("Replier la consigne") if expanded else tr("Afficher toute la consigne"))
         self._rebuild_buffer()
 
+    def _request_stop(self) -> None:
+        if self._on_stop is not None:
+            self._on_stop(self.agent)
+
     def _on_key_pressed(self, _controller, keyval, _keycode, state) -> bool:
         mods = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK)
         if mods:
             return False
         if keyval == Gdk.KEY_e:
             self.expand_btn.set_active(not self.expand_btn.get_active())
+            return True
+        if keyval == Gdk.KEY_x:
+            self._request_stop()
             return True
         return False
 

@@ -223,6 +223,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         if self.theme_id != "system" and self.theme_id not in self.themes:
             self.theme_id = "system"
         self._closing = False
+        self._agent_stop_requests = {}  # clé d'agent -> instant monotonic du dernier SIGTERM
 
         width, height = self.state.get("window_size", [1300, 820])
         self.set_default_size(width, height)
@@ -577,6 +578,58 @@ class SidettyWindow(Adw.ApplicationWindow):
     def open_agent(self, agent):
         self._with_view(lambda v: v.open_agent(agent))
 
+    def request_stop_agent(self, agent):
+        try:
+            pid = agent_mod.stop_target(agent)
+        except agent_mod.StopError as exc:
+            if exc.code == "already_finished":
+                self._agent_stop_requests.pop(agent.key, None)
+            self.toast(exc.message)
+            return
+        decision = agent_mod.stop_decision(self._agent_stop_requests.get(agent.key), time.monotonic())
+        if decision == "already_requested":
+            self.toast(tr("Arrêt déjà demandé : {name}", name=agent.name))
+            return
+        if decision == "ask_term":
+            def do_stop():
+                try:
+                    agent_mod.stop_agent(agent, force=False)
+                except agent_mod.StopError as exc:
+                    if exc.code == "already_finished":
+                        self._agent_stop_requests.pop(agent.key, None)
+                    self.toast(exc.message)
+                    return
+                self._agent_stop_requests[agent.key] = time.monotonic()
+                self.toast(tr("Arrêt demandé : {name}", name=agent.name))
+                self.agents_ctl.scan(all_projects=False)
+
+            self.confirm(
+                tr("Arrêter l'agent ?"),
+                tr("sidetty va envoyer un signal d'arrêt (SIGTERM) à « {name} » (PID {pid}).", name=agent.name, pid=pid),
+                tr("Arrêter"),
+                do_stop,
+            )
+            return
+
+        def do_kill():
+            try:
+                agent_mod.stop_agent(agent, force=True)
+            except agent_mod.StopError as exc:
+                if exc.code == "already_finished":
+                    self._agent_stop_requests.pop(agent.key, None)
+                self.toast(exc.message)
+                return
+            self._agent_stop_requests.pop(agent.key, None)
+            self.toast(tr("Arrêt forcé : {name}", name=agent.name))
+            self.agents_ctl.scan(all_projects=False)
+
+        self.confirm(
+            tr("L'agent ne répond pas"),
+            tr("Forcer l'arrêt de « {name} » (SIGKILL) ?", name=agent.name),
+            tr("Forcer l'arrêt"),
+            do_kill,
+        )
+
     def on_agents_scanned(self, by_project):
         now = int(time.time())
         by_path = {p.path: p for p in self.projects}
@@ -585,6 +638,9 @@ class SidettyWindow(Adw.ApplicationWindow):
             if project is None:
                 continue
             project.agents = items
+            for agent in items:
+                if not agent.is_active:
+                    self._agent_stop_requests.pop(agent.key, None)
             n = agent_mod.active_count(items)
             if n > 0:
                 project.last_active_agent = now
@@ -803,6 +859,11 @@ class SidettyWindow(Adw.ApplicationWindow):
         if self.settings.get("agents", True):
             for agent in self.agents_panel.visible_agents:
                 entries.append((tr("Agents : {name}", name=agent.name), "", lambda a=agent: self.open_agent(a)))
+            for agent in self.agents_panel.visible_agents:
+                if agent_mod.is_stoppable(agent):
+                    entries.append(
+                        (tr("Agents : arrêter « {name} »", name=agent.name), "", lambda a=agent: self.request_stop_agent(a))
+                    )
             entries.append((tr("Agents : historique du projet"), tr("Alt+Maj+A"), self.show_agent_history))
             entries.append((tr("Agents : instructions pour les IA"), "", self.show_agent_instructions))
         entries += [
