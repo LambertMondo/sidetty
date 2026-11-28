@@ -38,6 +38,7 @@ ACCELS = {
     "win.focus-up": ["<Alt><Shift>Up"],
     "win.focus-down": ["<Alt><Shift>Down"],
     "win.shortcuts": ["<Alt><Shift>h", "<Ctrl>question"],
+    "win.terminal-hints": ["<Alt><Shift>u"],
     "app.quit": ["<Ctrl><Shift>q", "<Alt><Shift>q"],
 }
 

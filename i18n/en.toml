@@ -676,3 +676,13 @@
 "Flèches : déplacer le panneau · Entrée/Échap : terminer" = "Arrows: move pane · Enter/Esc: done"
 "Flèches : redimensionner le panneau · Entrée/Échap : terminer" = "Arrows: resize pane · Enter/Esc: done"
 " PANNEAU " = " PANE "
+
+# --- Chemins, commits et étiquettes ---
+"Fichier introuvable dans le projet : {path}" = "File not found in project: {path}"
+"Commit introuvable : {sha}" = "Commit not found: {sha}"
+"Terminal : étiqueter les liens, chemins et commits" = "Terminal: label links, paths and commits"
+"Alt+Maj+U" = "Alt+Shift+U"
+"Aucun lien, chemin ou commit visible" = "No visible link, path or commit"
+"Copié : {text}" = "Copied: {text}"
+"Étiqueter les liens, chemins et commits" = "Label links, paths and commits"
+"étiqueter les liens, chemins et commits" = "label links, paths and commits"

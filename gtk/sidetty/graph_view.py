@@ -278,12 +278,4 @@ class GraphView(Gtk.Box):
         item = self.store.get_item(position)
         if item is None or self.project is None:
             return
-        commit = item.row.commit
-        repo = self.project.repo
-        self.window.open_document(
-            f"commit:{commit.sha}",
-            f"{commit.sha[:7]} {safe_text(commit.subject)[:28]}",
-            f"{commit.sha[:10]} · {safe_text(commit.author)} · {format_date(commit.date)}",
-            lambda: repo.show_commit(commit.sha),
-            icon="emblem-documents-symbolic",
-        )
+        self.window.open_commit(item.row.commit)

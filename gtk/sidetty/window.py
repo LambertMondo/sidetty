@@ -6,6 +6,7 @@ import time
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from . import agents as agent_mod
+from . import links as links_mod
 from .agents_panel import AgentsPanel
 from .command_watch import format_duration
 from .git_panel import GitPanel
@@ -19,11 +20,26 @@ from .palette import CommandPalette
 from .projects_panel import ProjectsPanel
 from .sidebar_logic import normalize_collapsed_cards, serialize_collapsed_cards
 from .sidebar_rail import SidebarRail
-from .util import run_async, shorten_home
+from .terminal import TerminalTab
+from .util import format_date, run_async, safe_text, shorten_home
 
 ZOOM_STEPS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0]
 ACTIVITY_QUIET_SECONDS = 4
 OTHER_PROJECTS_POLL_SECONDS = 30
+_HINT_MODIFIER_KEYVALS = {
+    Gdk.KEY_Shift_L,
+    Gdk.KEY_Shift_R,
+    Gdk.KEY_Control_L,
+    Gdk.KEY_Control_R,
+    Gdk.KEY_Alt_L,
+    Gdk.KEY_Alt_R,
+    Gdk.KEY_Super_L,
+    Gdk.KEY_Super_R,
+    Gdk.KEY_Meta_L,
+    Gdk.KEY_Meta_R,
+    Gdk.KEY_Caps_Lock,
+    Gdk.KEY_ISO_Level3_Shift,
+}
 
 
 class Project:
@@ -234,6 +250,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._syncing_paned = False
         self._pane_mode = None
         self._restored_projects = set()
+        self._hints = None
 
         width, height = self.state.get("window_size", [1300, 820])
         self.set_default_size(width, height)
@@ -426,6 +443,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("move-tab-right", lambda: self._with_view(lambda v: v.move_current_tab(1))),
             ("move-pane-mode", lambda: self._enter_pane_mode("move")),
             ("resize-pane-mode", lambda: self._enter_pane_mode("resize")),
+            ("terminal-hints", self.start_hints),
         ):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", lambda _a, _p, cb=callback: cb())
@@ -456,6 +474,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.projects_panel.select(project)
             return
         self._exit_pane_mode()
+        self.cancel_hints()
         if self.active is not None and self.active.path in self.views:
             self.views[self.active.path].set_active(False)
         previous = self.active
@@ -622,7 +641,10 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.app.send_notification(f"done-{project.path}", notification)
 
     def _on_active_changed(self, *_args):
-        if self.is_active() and self.active is not None:
+        if not self.is_active():
+            self.cancel_hints()
+            return
+        if self.active is not None:
             if self.active.activity:
                 self.active.activity = None
                 self.projects_panel.update(self.active)
@@ -886,6 +908,191 @@ class SidettyWindow(Adw.ApplicationWindow):
 
     def open_preview(self, rel_path):
         self.preview_panel.open_file(rel_path)
+    def open_preview(self, rel_path, line=None):
+        self.preview_panel.open_file(rel_path, line=line)
+
+    def open_commit(self, commit):
+        if self.active is None:
+            return
+        repo = self.active.repo
+        self.open_document(
+            f"commit:{commit.sha}",
+            f"{commit.sha[:7]} {safe_text(commit.subject)[:28]}",
+            f"{commit.sha[:10]} · {safe_text(commit.author)} · {format_date(commit.date)}",
+            lambda: repo.show_commit(commit.sha),
+            icon="emblem-documents-symbolic",
+        )
+
+    @staticmethod
+    def _find_change_for_path(project, canon_path):
+        st = project.status
+        if st is None or not project.repo.is_repo or not project.repo.root:
+            return None
+        repo_root = os.path.realpath(project.repo.root)
+        try:
+            common = os.path.commonpath([repo_root, canon_path])
+        except ValueError:
+            return None
+        if common != repo_root or canon_path == repo_root:
+            return None
+        rel_repo = os.path.relpath(canon_path, repo_root).replace(os.sep, "/")
+        for change in (*st.conflicts, *st.staged, *st.unstaged, *st.untracked):
+            if change.path == rel_repo:
+                return change
+        return None
+
+    def open_link(self, link, cwd=None):
+        if link is None:
+            return
+        if link.kind == "url":
+            uri = link.text.strip()
+            if not uri:
+                return
+            if "://" not in uri:
+                uri = "https://" + uri
+            Gtk.UriLauncher.new(uri).launch(self, None, None, None)
+            return
+        project = self.active
+        if project is None:
+            return
+        if link.kind == "path":
+            resolved = links_mod.resolve_path(link.text, cwd or project.path, project.path)
+            if resolved is None:
+                self.toast(tr("Fichier introuvable dans le projet : {path}", path=link.text))
+                return
+            canon, rel_proj = resolved
+            if link.line is None:
+                change = self._find_change_for_path(project, canon)
+                if change is not None:
+                    self.git_panel.open_diff(change)
+                    return
+            self.open_preview(rel_proj, line=link.line)
+            return
+        if link.kind == "commit":
+            sha = link.text
+            repo = project.repo
+            if not repo.is_repo:
+                self.toast(tr("Commit introuvable : {sha}", sha=sha))
+                return
+
+            def done(commit, error):
+                if self.active is not project:
+                    return
+                if error is not None or commit is None:
+                    self.toast(tr("Commit introuvable : {sha}", sha=sha))
+                    return
+                self.open_commit(commit)
+
+            run_async(lambda: repo.lookup_commit(sha), done)
+
+    def start_hints(self):
+        self.cancel_hints()
+        project = self.active
+        view = self.current_view()
+        tab = view.current_tab() if view is not None else None
+        terminal = tab.active if tab is not None else None
+        pane = TerminalTab._pane_of(terminal) if terminal is not None else None
+        if project is None or terminal is None or pane is None:
+            self.toast(tr("Aucun lien, chemin ou commit visible"))
+            return
+        cwd = terminal.current_dir()
+        candidates = []
+        for link, segments in terminal.visible_links():
+            if link.kind == "path" and links_mod.resolve_path(link.text, cwd, project.path) is None:
+                continue
+            candidates.append((link, segments))
+        if not candidates:
+            self.toast(tr("Aucun lien, chemin ou commit visible"))
+            return
+        labels = links_mod.hint_labels(len(candidates))
+        items = [(label, link, segments) for (link, segments), label in zip(candidates, labels)]
+        key_ctl = Gtk.EventControllerKey()
+        key_ctl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key_ctl.connect("key-pressed", self._on_hints_key_pressed)
+        click_ctl = Gtk.GestureClick(button=0)
+        click_ctl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click_ctl.connect("pressed", self._on_hints_click)
+        self.add_controller(key_ctl)
+        self.add_controller(click_ctl)
+        unmap_id = terminal.connect("unmap", lambda *_: self.cancel_hints())
+        self._hints = {
+            "terminal": terminal,
+            "overlay": pane.hints_overlay,
+            "items": items,
+            "typed": "",
+            "key_ctl": key_ctl,
+            "click_ctl": click_ctl,
+            "unmap_id": unmap_id,
+        }
+        terminal.grab_focus()
+        pane.hints_overlay.show_hints(items, fg_spec=self.terminal_colors().get("foreground"))
+
+    def cancel_hints(self):
+        state = self._hints
+        if state is None:
+            return
+        self._hints = None
+        state["overlay"].clear()
+        self.remove_controller(state["key_ctl"])
+        self.remove_controller(state["click_ctl"])
+        try:
+            state["terminal"].disconnect(state["unmap_id"])
+        except Exception:
+            pass
+
+    def _on_hints_key_pressed(self, _controller, keyval, _keycode, state):
+        if self._hints is None:
+            return False
+        if keyval in _HINT_MODIFIER_KEYVALS:
+            return False
+        if keyval == Gdk.KEY_Escape:
+            self.cancel_hints()
+            return True
+        if keyval == Gdk.KEY_BackSpace:
+            self._hints["typed"] = self._hints["typed"][:-1]
+            self._hints["overlay"].update_typed(self._hints["typed"])
+            return True
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        forbidden = Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK
+        if mods & forbidden:
+            self.cancel_hints()
+            return True
+        uni = Gdk.keyval_to_unicode(keyval)
+        if not uni:
+            self.cancel_hints()
+            return True
+        ch = chr(uni)
+        if not ("a" <= ch <= "z" or "A" <= ch <= "Z"):
+            self.cancel_hints()
+            return True
+        if mods & Gdk.ModifierType.SHIFT_MASK:
+            ch = ch.upper()
+        new_typed = self._hints["typed"] + ch
+        prefix = new_typed.lower()
+        items = self._hints["items"]
+        exact = next((link for label, link, _segs in items if label == prefix), None)
+        if exact is not None:
+            copy = any(c.isupper() for c in new_typed)
+            terminal = self._hints["terminal"]
+            self.cancel_hints()
+            if copy:
+                text = exact.copy_text()
+                self.get_clipboard().set(text)
+                self.toast(tr("Copié : {text}", text=text))
+            else:
+                self.open_link(exact, cwd=terminal.current_dir())
+            return True
+        if any(label.startswith(prefix) for label, _link, _segs in items):
+            self._hints["typed"] = new_typed
+            self._hints["overlay"].update_typed(new_typed)
+            return True
+        self.cancel_hints()
+        return True
+
+    def _on_hints_click(self, gesture, _n_press, _x, _y):
+        if self._hints is not None:
+            self.cancel_hints()
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
 
     def _close_preview(self):
         if self.preview_panel.get_visible():
@@ -1134,6 +1341,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Terminal : déplacer l'onglet à droite"), "", act("win.move-tab-right")),
             (tr("Terminal : déplacer le panneau (flèches)"), "", act("win.move-pane-mode")),
             (tr("Terminal : redimensionner le panneau (flèches)"), "", act("win.resize-pane-mode")),
+            (tr("Terminal : étiqueter les liens, chemins et commits"), tr("Alt+Maj+U"), act("win.terminal-hints")),
             (tr("Projet : ajouter un dossier…"), tr("Alt+Maj+O"), act("win.add-project")),
             (tr("Projet : suivant"), tr("Alt+Maj+PgSuiv"), act("win.next-project")),
             (tr("Projet : précédent"), tr("Alt+Maj+PgPréc"), act("win.prev-project")),
@@ -1393,6 +1601,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 (tr("Fichiers du projet (arborescence)"), "<Alt><Shift>f"),
                 (tr("Barre latérale / actualiser git"), "<Alt><Shift>b <Alt><Shift>r"),
                 (tr("Aide / quitter"), "<Alt><Shift>h <Alt><Shift>q"),
+                (tr("Étiqueter les liens, chemins et commits"), "<Alt><Shift>u"),
             ],
             tr("Onglet d'agent"): [
                 (tr("Déplier ou replier la consigne"), "e"),

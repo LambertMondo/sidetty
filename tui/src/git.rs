@@ -401,6 +401,21 @@ pub struct Repo {
     pub git_dir: PathBuf,
 }
 
+const LOG_FORMAT: &str = "%H%x00%P%x00%an%x00%at%x00%D%x00%s%x1e";
+
+fn parse_commit_record(rec: &str) -> Option<Commit> {
+    let rec = rec.trim_matches('\n');
+    let p: Vec<&str> = rec.split('\0').collect();
+    (p.len() >= 6).then(|| Commit {
+        sha: p[0].to_string(),
+        parents: p[1].split_whitespace().map(String::from).collect(),
+        author: p[2].to_string(),
+        date: p[3].parse().unwrap_or(0),
+        refs: parse_decorations(p[4]),
+        subject: p[5].to_string(),
+    })
+}
+
 impl Repo {
     pub fn discover(path: &Path) -> Option<Repo> {
         let out = run_t(path, &["rev-parse", "--show-toplevel", "--absolute-git-dir"], None, Duration::from_secs(10)).ok()?;
@@ -651,8 +666,8 @@ impl Repo {
 
     pub fn log(&self, limit: usize, all_branches: bool) -> Vec<Commit> {
         let max = format!("--max-count={limit}");
-        let fmt = "--format=%H%x00%P%x00%an%x00%at%x00%D%x00%s%x1e";
-        let mut args = vec!["log", "--topo-order", &max, "--decorate=full", fmt];
+        let fmt = format!("--format={LOG_FORMAT}");
+        let mut args = vec!["log", "--topo-order", &max, "--decorate=full", &fmt];
         if all_branches {
             args.extend(["--branches", "--remotes", "--tags", "HEAD"]);
         } else {
@@ -661,28 +676,33 @@ impl Repo {
         args.push("--");
         let mut out = run_t(&self.root, &args, None, Duration::from_secs(60));
         if !all_branches && out.as_ref().map(|o| o.code != 0).unwrap_or(true) {
-            let base = vec!["log", "--topo-order", &max, "--decorate=full", fmt, "HEAD", "--"];
+            let base = vec!["log", "--topo-order", &max, "--decorate=full", &fmt, "HEAD", "--"];
             out = run_t(&self.root, &base, None, Duration::from_secs(60));
         }
         let Ok(out) = out else { return Vec::new() };
         if out.code != 0 {
             return Vec::new();
         }
-        text(&out.stdout)
-            .split('\x1e')
-            .filter_map(|rec| {
-                let rec = rec.trim_matches('\n');
-                let p: Vec<&str> = rec.split('\0').collect();
-                (p.len() >= 6).then(|| Commit {
-                    sha: p[0].to_string(),
-                    parents: p[1].split_whitespace().map(String::from).collect(),
-                    author: p[2].to_string(),
-                    date: p[3].parse().unwrap_or(0),
-                    refs: parse_decorations(p[4]),
-                    subject: p[5].to_string(),
-                })
-            })
-            .collect()
+        text(&out.stdout).split('\x1e').filter_map(parse_commit_record).collect()
+    }
+
+    /// Vérifie qu'un identifiant désigne bien un commit du dépôt et renvoie ses métadonnées.
+    pub fn lookup_commit(&self, sha: &str) -> Option<Commit> {
+        let spec = format!("{sha}^{{commit}}");
+        let verify = run_t(&self.root, &["rev-parse", "--verify", "--quiet", &spec], None, Duration::from_secs(10)).ok()?;
+        if verify.code != 0 {
+            return None;
+        }
+        let full_sha = text(&verify.stdout).trim().to_string();
+        if full_sha.is_empty() {
+            return None;
+        }
+        let fmt = format!("--format={LOG_FORMAT}");
+        let out = run_t(&self.root, &["log", "-1", "--decorate=full", &fmt, &full_sha, "--"], None, Duration::from_secs(10)).ok()?;
+        if out.code != 0 {
+            return None;
+        }
+        text(&out.stdout).split('\x1e').find_map(parse_commit_record)
     }
 
     // -- diffs --------------------------------------------------------------- //
@@ -932,5 +952,45 @@ mod tests {
         assert_eq!(out.code, 0);
         assert_eq!(out.stdout.len(), payload.len());
         assert_eq!(out.stdout, payload);
+    }
+
+    #[test]
+    fn lookup_commit_verifies_commit_and_rejects_unknown_or_blob() {
+        let dir = std::env::temp_dir().join(format!("sidetty-git-lookup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git_ok = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git_ok(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "bonjour\n").unwrap();
+        git_ok(&["add", "a.txt"]);
+        git_ok(&["commit", "-q", "-m", "Premier commit"]);
+        let full_sha = git_ok(&["rev-parse", "HEAD"]);
+        let blob_sha = git_ok(&["rev-parse", "HEAD:a.txt"]);
+
+        let repo = Repo::discover(&dir).unwrap();
+        let by_short = repo.lookup_commit(&full_sha[..7]).expect("commit court attendu");
+        assert_eq!(by_short.sha, full_sha);
+        assert_eq!(by_short.subject, "Premier commit");
+        assert_eq!(by_short.author, "Test");
+
+        let by_full = repo.lookup_commit(&full_sha).expect("commit complet attendu");
+        assert_eq!(by_full.sha, full_sha);
+
+        assert!(repo.lookup_commit("0000000").is_none());
+        assert!(repo.lookup_commit(&blob_sha).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

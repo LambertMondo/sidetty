@@ -588,19 +588,27 @@ fn hard_wrap_str(s: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// Rend un fichier texte brut (tabulations → 4 espaces, lignes coupées à `width`).
-pub fn render_plain(text: &str, width: usize) -> Vec<Line<'static>> {
+/// Rend un fichier texte brut (tabulations → 4 espaces, lignes coupées à `width`) et renvoie
+/// aussi l'indice de la première ligne affichée pour chaque ligne source (base 0).
+pub fn render_plain_indexed(text: &str, width: usize) -> (Vec<Line<'static>>, Vec<usize>) {
     if width == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let mut out = Vec::new();
+    let mut line_starts = Vec::new();
     for raw_line in text.split('\n') {
+        line_starts.push(out.len());
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         for part in hard_wrap_str(line, width) {
             out.push(Line::from(part));
         }
     }
-    out
+    (out, line_starts)
+}
+
+/// Rend un fichier texte brut (tabulations → 4 espaces, lignes coupées à `width`).
+pub fn render_plain(text: &str, width: usize) -> Vec<Line<'static>> {
+    render_plain_indexed(text, width).0
 }
 
 fn style_for_inline(inline: &Inline, base: Style) -> Style {
@@ -1304,8 +1312,9 @@ mod tests {
 
     #[test]
     fn plain_text_tabs_and_wrapping() {
-        let lines = render_plain("\tabcdefghij\n\nfin", 8);
+        let (lines, starts) = render_plain_indexed("\tabcdefghij\n\nfin", 8);
         let texts: Vec<String> = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
         assert_eq!(texts, vec!["    abcd", "efghij", "", "fin"]);
+        assert_eq!(starts, vec![0, 2, 3]);
     }
 }

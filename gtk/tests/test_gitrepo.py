@@ -132,6 +132,21 @@ class RepoIntegrationTest(unittest.TestCase):
             self.assertFalse(st.has_changes)
             self.assertIsNotNone(st.oid)
 
+            # Recherche de commit par SHA court ou complet ; rejet d'un inconnu ou d'un blob.
+            found_short = repo.lookup_commit(st.oid[:7])
+            self.assertIsNotNone(found_short)
+            self.assertEqual(found_short.sha, st.oid)
+            self.assertEqual(found_short.subject, "Premier commit")
+            self.assertEqual(found_short.author, "Test Sidetty")
+
+            found_full = repo.lookup_commit(st.oid)
+            self.assertIsNotNone(found_full)
+            self.assertEqual(found_full.sha, st.oid)
+
+            blob_sha = run_git(["rev-parse", "HEAD:bonjour.txt"], repo.root).stdout.decode().strip()
+            self.assertIsNone(repo.lookup_commit("0000000"))
+            self.assertIsNone(repo.lookup_commit(blob_sha))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -260,6 +260,28 @@ def parse_decorations(text):
     return refs
 
 
+_LOG_FORMAT = "%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s%x1e"
+
+
+def _parse_commit_record(record):
+    record = record.strip("\n")
+    if not record:
+        return None
+    parts = record.split("\0")
+    if len(parts) < 7:
+        return None
+    sha, parents, author, email, date, deco, subject = parts[:7]
+    return Commit(
+        sha=sha,
+        parents=parents.split(),
+        author=author,
+        email=email,
+        date=int(date or 0),
+        refs=parse_decorations(deco),
+        subject=subject,
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Dépôt
 # --------------------------------------------------------------------------- #
@@ -477,8 +499,7 @@ class Repo:
     # -- historique ---------------------------------------------------------- #
 
     def log(self, limit=300, all_branches=False, with_upstream=True):
-        fmt = "%H%x00%P%x00%an%x00%ae%x00%at%x00%D%x00%s%x1e"
-        args = ["log", "--topo-order", f"--max-count={limit}", "--decorate=full", f"--format={fmt}"]
+        args = ["log", "--topo-order", f"--max-count={limit}", "--decorate=full", f"--format={_LOG_FORMAT}"]
         if all_branches:
             args += ["--branches", "--remotes", "--tags", "HEAD"]
         else:
@@ -493,25 +514,34 @@ class Repo:
             return []
         commits = []
         for record in _decode(proc.stdout).split("\x1e"):
-            record = record.strip("\n")
-            if not record:
-                continue
-            parts = record.split("\0")
-            if len(parts) < 7:
-                continue
-            sha, parents, author, email, date, deco, subject = parts[:7]
-            commits.append(
-                Commit(
-                    sha=sha,
-                    parents=parents.split(),
-                    author=author,
-                    email=email,
-                    date=int(date or 0),
-                    refs=parse_decorations(deco),
-                    subject=subject,
-                )
-            )
+            commit = _parse_commit_record(record)
+            if commit is not None:
+                commits.append(commit)
         return commits
+
+    def lookup_commit(self, sha):
+        """Vérifie qu'un identifiant désigne un commit du dépôt et renvoie l'objet Commit."""
+        if not self.is_repo:
+            return None
+        verify = run_git(["rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"], self.root, check=False, timeout=10)
+        if verify.returncode != 0:
+            return None
+        full_sha = _decode(verify.stdout).strip()
+        if not full_sha:
+            return None
+        out = run_git(
+            ["log", "-1", "--decorate=full", f"--format={_LOG_FORMAT}", full_sha, "--"],
+            self.root,
+            check=False,
+            timeout=10,
+        )
+        if out.returncode != 0:
+            return None
+        for record in _decode(out.stdout).split("\x1e"):
+            commit = _parse_commit_record(record)
+            if commit is not None:
+                return commit
+        return None
 
     # -- diffs --------------------------------------------------------------- #
 

@@ -316,6 +316,10 @@ impl Pane {
         self.search_match = None;
     }
 
+    pub fn display_offset(&self) -> usize {
+        self.term.lock().grid().display_offset()
+    }
+
     pub fn shutdown(&self) {
         let _ = self.sender.send(Msg::Shutdown);
     }
@@ -380,18 +384,24 @@ impl Pane {
         self.program_title = if self.foreground_cached().is_some() { Some(title) } else { None };
     }
 
-    // -- liens (OSC 8 et URL) ------------------------------------------------- //
+    // -- liens (OSC 8, URL, chemins et commits) ------------------------------- //
 
-    /// Renvoie le lien (OSC 8 en priorité, sinon URL) sous `(col, row)`.
-    pub fn link_at(&self, col: u16, row: u16) -> Option<String> {
+    /// Renvoie le lien (OSC 8 en priorité, sinon URL, chemin ou commit) sous `(col, row)`.
+    pub fn link_at(&self, col: u16, row: u16) -> Option<links::Link> {
         let term = self.term.lock();
-        link_info_in_term(&term, col, row).map(|(uri, _, _)| uri)
+        link_info_in_term(&term, col, row).map(|(link, _, _)| link)
     }
 
     /// Renvoie l'empan (début et fin inclus dans la grille) du lien sous `(col, row)`.
     pub fn link_range_at(&self, col: u16, row: u16) -> Option<(Point, Point)> {
         let term = self.term.lock();
         link_info_in_term(&term, col, row).map(|(_, start, end)| (start, end))
+    }
+
+    /// Renvoie tous les liens visibles (OSC 8, URL, chemins, commits) de haut en bas, de gauche à droite.
+    pub fn visible_links(&self) -> Vec<(links::Link, Point, Point)> {
+        let term = self.term.lock();
+        visible_links_in_term(&term)
     }
 
     // -- sélection à la souris ------------------------------------------------ //
@@ -568,9 +578,9 @@ impl Pane {
     }
 }
 
-/// Recherche un lien (OSC 8 en priorité, sinon URL sur la ligne logique) au point `(col, row)`
-/// relatif à la vue visible du terminal. Renvoie `(uri, début_inclus, fin_incluse)`.
-fn link_info_in_term<T>(term: &Term<T>, col: u16, row: u16) -> Option<(String, Point, Point)> {
+/// Recherche un lien (OSC 8 en priorité, sinon URL, chemin ou commit sur la ligne logique)
+/// au point `(col, row)` relatif à la vue visible. Renvoie `(lien, début_inclus, fin_incluse)`.
+fn link_info_in_term<T>(term: &Term<T>, col: u16, row: u16) -> Option<(links::Link, Point, Point)> {
     let grid = term.grid();
     let cols = grid.columns();
     if cols == 0 || col as usize >= cols || row as usize >= grid.screen_lines() {
@@ -599,7 +609,7 @@ fn link_info_in_term<T>(term: &Term<T>, col: u16, row: u16) -> Option<(String, P
         last_line += 1;
     }
 
-    // 1. Lien OSC 8 sur la cellule : il l'emporte sur une URL repérée dans le texte.
+    // 1. Lien OSC 8 sur la cellule : il l'emporte sur un lien repéré dans le texte.
     if let Some(hl) = grid[point].hyperlink().filter(|h| !h.uri().is_empty()) {
         let mut start = point;
         while let Some(prev) = prev_grid_point(start, first_line, last_col) {
@@ -617,7 +627,10 @@ fn link_info_in_term<T>(term: &Term<T>, col: u16, row: u16) -> Option<(String, P
                 break;
             }
         }
-        return Some((hl.uri().to_owned(), start, end));
+        let uri = hl.uri().to_owned();
+        let len = uri.chars().count();
+        let link = links::Link { kind: links::LinkKind::Url, start: 0, end: len, text: uri, line: None, col: None };
+        return Some((link, start, end));
     }
 
     // 2. Sinon, reconstitution de la ligne logique (lignes enchaînées par WRAPLINE).
@@ -651,14 +664,130 @@ fn link_info_in_term<T>(term: &Term<T>, col: u16, row: u16) -> Option<(String, P
     }
 
     let target = target_char?;
-    for span in links::find_urls(&text) {
-        if target >= span.start && target < span.end {
-            let start = char_points[span.start];
-            let end = char_points[span.end - 1];
-            return Some((span.text, start, end));
+    for link in links::find_links(&text) {
+        if target >= link.start && target < link.end {
+            let start = char_points[link.start];
+            let end = char_points[link.end - 1];
+            return Some((link, start, end));
         }
     }
     None
+}
+
+/// Collecte tous les liens (OSC 8, URL, chemins, commits) sur la zone visible du terminal,
+/// ordonnés de haut en bas puis de gauche à droite.
+fn visible_links_in_term<T>(term: &Term<T>) -> Vec<(links::Link, Point, Point)> {
+    let grid = term.grid();
+    let cols = grid.columns();
+    let screen_lines = grid.screen_lines();
+    if cols == 0 || screen_lines == 0 {
+        return Vec::new();
+    }
+    let offset = grid.display_offset() as i32;
+    let topmost = grid.topmost_line();
+    let bottommost = grid.bottommost_line();
+    let vis_top = Line(-offset).max(topmost);
+    let vis_bot = Line(screen_lines as i32 - 1 - offset).min(bottommost);
+    if vis_top > vis_bot {
+        return Vec::new();
+    }
+
+    let last_col = Column(cols - 1);
+    let mut out = Vec::new();
+    let mut cur = vis_top.0;
+
+    while cur <= vis_bot.0 {
+        let mut first_line = Line(cur);
+        while first_line > topmost && grid[first_line - 1i32][last_col].flags.contains(Flags::WRAPLINE) {
+            first_line -= 1;
+        }
+        let mut last_line = Line(cur);
+        while last_line < bottommost && grid[last_line][last_col].flags.contains(Flags::WRAPLINE) {
+            last_line += 1;
+        }
+        cur = last_line.0 + 1;
+
+        let mut text = String::new();
+        let mut char_points: Vec<Point> = Vec::new();
+        let mut osc8: Vec<(usize, usize, String, Point, Point)> = Vec::new();
+        let mut active_osc: Option<(Hyperlink, usize, usize, Point, Point)> = None;
+
+        for line_idx in first_line.0..=last_line.0 {
+            let cur_line = Line(line_idx);
+            let grid_row = &grid[cur_line];
+            for col_idx in 0..cols {
+                let cur_col = Column(col_idx);
+                let cell = &grid_row[cur_col];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                let p = Point::new(cur_line, cur_col);
+                let char_start = char_points.len();
+                let ch = if cell.c == '\0' { ' ' } else { cell.c };
+                text.push(ch);
+                char_points.push(p);
+                if let Some(extra) = cell.zerowidth() {
+                    for &zw in extra {
+                        text.push(zw);
+                        char_points.push(p);
+                    }
+                }
+                let char_end = char_points.len();
+
+                match cell.hyperlink().filter(|h| !h.uri().is_empty()) {
+                    Some(hl) => {
+                        if let Some((ref cur_hl, _, ref mut ce, _, ref mut ep)) = active_osc {
+                            if *cur_hl == hl {
+                                *ce = char_end;
+                                *ep = p;
+                                continue;
+                            }
+                        }
+                        if let Some((old_hl, cs, ce, sp, ep)) = active_osc.take() {
+                            osc8.push((cs, ce, old_hl.uri().to_owned(), sp, ep));
+                        }
+                        active_osc = Some((hl, char_start, char_end, p, p));
+                    }
+                    None => {
+                        if let Some((old_hl, cs, ce, sp, ep)) = active_osc.take() {
+                            osc8.push((cs, ce, old_hl.uri().to_owned(), sp, ep));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((old_hl, cs, ce, sp, ep)) = active_osc.take() {
+            osc8.push((cs, ce, old_hl.uri().to_owned(), sp, ep));
+        }
+
+        let mut line_items: Vec<(links::Link, Point, Point)> = Vec::new();
+        for &(cs, ce, ref uri, sp, ep) in &osc8 {
+            let link = links::Link {
+                kind: links::LinkKind::Url,
+                start: cs,
+                end: ce,
+                text: uri.clone(),
+                line: None,
+                col: None,
+            };
+            line_items.push((link, sp, ep));
+        }
+        for link in links::find_links(&text) {
+            if osc8.iter().any(|&(cs, ce, ..)| link.start < ce && cs < link.end) {
+                continue;
+            }
+            let sp = char_points[link.start];
+            let ep = char_points[link.end - 1];
+            line_items.push((link, sp, ep));
+        }
+        line_items.sort_by_key(|(_, sp, _)| *sp);
+        for item in line_items {
+            if item.2.line >= vis_top && item.1.line <= vis_bot {
+                out.push(item);
+            }
+        }
+    }
+    out
 }
 
 fn prev_grid_point(p: Point, first_line: Line, last_col: Column) -> Option<Point> {
@@ -849,20 +978,21 @@ mod tests {
         // Largeur 20 : l'URL dépasse sur la ligne suivante (WRAPLINE).
         let mut term = term_from_bytes(20, 4, b"L0\r\nL1\r\nL2\r\nvoir https://example.com/long/path ici\r\nL5");
         // Après L5, l'URL est sur les lignes 1 et 2 de l'écran visible (L0 est dans l'historique).
-        let (uri, start, end) = link_info_in_term(&term, 10, 1).expect("URL attendue ligne 1");
-        assert_eq!(uri, "https://example.com/long/path");
+        let (link, start, end) = link_info_in_term(&term, 10, 1).expect("URL attendue ligne 1");
+        assert_eq!(link.kind, links::LinkKind::Url);
+        assert_eq!(link.text, "https://example.com/long/path");
         assert_eq!(start, Point::new(Line(1), Column(5)));
         assert_eq!(end, Point::new(Line(2), Column(13)));
 
         // Sur la suite repliée (ligne 2), même URL et même empan.
-        assert_eq!(link_info_in_term(&term, 3, 2), Some((uri.clone(), start, end)));
+        assert_eq!(link_info_in_term(&term, 3, 2), Some((link.clone(), start, end)));
         // Avant ou après l'URL : aucun lien.
         assert!(link_info_in_term(&term, 1, 1).is_none());
         assert!(link_info_in_term(&term, 15, 2).is_none());
 
         // Défilement vers le haut d'une ligne : l'URL descend à la ligne visible 2/3.
         term.scroll_display(Scroll::Delta(1));
-        assert_eq!(link_info_in_term(&term, 10, 2), Some((uri, start, end)));
+        assert_eq!(link_info_in_term(&term, 10, 2), Some((link, start, end)));
     }
 
     #[test]
@@ -892,8 +1022,9 @@ mod tests {
     fn link_info_prefers_osc8_over_plain_url() {
         let seq = b"\x1b]8;;https://cible.example/reel\x07http://texte.example\x1b]8;;\x07";
         let term = term_from_bytes(40, 4, seq);
-        let (uri, start, end) = link_info_in_term(&term, 4, 0).expect("lien OSC 8 attendu");
-        assert_eq!(uri, "https://cible.example/reel");
+        let (link, start, end) = link_info_in_term(&term, 4, 0).expect("lien OSC 8 attendu");
+        assert_eq!(link.kind, links::LinkKind::Url);
+        assert_eq!(link.text, "https://cible.example/reel");
         assert_eq!(start, Point::new(Line(0), Column(0)));
         assert_eq!(end, Point::new(Line(0), Column(19)));
         assert!(link_info_in_term(&term, 20, 0).is_none());
@@ -903,10 +1034,35 @@ mod tests {
     fn link_info_handles_wide_chars_before_url() {
         let term = term_from_bytes(40, 2, "漢字 https://ok.test".as_bytes());
         // « 漢 » = cols 0-1, « 字 » = cols 2-3, espace = col 4, URL = cols 5..20.
-        let (uri, start, end) = link_info_in_term(&term, 7, 0).expect("URL après CJK attendue");
-        assert_eq!(uri, "https://ok.test");
+        let (link, start, end) = link_info_in_term(&term, 7, 0).expect("URL après CJK attendue");
+        assert_eq!(link.kind, links::LinkKind::Url);
+        assert_eq!(link.text, "https://ok.test");
         assert_eq!(start, Point::new(Line(0), Column(5)));
         assert_eq!(end, Point::new(Line(0), Column(19)));
+    }
+
+    #[test]
+    fn link_info_and_visible_links_find_paths_commits_and_urls() {
+        let term = term_from_bytes(50, 4, b"voir https://ok.test\r\nerr src/app.rs:42:7 et 5a3f9c2.");
+        let (path_link, ps, pe) = link_info_in_term(&term, 10, 1).expect("chemin attendu");
+        assert_eq!(path_link.kind, links::LinkKind::Path);
+        assert_eq!(path_link.text, "src/app.rs");
+        assert_eq!(path_link.line, Some(42));
+        assert_eq!(path_link.col, Some(7));
+        assert_eq!(ps, Point::new(Line(1), Column(4)));
+        assert_eq!(pe, Point::new(Line(1), Column(18)));
+
+        let (commit_link, cs, ce) = link_info_in_term(&term, 25, 1).expect("commit attendu");
+        assert_eq!(commit_link.kind, links::LinkKind::Commit);
+        assert_eq!(commit_link.text, "5a3f9c2");
+        assert_eq!(cs, Point::new(Line(1), Column(23)));
+        assert_eq!(ce, Point::new(Line(1), Column(29)));
+
+        let visible = visible_links_in_term(&term);
+        assert_eq!(visible.len(), 3);
+        assert_eq!(visible[0].0.text, "https://ok.test");
+        assert_eq!(visible[1].0.text, "src/app.rs");
+        assert_eq!(visible[2].0.text, "5a3f9c2");
     }
 
     #[test]

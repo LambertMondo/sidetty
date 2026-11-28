@@ -27,6 +27,7 @@ use crate::graph::{self, GraphRow};
 use crate::i18n;
 use crate::keys;
 use crate::layout::{Dir, Node, Sep};
+use crate::links::{self, Link, LinkKind};
 use crate::markdown::{self, Block as MdBlock};
 use crate::themes::{self, Theme};
 use crate::pane::{Pane, PaneId, Size};
@@ -133,10 +134,13 @@ pub struct ViewerState {
     pub cache_version: u64,
     pub content_version: u64,
     pub cached_lines: Vec<Line<'static>>,
+    pub line_starts: Vec<usize>,
+    pub target_line: Option<usize>,
+    pub scroll_to_target: bool,
 }
 
 impl ViewerState {
-    fn new(rel_path: String, full_path: PathBuf) -> ViewerState {
+    fn new(rel_path: String, full_path: PathBuf, target_line: Option<usize>) -> ViewerState {
         ViewerState {
             rel_path,
             full_path,
@@ -152,6 +156,9 @@ impl ViewerState {
             cache_version: 0,
             content_version: 1,
             cached_lines: Vec::new(),
+            line_starts: Vec::new(),
+            target_line,
+            scroll_to_target: target_line.is_some(),
         }
     }
 }
@@ -175,6 +182,7 @@ pub enum GitMsg {
     Branches { project: PathBuf, result: Result<Vec<Branch>, String> },
     Document { project: PathBuf, key: String, result: Result<String, String> },
     AiMessage { project: PathBuf, result: Result<String, String> },
+    CommitLookup { project: PathBuf, sha: String, commit: Option<Commit> },
 }
 
 pub type GraphKey = (u64, Option<String>, Option<String>, bool);
@@ -524,6 +532,15 @@ pub enum PaneModeKind {
     Resize,
 }
 
+/// Un candidat étiqueté en mode « étiquettes » (Alt+Maj+U).
+#[derive(Clone, Debug)]
+pub struct Hint {
+    pub label: String,
+    pub link: Link,
+    pub start: Point,
+    pub end: Point,
+}
+
 pub enum Modal {
     None,
     Message { input: TextInput, amend: bool },
@@ -534,11 +551,12 @@ pub enum Modal {
     Help,
     Instructions { targets: Vec<InstructionTarget>, selected: usize },
     Palette { filter: TextInput, selected: usize, kind: PaletteKind },
-    ContextMenu { pane: PaneId, x: u16, y: u16, link: Option<String>, items: Vec<ContextEntry>, selected: usize },
+    ContextMenu { pane: PaneId, x: u16, y: u16, link: Option<Link>, items: Vec<ContextEntry>, selected: usize },
     Setup(Box<SetupState>),
     Search { pane: PaneId, input: TextInput, not_found: bool },
     RenameTab { index: usize, input: TextInput },
     PaneMode { kind: PaneModeKind, changed: bool },
+    Hints { pane: PaneId, hints: Vec<Hint>, typed: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -609,6 +627,7 @@ pub enum Action {
     MoveTabRight,
     MovePaneMode,
     ResizePaneMode,
+    Hints,
 }
 
 pub struct Entry {
@@ -644,6 +663,7 @@ fn shortcut_action(key: &KeyEvent) -> Option<Action> {
                 'H' => Action::Help,
                 'Q' => Action::Quit,
                 'S' => Action::SearchTerminal,
+                'U' => Action::Hints,
                 _ => return None,
             })
         }
@@ -1317,6 +1337,9 @@ impl App {
         if self.hover_link.is_some_and(|(pid, _, _)| pid == id) {
             self.hover_link = None;
         }
+        if matches!(self.modal, Modal::Hints { pane, .. } if pane == id) {
+            self.modal = Modal::None;
+        }
     }
 
     fn split(&mut self, dir: Dir) {
@@ -1906,6 +1929,84 @@ impl App {
         }
     }
 
+    pub fn open_link(&mut self, pane_id: Option<PaneId>, link: Link) {
+        match link.kind {
+            LinkKind::Url => self.open_uri(&link.text),
+            LinkKind::Path => {
+                let Some(project) = self.project() else { return };
+                let project_root = project.path.clone();
+                let cwd = pane_id
+                    .and_then(|id| self.panes.get(&id))
+                    .map(|p| p.current_dir())
+                    .unwrap_or_else(|| project_root.clone());
+                let Some((canon, rel_proj)) = links::resolve_path(&link.text, &cwd, &project_root) else {
+                    self.toast(i18n::trf("Fichier introuvable dans le projet : {path}", &[("path", &link.text)]));
+                    return;
+                };
+                if link.line.is_none() {
+                    if let Some(change) = find_change_for_path(project, &canon) {
+                        self.open_change(change);
+                        return;
+                    }
+                }
+                self.open_preview_at(rel_proj, link.line);
+            }
+            LinkKind::Commit => {
+                let sha = link.text;
+                let Some(project) = self.project() else { return };
+                let Some(repo) = project.repo.clone() else {
+                    self.toast(i18n::trf("Commit introuvable : {sha}", &[("sha", &sha)]));
+                    return;
+                };
+                let project_path = project.path.clone();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let commit = repo.lookup_commit(&sha);
+                    let _ = tx.send(AppEvent::Git(GitMsg::CommitLookup { project: project_path, sha, commit }));
+                });
+            }
+        }
+    }
+
+    fn open_hints(&mut self) {
+        let Some(project) = self.project() else {
+            self.toast(i18n::tr("Aucun lien, chemin ou commit visible"));
+            return;
+        };
+        let project_root = project.path.clone();
+        let Some(pane_id) = self.active_pane() else {
+            self.toast(i18n::tr("Aucun lien, chemin ou commit visible"));
+            return;
+        };
+        let Some(pane) = self.panes.get(&pane_id) else {
+            self.toast(i18n::tr("Aucun lien, chemin ou commit visible"));
+            return;
+        };
+        let cwd = pane.current_dir();
+        let candidates: Vec<(Link, Point, Point)> = pane
+            .visible_links()
+            .into_iter()
+            .filter(|(link, _, _)| match link.kind {
+                LinkKind::Url | LinkKind::Commit => true,
+                LinkKind::Path => links::resolve_path(&link.text, &cwd, &project_root).is_some(),
+            })
+            .collect();
+        if candidates.is_empty() {
+            self.toast(i18n::tr("Aucun lien, chemin ou commit visible"));
+            return;
+        }
+        let labels = links::hint_labels(candidates.len());
+        let hints: Vec<Hint> = candidates
+            .into_iter()
+            .zip(labels)
+            .map(|((link, start, end), label)| Hint { label, link, start, end })
+            .collect();
+        self.focus = Focus::Main;
+        self.clear_hover_link();
+        self.modal = Modal::Hints { pane: pane_id, hints, typed: String::new() };
+        self.dirty = true;
+    }
+
     fn copy_selection(&mut self, text: String) {
         let count = text.chars().count().to_string();
         util::copy_to_clipboard(&text, &mut self.clipboard);
@@ -1963,7 +2064,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn run_context_action(&mut self, pane_id: PaneId, link: Option<String>, action: ContextAction) {
+    fn run_context_action(&mut self, pane_id: PaneId, link: Option<Link>, action: ContextAction) {
         match action {
             ContextAction::Copy => {
                 if let Some(text) = self.panes.get(&pane_id).and_then(|p| p.selected_text()) {
@@ -1986,13 +2087,14 @@ impl App {
                 }
             }
             ContextAction::OpenLink => {
-                if let Some(uri) = link {
-                    self.open_uri(&uri);
+                if let Some(link) = link {
+                    self.open_link(Some(pane_id), link);
                 }
             }
             ContextAction::CopyLink => {
-                if let Some(uri) = link {
-                    util::copy_to_clipboard(&uri, &mut self.clipboard);
+                if let Some(link) = link {
+                    let text = link.copy_text();
+                    util::copy_to_clipboard(&text, &mut self.clipboard);
                     self.toast(i18n::tr("Lien copié"));
                 }
             }
@@ -2683,12 +2785,30 @@ impl App {
     }
 
     pub fn open_preview(&mut self, rel_path: String) {
+        self.open_preview_at(rel_path, None);
+    }
+
+    pub fn open_preview_at(&mut self, rel_path: String, line: Option<usize>) {
         let Some(index) = self.active else { return };
+        let target = line.filter(|&l| l > 0);
         let project_path = self.projects[index].path.clone();
         let full_path = project_path.join(&rel_path);
         let same = self.projects[index].viewer.as_ref().is_some_and(|v| v.rel_path == rel_path);
-        if !same {
-            self.projects[index].viewer = Some(ViewerState::new(rel_path.clone(), full_path.clone()));
+        if same {
+            if let Some(viewer) = self.projects[index].viewer.as_mut() {
+                if target.is_some() {
+                    viewer.target_line = target;
+                    viewer.scroll_to_target = true;
+                    viewer.at_bottom = false;
+                    viewer.content_version += 1;
+                } else if viewer.target_line.is_some() {
+                    viewer.target_line = None;
+                    viewer.scroll_to_target = false;
+                    viewer.content_version += 1;
+                }
+            }
+        } else {
+            self.projects[index].viewer = Some(ViewerState::new(rel_path.clone(), full_path.clone(), target));
         }
         self.spawn_preview_load(index, project_path, rel_path, full_path);
         self.dirty = true;
@@ -3147,6 +3267,14 @@ impl App {
                     Err(e) => self.error(i18n::tr("Génération du message"), &e),
                 }
             }
+            GitMsg::CommitLookup { project, sha, commit } => {
+                if self.project().is_some_and(|p| p.path == project) {
+                    match commit {
+                        Some(c) => self.open_commit(c),
+                        None => self.toast(i18n::trf("Commit introuvable : {sha}", &[("sha", &sha)])),
+                    }
+                }
+            }
         }
     }
 
@@ -3484,6 +3612,7 @@ impl App {
         v.push(e(i18n::tr("Terminal : déplacer l'onglet à droite"), "", Action::MoveTabRight));
         v.push(e(i18n::tr("Terminal : déplacer le panneau (flèches)"), "", Action::MovePaneMode));
         v.push(e(i18n::tr("Terminal : redimensionner le panneau (flèches)"), "", Action::ResizePaneMode));
+        v.push(e(i18n::tr("Terminal : étiqueter les liens, chemins et commits"), i18n::tr("Alt+Maj+U"), Action::Hints));
         v.push(e(i18n::tr("Projet : ajouter un dossier…"), i18n::tr("Alt+Maj+O"), Action::AddProject));
         v.push(e(i18n::tr("Projet : suivant"), i18n::tr("Alt+Maj+PgSuiv"), Action::NextProject));
         v.push(e(i18n::tr("Projet : précédent"), i18n::tr("Alt+Maj+PgPréc"), Action::PrevProject));
@@ -3755,6 +3884,7 @@ impl App {
             Action::MoveTabRight => self.move_tab(1),
             Action::MovePaneMode => self.open_pane_mode(PaneModeKind::Move),
             Action::ResizePaneMode => self.open_pane_mode(PaneModeKind::Resize),
+            Action::Hints => self.open_hints(),
         }
     }
 
@@ -4506,6 +4636,38 @@ impl App {
                     self.modal = Modal::PaneMode { kind, changed };
                 }
             },
+            Modal::Hints { pane, hints, mut typed } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Modifier(_) => {
+                    self.modal = Modal::Hints { pane, hints, typed };
+                }
+                KeyCode::Backspace => {
+                    typed.pop();
+                    self.modal = Modal::Hints { pane, hints, typed };
+                }
+                KeyCode::Char(c) if c.is_ascii_alphabetic() && !ctrl && !alt => {
+                    let ch = if key.modifiers.contains(KeyModifiers::SHIFT) || c.is_ascii_uppercase() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    };
+                    typed.push(ch);
+                    let prefix = typed.to_ascii_lowercase();
+                    if let Some(hit) = hints.iter().find(|h| h.label == prefix) {
+                        let link = hit.link.clone();
+                        if typed.chars().any(|t| t.is_ascii_uppercase()) {
+                            let text = link.copy_text();
+                            util::copy_to_clipboard(&text, &mut self.clipboard);
+                            self.toast(i18n::trf("Copié : {text}", &[("text", &text)]));
+                        } else {
+                            self.open_link(Some(pane), link);
+                        }
+                    } else if hints.iter().any(|h| h.label.starts_with(&prefix)) {
+                        self.modal = Modal::Hints { pane, hints, typed };
+                    }
+                }
+                _ => {}
+            },
         }
     }
 
@@ -4590,6 +4752,12 @@ impl App {
         let (x, y) = (mouse.column, mouse.row);
         let inside = |r: &Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         if !matches!(self.modal, Modal::None) {
+            if matches!(self.modal, Modal::Hints { .. }) {
+                if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                    self.modal = Modal::None;
+                }
+                return;
+            }
             if matches!(self.modal, Modal::ContextMenu { .. }) {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -4978,10 +5146,10 @@ impl App {
                     let col = x - rect.x;
                     let row = y - rect.y;
                     if mouse.modifiers.contains(KeyModifiers::CONTROL) {
-                        if let Some(uri) = self.panes.get(&id).and_then(|p| p.link_at(col, row)) {
+                        if let Some(link) = self.panes.get(&id).and_then(|p| p.link_at(col, row)) {
                             self.set_active_pane(id);
                             self.last_click = None;
-                            self.open_uri(&uri);
+                            self.open_link(Some(id), link);
                             return;
                         }
                     }
@@ -5218,6 +5386,21 @@ impl App {
         }
         self.dirty = true;
     }
+}
+
+/// Première modification git du projet correspondant au fichier canonique `canon`.
+fn find_change_for_path(project: &Project, canon: &Path) -> Option<Change> {
+    let repo = project.repo.as_ref()?;
+    let st = project.status.as_ref()?;
+    let repo_canon = repo.root.canonicalize().unwrap_or_else(|_| repo.root.clone());
+    let rel_repo = canon.strip_prefix(&repo_canon).ok()?.to_string_lossy().replace('\\', "/");
+    st.conflicts
+        .iter()
+        .chain(&st.staged)
+        .chain(&st.unstaged)
+        .chain(&st.untracked)
+        .find(|c| c.path == rel_repo)
+        .cloned()
 }
 
 /// Déplace la sélection du menu contextuel en sautant séparateurs et entrées grisées.
@@ -6182,5 +6365,155 @@ pub(crate) mod tests {
         // Retirer beta supprime sa session mémorisée.
         app.remove_project(Path::new("/tmp/beta"));
         assert!(!app.state.sessions.contains_key("/tmp/beta"));
+    }
+
+    #[test]
+    fn hints_modal_keyboard_prefix_backspace_copy_open_and_cancel() {
+        use alacritty_terminal::index::{Column, Line as GridLine, Point};
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("sidetty-hints-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/demo.rs"), "fn main() {}\n").unwrap();
+
+        let mut app = test_app_with_projects();
+        app.projects[0].path = dir.clone();
+
+        let make_hints = || {
+            vec![
+                Hint {
+                    label: "aa".into(),
+                    link: Link {
+                        kind: LinkKind::Path,
+                        start: 0,
+                        end: 16,
+                        text: "src/demo.rs".into(),
+                        line: Some(12),
+                        col: Some(4),
+                    },
+                    start: Point::new(GridLine(0), Column(0)),
+                    end: Point::new(GridLine(0), Column(15)),
+                },
+                Hint {
+                    label: "as".into(),
+                    link: Link {
+                        kind: LinkKind::Path,
+                        start: 0,
+                        end: 14,
+                        text: "src/demo.rs".into(),
+                        line: Some(7),
+                        col: None,
+                    },
+                    start: Point::new(GridLine(1), Column(0)),
+                    end: Point::new(GridLine(1), Column(13)),
+                },
+            ]
+        };
+
+        // Préfixe majuscule puis Retour arrière, puis « as » en minuscules → ouvre l'aperçu à la ligne 7.
+        app.modal = Modal::Hints { pane: 1, hints: make_hints(), typed: String::new() };
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert!(matches!(&app.modal, Modal::Hints { typed, .. } if typed == "A"));
+        app.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(matches!(&app.modal, Modal::Hints { typed, .. } if typed.is_empty()));
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        let viewer = app.projects[0].viewer.as_ref().expect("aperçu attendu");
+        assert_eq!(viewer.rel_path, "src/demo.rs");
+        assert_eq!(viewer.target_line, Some(7));
+
+        // Maj sur l'une des lettres (« a » puis « A ») → copie la cible complète (:12:4) et toast.
+        app.modal = Modal::Hints { pane: 1, hints: make_hints(), typed: String::new() };
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert!(matches!(app.modal, Modal::None));
+        let toast = app.toast.as_ref().map(|(m, _, _)| m.as_str()).unwrap_or("");
+        assert!(toast.contains("src/demo.rs:12:4"), "toast inattendu : {toast}");
+
+        // Touche sans correspondance, Échap et clic souris ferment le mode sans rien ouvrir.
+        app.modal = Modal::Hints { pane: 1, hints: make_hints(), typed: String::new() };
+        app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+
+        app.modal = Modal::Hints { pane: 1, hints: make_hints(), typed: String::new() };
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+
+        app.modal = Modal::Hints { pane: 1, hints: make_hints(), typed: String::new() };
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.modal, Modal::None));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_link_dispatches_diff_preview_missing_and_commit() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("sidetty-open-link-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/modifie.rs"), "fn a() {}\n").unwrap();
+        fs::write(dir.join("src/propre.rs"), "fn b() {}\n").unwrap();
+        assert!(git::run(&dir, &["init"], None).unwrap().code == 0);
+        let repo = Repo::discover(&dir).expect("dépôt git attendu");
+
+        let mut app = test_app_with_projects();
+        app.projects[0].path = dir.clone();
+        app.projects[0].repo = Some(repo);
+        let mut status = git::Status::default();
+        status.unstaged.push(Change {
+            path: "src/modifie.rs".into(),
+            code: 'M',
+            group: Group::Unstaged,
+            orig_path: None,
+        });
+        app.projects[0].status = Some(status);
+
+        // Fichier modifié sans numéro de ligne → ouvre le diff.
+        app.open_link(
+            None,
+            Link { kind: LinkKind::Path, start: 0, end: 14, text: "src/modifie.rs".into(), line: None, col: None },
+        );
+        assert!(matches!(
+            app.projects[0].tabs.last(),
+            Some(Tab::Doc { key, .. }) if key == "diff:Unstaged:src/modifie.rs"
+        ));
+        assert!(app.projects[0].viewer.is_none());
+
+        // Même fichier AVEC numéro de ligne → ouvre la colonne d'aperçu à la ligne.
+        app.open_link(
+            None,
+            Link { kind: LinkKind::Path, start: 0, end: 17, text: "src/modifie.rs".into(), line: Some(4), col: None },
+        );
+        let viewer = app.projects[0].viewer.as_ref().expect("aperçu attendu");
+        assert_eq!(viewer.rel_path, "src/modifie.rs");
+        assert_eq!(viewer.target_line, Some(4));
+
+        // Fichier introuvable → toast dédié.
+        app.open_link(
+            None,
+            Link { kind: LinkKind::Path, start: 0, end: 9, text: "absent.rs".into(), line: None, col: None },
+        );
+        let toast = app.toast.as_ref().map(|(m, _, _)| m.as_str()).unwrap_or("");
+        assert!(toast.contains("absent.rs"), "toast introuvable attendu : {toast}");
+
+        // Commit hors dépôt git → toast dédié.
+        app.projects[0].repo = None;
+        app.open_link(
+            None,
+            Link { kind: LinkKind::Commit, start: 0, end: 7, text: "5a3f9c2".into(), line: None, col: None },
+        );
+        let toast = app.toast.as_ref().map(|(m, _, _)| m.as_str()).unwrap_or("");
+        assert!(toast.contains("5a3f9c2"), "toast commit introuvable attendu : {toast}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

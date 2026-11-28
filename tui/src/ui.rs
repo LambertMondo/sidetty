@@ -35,7 +35,7 @@ const MESSAGE_SIZE: (u16, u16) = (76, 14);
 const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
 const RENAME_TAB_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
-const HELP_SIZE: (u16, u16) = (96, 47);
+const HELP_SIZE: (u16, u16) = (96, 48);
 const INSTRUCTIONS_SIZE: (u16, u16) = (92, 24);
 
 /// Symbole d'état d'un agent (indicateur animé quand actif, comme les onglets).
@@ -1274,6 +1274,7 @@ impl App {
 
         let Some(viewer) = self.projects[index].viewer.as_mut() else { return };
         if viewer.cache_width != useful_w || viewer.cache_version != viewer.content_version {
+            viewer.line_starts.clear();
             viewer.cached_lines = match &viewer.data {
                 None => vec![Line::from(Span::styled(i18n::tr("Chargement…"), dim()))],
                 Some(PreviewData::Text { text, is_markdown: true, .. }) => {
@@ -1283,7 +1284,26 @@ impl App {
                         markdown::render_plain(text, useful_w)
                     }
                 }
-                Some(PreviewData::Text { text, is_markdown: false, .. }) => markdown::render_plain(text, useful_w),
+                Some(PreviewData::Text { text, is_markdown: false, .. }) => {
+                    let (mut lines, starts) = markdown::render_plain_indexed(text, useful_w);
+                    let source_count = text.lines().count();
+                    if let Some(target) = viewer.target_line {
+                        if target >= 1 && target <= source_count && target <= starts.len() {
+                            let start_idx = starts[target - 1];
+                            let end_idx = if target < starts.len() { starts[target] } else { lines.len() };
+                            let hl = Style::new().bg(Color::Indexed(237));
+                            for line in lines.iter_mut().take(end_idx).skip(start_idx) {
+                                let w = line.width();
+                                if w < useful_w {
+                                    line.spans.push(Span::raw(" ".repeat(useful_w - w)));
+                                }
+                                *line = std::mem::take(line).style(hl);
+                            }
+                        }
+                    }
+                    viewer.line_starts = starts;
+                    lines
+                }
                 Some(PreviewData::TooLarge { message, .. }) | Some(PreviewData::Binary { message }) => {
                     markdown::render_plain(message, useful_w)
                         .into_iter()
@@ -1299,6 +1319,27 @@ impl App {
             viewer.cache_version = viewer.content_version;
         }
         let max_scroll = viewer.cached_lines.len().saturating_sub(height);
+        if viewer.scroll_to_target && viewer.data.is_some() {
+            viewer.scroll_to_target = false;
+            match &viewer.data {
+                Some(PreviewData::Text { text, is_markdown: false, .. }) => {
+                    if let Some(target) = viewer.target_line {
+                        let source_count = text.lines().count();
+                        if target >= 1 && target <= source_count && target <= viewer.line_starts.len() {
+                            viewer.scroll = viewer.line_starts[target - 1].saturating_sub(3).min(max_scroll);
+                        } else if target > source_count {
+                            viewer.scroll = max_scroll;
+                        }
+                        viewer.at_bottom = false;
+                    }
+                }
+                Some(PreviewData::Text { is_markdown: true, .. }) => {
+                    viewer.scroll = 0;
+                    viewer.at_bottom = false;
+                }
+                _ => {}
+            }
+        }
         if viewer.at_bottom {
             viewer.scroll = max_scroll;
         } else if viewer.scroll > max_scroll {
@@ -2246,6 +2287,72 @@ impl App {
                     }
                 }
             }
+            Modal::Hints { pane, hints, typed } => {
+                let Some(&(_, pane_area)) = self.hit.panes.iter().find(|(id, _)| id == pane) else { return };
+                if pane_area.width == 0 || pane_area.height == 0 {
+                    return;
+                }
+                let offset = self.panes.get(pane).map(|p| p.display_offset() as i32).unwrap_or(0);
+                let prefix = typed.to_ascii_lowercase();
+                let vis_min = -offset;
+                let vis_max = pane_area.height as i32 - 1 - offset;
+                let max_col = pane_area.width as usize - 1;
+                let buf = f.buffer_mut();
+
+                // 1. Soulignement de tous les liens dont l'étiquette correspond au préfixe tapé.
+                for hint in hints {
+                    if !hint.label.starts_with(&prefix) {
+                        continue;
+                    }
+                    let line_from = hint.start.line.0.max(vis_min);
+                    let line_to = hint.end.line.0.min(vis_max);
+                    if line_from > line_to {
+                        continue;
+                    }
+                    for grid_line in line_from..=line_to {
+                        let c_start = if grid_line == hint.start.line.0 { hint.start.column.0 } else { 0 };
+                        let c_end = if grid_line == hint.end.line.0 { hint.end.column.0 } else { max_col };
+                        let y = pane_area.y + (grid_line + offset) as u16;
+                        for c in c_start..=c_end.min(max_col) {
+                            buf[(pane_area.x + c as u16, y)].modifier |= Modifier::UNDERLINED;
+                        }
+                    }
+                }
+
+                // 2. Étiquette noir gras sur jaune par-dessus les premières cellules de chaque lien.
+                let badge = Style::new().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD);
+                let mut glyph = String::with_capacity(4);
+                for hint in hints {
+                    if !hint.label.starts_with(&prefix) {
+                        continue;
+                    }
+                    let (mut row, mut col) = if hint.start.line.0 + offset >= 0 {
+                        ((hint.start.line.0 + offset) as u16, hint.start.column.0 as u16)
+                    } else if hint.end.line.0 + offset >= 0 {
+                        (0, 0)
+                    } else {
+                        continue;
+                    };
+                    for ch in hint.label.chars() {
+                        if col >= pane_area.width {
+                            col = 0;
+                            row += 1;
+                        }
+                        if row >= pane_area.height {
+                            break;
+                        }
+                        let x = pane_area.x + col;
+                        let y = pane_area.y + row;
+                        if buf[(x, y)].symbol().width() > 1 && col + 1 < pane_area.width {
+                            buf[(x + 1, y)].set_symbol(" ");
+                        }
+                        glyph.clear();
+                        glyph.push(ch);
+                        buf[(x, y)].set_symbol(&glyph).set_style(badge);
+                        col += 1;
+                    }
+                }
+            }
         }
     }
 }
@@ -3003,6 +3110,7 @@ fn help_lines() -> Vec<Line<'static>> {
         key(i18n::tr("Alt+Maj+F"), i18n::tr("fichiers du projet (arborescence)")),
         key(i18n::tr("Alt+Maj+B · Alt+Maj+R"), i18n::tr("barre latérale · actualiser git")),
         key(i18n::tr("Alt+Maj+H · Alt+Maj+Q"), i18n::tr("cette aide · quitter")),
+        key(i18n::tr("Alt+Maj+U"), i18n::tr("étiqueter les liens, chemins et commits")),
         Row::Blank,
         head(i18n::tr("Onglet d'agent")),
         key("e", i18n::tr("déplier ou replier la consigne")),
@@ -3766,7 +3874,14 @@ mod tests {
             pane: 1,
             x: 78,
             y: 23,
-            link: Some("https://example.com".into()),
+            link: Some(crate::links::Link {
+                kind: crate::links::LinkKind::Url,
+                start: 0,
+                end: 19,
+                text: "https://example.com".into(),
+                line: None,
+                col: None,
+            }),
             items: vec![
                 ContextEntry::Item { label: "Copier", action: ContextAction::Copy, enabled: false },
                 ContextEntry::Item { label: "Coller", action: ContextAction::Paste, enabled: true },
@@ -3786,7 +3901,6 @@ mod tests {
             assert!(r.y >= rect.y && r.bottom() <= rect.bottom());
         }
     }
-
 
     #[test]
     fn scroll_badge_and_search_bar_fit_all_widths_in_both_languages() {
@@ -3829,5 +3943,160 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn viewer_target_line_scrolls_highlights_wraps_reloads_and_reopens() {
+        use std::path::PathBuf;
+        use crate::app::ViewerState;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = crate::app::tests::test_app_with_projects();
+        app.sidebar_collapsed = true;
+        let long_line = "x".repeat(80);
+        let text = format!(
+            "ligne 1\n{long_line}\nligne 3\nligne 4\nligne 5\nligne 6 cible\nligne 7\nligne 8\nligne 9\nligne 10\nligne 11\nligne 12\nligne 13\nligne 14\nligne 15\nligne 16\nligne 17\nligne 18\n"
+        );
+        let make_viewer = |rel: &str, data: PreviewData, target: Option<usize>| ViewerState {
+            rel_path: rel.into(),
+            full_path: PathBuf::from(format!("/tmp/alpha/{rel}")),
+            data: Some(data),
+            parsed: None,
+            last_stamp: None,
+            deleted: false,
+            loading: false,
+            inflight: false,
+            scroll: 0,
+            at_bottom: false,
+            cache_width: 0,
+            cache_version: 0,
+            content_version: 1,
+            cached_lines: Vec::new(),
+            line_starts: Vec::new(),
+            target_line: target,
+            scroll_to_target: target.is_some(),
+        };
+
+        app.projects[0].viewer = Some(make_viewer(
+            "demo.rs",
+            PreviewData::Text {
+                text: text.clone(),
+                is_markdown: false,
+                stamp: files::FileStamp { mtime_ns: 0, size: text.len() as u64 },
+            },
+            Some(6),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let content_rect = app.hit.viewer_content.expect("zone d'aperçu attendue");
+        let v = app.projects[0].viewer.as_ref().unwrap();
+        assert!(!v.scroll_to_target, "le défilement cible ne s'applique qu'au premier rendu");
+        // La ligne 2 (80 caractères) est repliée, donc la ligne source 6 démarre après l'indice 5.
+        let target_display = v.line_starts[5];
+        assert!(target_display > 5, "la ligne longue doit avoir été repliée");
+        assert_eq!(v.scroll, target_display - 3, "la ligne visée doit être la 4e ligne visible");
+        let buf = terminal.backend().buffer();
+        let target_y = content_rect.y + 3;
+        assert_eq!(buf[(content_rect.x + 1, target_y)].bg, Color::Indexed(237));
+
+        // Rechargement automatique après défilement manuel : garde le défilement et le surlignage.
+        {
+            let v = app.projects[0].viewer.as_mut().unwrap();
+            v.scroll += 1;
+            v.content_version += 1;
+        }
+        let saved_scroll = app.projects[0].viewer.as_ref().unwrap().scroll;
+        terminal.draw(|f| app.render(f)).unwrap();
+        let v = app.projects[0].viewer.as_ref().unwrap();
+        assert_eq!(v.scroll, saved_scroll);
+        assert_eq!(v.cached_lines[target_display].style.bg, Some(Color::Indexed(237)));
+
+        // Ligne au-delà de la fin : défile tout en bas, sans surlignage.
+        {
+            let v = app.projects[0].viewer.as_mut().unwrap();
+            v.target_line = Some(999);
+            v.scroll_to_target = true;
+            v.content_version += 1;
+        }
+        terminal.draw(|f| app.render(f)).unwrap();
+        let v = app.projects[0].viewer.as_ref().unwrap();
+        let expected_bottom = v.cached_lines.len().saturating_sub(content_rect.height as usize);
+        assert_eq!(v.scroll, expected_bottom);
+        assert!(v.cached_lines.iter().all(|l| l.style.bg != Some(Color::Indexed(237))));
+
+        // Fichier Markdown : la ligne cible est ignorée (ouverture en haut, sans surlignage).
+        let md_text = "# Titre\n\nligne 1\n\nligne 2\n\nligne 3\n\nligne 4\n\nligne 5\n\nligne 6\n".to_string();
+        let mut md_viewer = make_viewer(
+            "notes.md",
+            PreviewData::Text {
+                text: md_text.clone(),
+                is_markdown: true,
+                stamp: files::FileStamp { mtime_ns: 0, size: md_text.len() as u64 },
+            },
+            Some(6),
+        );
+        md_viewer.parsed = Some(markdown::parse(&md_text));
+        app.projects[0].viewer = Some(md_viewer);
+        terminal.draw(|f| app.render(f)).unwrap();
+        let v = app.projects[0].viewer.as_ref().unwrap();
+        assert_eq!(v.scroll, 0);
+        assert!(v.cached_lines.iter().all(|l| l.style.bg != Some(Color::Indexed(237))));
+    }
+
+    #[test]
+    fn hints_modal_draws_badges_underlines_and_filters_by_prefix() {
+        use alacritty_terminal::index::{Column, Line as GridLine, Point};
+        use crate::app::Hint;
+        use crate::layout::Node;
+        use crate::links::{Link, LinkKind};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = crate::app::tests::test_app_with_projects();
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(1), active: 1, zoomed: false, done: false, name: None });
+        app.projects[0].active_tab = 0;
+        let hints = vec![
+            Hint {
+                label: "as".into(),
+                link: Link { kind: LinkKind::Path, start: 2, end: 12, text: "src/app.rs".into(), line: None, col: None },
+                start: Point::new(GridLine(0), Column(2)),
+                end: Point::new(GridLine(0), Column(11)),
+            },
+            Hint {
+                label: "df".into(),
+                link: Link { kind: LinkKind::Commit, start: 0, end: 7, text: "5a3f9c2".into(), line: None, col: None },
+                start: Point::new(GridLine(1), Column(0)),
+                end: Point::new(GridLine(1), Column(6)),
+            },
+        ];
+        app.modal = Modal::Hints { pane: 1, hints, typed: String::new() };
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let pane_area = app.hit.panes.iter().find(|(id, _)| *id == 1).map(|(_, r)| *r).expect("panneau attendu");
+        let buf = terminal.backend().buffer();
+        let c0 = &buf[(pane_area.x + 2, pane_area.y)];
+        let c1 = &buf[(pane_area.x + 3, pane_area.y)];
+        assert_eq!(c0.symbol(), "a");
+        assert_eq!((c0.fg, c0.bg), (Color::Black, Color::Yellow));
+        assert!(c0.modifier.contains(Modifier::BOLD));
+        assert_eq!(c1.symbol(), "s");
+        assert_eq!((c1.fg, c1.bg), (Color::Black, Color::Yellow));
+        assert!(buf[(pane_area.x + 6, pane_area.y)].modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(buf[(pane_area.x, pane_area.y + 1)].symbol(), "d");
+        assert_eq!(buf[(pane_area.x, pane_area.y + 1)].bg, Color::Yellow);
+
+        // Après saisie du préfixe « a », seule l'étiquette « as » reste affichée.
+        if let Modal::Hints { typed, .. } = &mut app.modal {
+            typed.push('a');
+        }
+        terminal.draw(|f| app.render(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(pane_area.x + 2, pane_area.y)].symbol(), "a");
+        assert_eq!(buf[(pane_area.x + 2, pane_area.y)].bg, Color::Yellow);
+        assert_ne!(buf[(pane_area.x, pane_area.y + 1)].bg, Color::Yellow);
+        assert!(!buf[(pane_area.x + 3, pane_area.y + 1)].modifier.contains(Modifier::UNDERLINED));
     }
 }

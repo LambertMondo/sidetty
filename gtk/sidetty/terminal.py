@@ -6,11 +6,12 @@ import shlex
 import signal
 import time
 
-from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango, Vte
+from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango, PangoCairo, Vte
 
 from . import session as session_mod
 from .command_watch import CommandWatch
 from .i18n import tr, tr_n
+from .links import COMMIT_REGEX, PATH_REGEX, URL_REGEX, Link, extract_visible_links, find_links
 from .logo import LogoArea
 from .terminal_logic import (
     PCRE2_CASELESS,
@@ -23,7 +24,6 @@ from .terminal_logic import (
 )
 
 BUSY_WINDOW = 1.5  # secondes : un programme qui vient d'écrire est « au travail »
-URL_REGEX = r"""\b(?:https?|ftp|file)://[^\s<>"'`]*[^\s<>"'`.,;:!?)\]}]"""
 
 def _rgba(spec):
     color = Gdk.RGBA()
@@ -68,12 +68,22 @@ class Terminal(Vte.Terminal):
         self.set_font_scale(zoom)
         self.apply_theme(colors)
 
-        try:
-            regex = Vte.Regex.new_for_match(URL_REGEX, -1, PCRE2_UTF | PCRE2_UCP | PCRE2_MULTILINE | PCRE2_CASELESS)
-            tag = self.match_add_regex(regex, 0)
-            self.match_set_cursor_name(tag, "pointer")
-        except GLib.Error:
-            pass
+        self._url_tag = None
+        self._path_tag = None
+        self._commit_tag = None
+        base_flags = PCRE2_UTF | PCRE2_UCP | PCRE2_MULTILINE
+        for attr, pattern, flags in (
+            ("_url_tag", URL_REGEX, base_flags | PCRE2_CASELESS),
+            ("_path_tag", PATH_REGEX, base_flags),
+            ("_commit_tag", COMMIT_REGEX, base_flags),
+        ):
+            try:
+                regex = Vte.Regex.new_for_match(pattern, -1, flags)
+                tag = self.match_add_regex(regex, 0)
+                self.match_set_cursor_name(tag, "pointer")
+                setattr(self, attr, tag)
+            except GLib.Error:
+                pass
 
         self.connect("child-exited", self._on_child_exited)
         self.connect("bell", lambda *_: self.emit("attention"))
@@ -102,7 +112,7 @@ class Terminal(Vte.Terminal):
             ("copy", lambda *_: self.copy_clipboard_format(Vte.Format.TEXT)),
             ("paste", lambda *_: self.paste_clipboard()),
             ("select-all", lambda *_: self.select_all()),
-            ("open-link", lambda *_: self._open_uri(self._menu_link)),
+            ("open-link", lambda *_: self._open_link(self._menu_link)),
             ("copy-link", self._copy_link),
         ):
             action = Gio.SimpleAction.new(name, None)
@@ -254,11 +264,34 @@ class Terminal(Vte.Terminal):
     def _link_at(self, x, y):
         link = self.check_hyperlink_at(x, y)
         if link:
-            return link
+            return Link("url", 0, len(link), link)
         match = self.check_match_at(x, y)
+        tag = None
         if isinstance(match, tuple):
+            tag = match[1] if len(match) > 1 else None
             match = match[0]
-        return match or None
+        if not match:
+            return None
+        if tag is not None and tag == self._url_tag:
+            return Link("url", 0, len(match), match)
+        found = find_links(match)
+        return found[0] if found else None
+
+    def visible_links(self):
+        """Renvoie `[(Link, [(ligne_vis, col, largeur), ...])]` sur la zone visible."""
+        row_count = int(self.get_row_count())
+        col_count = int(self.get_column_count())
+        if row_count <= 0 or col_count <= 0:
+            return []
+        adj = self.get_vadjustment()
+        first_row = int(adj.get_value()) if adj is not None else 0
+        rows = []
+        for vis_row in range(row_count):
+            row = first_row + vis_row
+            res = self.get_text_range_format(Vte.Format.TEXT, row, 0, row, col_count - 1)
+            text = res[0] if isinstance(res, tuple) else res
+            rows.append((vis_row, text or ""))
+        return extract_visible_links(rows, col_count)
 
     def _on_pressed(self, gesture, _n_press, x, y):
         button = gesture.get_current_button()
@@ -267,7 +300,7 @@ class Terminal(Vte.Terminal):
             link = self._link_at(x, y)
             if link:
                 gesture.set_state(Gtk.EventSequenceState.CLAIMED)
-                self._open_uri(link)
+                self._open_link(link)
                 return
         if button == 3:
             gesture.set_state(Gtk.EventSequenceState.CLAIMED)
@@ -275,6 +308,15 @@ class Terminal(Vte.Terminal):
             self._show_menu(x, y)
             return
         gesture.set_state(Gtk.EventSequenceState.DENIED)
+
+    def _open_link(self, link):
+        if link is None:
+            return
+        root = self.get_root()
+        if root is not None and hasattr(root, "open_link"):
+            root.open_link(link, cwd=self.current_dir())
+        elif link.kind == "url":
+            self._open_uri(link.text)
 
     def _open_uri(self, uri):
         if not uri:
@@ -286,7 +328,7 @@ class Terminal(Vte.Terminal):
     def _copy_link(self, *_args):
         if not self._menu_link:
             return
-        self.get_clipboard().set(self._menu_link)
+        self.get_clipboard().set(self._menu_link.copy_text())
         root = self.get_root()
         if root is not None and hasattr(root, "toast"):
             root.toast(tr("Lien copié"))
@@ -348,6 +390,88 @@ class Terminal(Vte.Terminal):
         return True
 
 
+class HintsOverlay(Gtk.DrawingArea):
+    """Surimpression des étiquettes clavier (Alt+Maj+U) sur un panneau terminal."""
+
+    __gtype_name__ = "SidettyHintsOverlay"
+
+    def __init__(self, terminal):
+        super().__init__(hexpand=True, vexpand=True, visible=False)
+        self.terminal = terminal
+        self.set_can_target(False)
+        self._items = []  # [(label, link, [(vis_row, col, width), ...])]
+        self._typed = ""
+        self._fg = (0.91, 0.90, 0.89)
+        self.set_draw_func(self._draw)
+
+    def show_hints(self, items, fg_spec=None):
+        self._items = items
+        self._typed = ""
+        if fg_spec:
+            rgba = _rgba(fg_spec)
+            self._fg = (rgba.red, rgba.green, rgba.blue)
+        self.set_visible(True)
+        self.queue_draw()
+
+    def update_typed(self, typed):
+        self._typed = typed
+        self.queue_draw()
+
+    def clear(self):
+        self._items = []
+        self._typed = ""
+        self.set_visible(False)
+
+    def _draw(self, _area, cr, _width, _height):
+        if not self._items:
+            return
+        term = self.terminal
+        cw = float(term.get_char_width())
+        ch = float(term.get_char_height())
+        if cw <= 0 or ch <= 0:
+            return
+        ok, rect = term.compute_bounds(self)
+        ox = rect.get_x() if ok else 0.0
+        oy = rect.get_y() if ok else 0.0
+
+        font = term.get_font()
+        font_desc = font.copy() if font is not None else Pango.FontDescription.from_string("monospace 11")
+        scale = float(term.get_font_scale() or 1.0)
+        size = font_desc.get_size()
+        if size > 0 and scale != 1.0:
+            font_desc.set_size(int(round(size * scale)))
+        font_desc.set_weight(Pango.Weight.BOLD)
+
+        prefix = self._typed.lower()
+        fg_r, fg_g, fg_b = self._fg
+        for label, _link, segments in self._items:
+            if not label.startswith(prefix) or not segments:
+                continue
+            # Soulignement du lien.
+            cr.set_source_rgba(fg_r, fg_g, fg_b, 0.9)
+            cr.set_line_width(1.25)
+            for vis_row, col_start, col_len in segments:
+                ux = ox + col_start * cw
+                uy = oy + (vis_row + 1) * ch - 1.5
+                cr.move_to(ux, uy)
+                cr.line_to(ux + col_len * cw, uy)
+                cr.stroke()
+            # Étiquette noir gras sur jaune sur les premières cellules du lien.
+            start_row, start_col, _ = segments[0]
+            bx = ox + start_col * cw
+            by = oy + start_row * ch
+            bw = len(label) * cw
+            cr.set_source_rgb(0.96, 0.76, 0.07)
+            cr.rectangle(bx, by, bw, ch)
+            cr.fill()
+            layout = PangoCairo.create_layout(cr)
+            layout.set_font_description(font_desc)
+            layout.set_text(label, -1)
+            cr.set_source_rgb(0.0, 0.0, 0.0)
+            cr.move_to(bx, by)
+            PangoCairo.show_layout(cr, layout)
+
+
 class Pane(Gtk.Overlay):
     """Conteneur d'un terminal : barre de défilement en surimpression, et le logo
     en fond tant que le shell est au repos et qu'il reste de la place."""
@@ -364,6 +488,8 @@ class Pane(Gtk.Overlay):
         self.logo = LogoArea(size=56, faded=True)
         self.logo.set_visible(False)
         self.add_overlay(self.logo)
+        self.hints_overlay = HintsOverlay(terminal)
+        self.add_overlay(self.hints_overlay)
         self._logo_pending = False
         terminal.connect("contents-changed", lambda *_: self._queue_logo())
         terminal.connect("map", lambda *_: self._queue_logo(delay=400))

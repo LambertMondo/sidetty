@@ -106,6 +106,7 @@ def install_markdown_tags(buf: Gtk.TextBuffer) -> None:
         "quote-text": {},
         "check-done": {},
         "rule-line": {"size-points": 2, "pixels-above-lines": 6, "pixels-below-lines": 6},
+        "target-line": {},
         "error": {},
     }
     for name, props in specs.items():
@@ -128,6 +129,7 @@ def apply_markdown_theme(buf: Gtk.TextBuffer, dark: bool) -> None:
         inline_bg = "rgba(255,255,255,0.10)"
         block_bg = "rgba(255,255,255,0.06)"
         rule_bg = "rgba(255,255,255,0.22)"
+        target_bg = "rgba(98,160,234,0.20)"
         green = "#57e389"
         red = "#f66151"
     else:
@@ -138,6 +140,7 @@ def apply_markdown_theme(buf: Gtk.TextBuffer, dark: bool) -> None:
         inline_bg = "rgba(0,0,0,0.07)"
         block_bg = "rgba(0,0,0,0.05)"
         rule_bg = "rgba(0,0,0,0.20)"
+        target_bg = "rgba(28,113,216,0.12)"
         green = "#26a269"
         red = "#c01c28"
 
@@ -153,6 +156,7 @@ def apply_markdown_theme(buf: Gtk.TextBuffer, dark: bool) -> None:
         "inline-code": {"foreground": code_fg, "background": inline_bg},
         "code-block": {"paragraph-background": block_bg},
         "rule-line": {"paragraph-background": rule_bg},
+        "target-line": {"paragraph-background": target_bg},
         "check-done": {"foreground": green},
         "error": {"foreground": red},
     }
@@ -475,6 +479,8 @@ class PreviewPanel(Gtk.Box):
         self._token = None
         self._is_markdown = False
         self._last_blocks: list[dict] | None = None
+        self._target_line: int | None = None
+        self._scroll_to_target = False
 
         self.set_size_request(240, -1)
         self.add_css_class("preview-panel")
@@ -541,6 +547,8 @@ class PreviewPanel(Gtk.Box):
     def set_project(self, project) -> None:
         self._save_scroll()
         self.project = project
+        self._target_line = None
+        self._scroll_to_target = False
         if project is None or not project.viewer_path:
             self._rel_path = None
             self._full_path = None
@@ -551,19 +559,29 @@ class PreviewPanel(Gtk.Box):
             return
         self._open_internal(project.viewer_path, restore_scroll=project.viewer_scroll)
 
-    def open_file(self, rel_path: str) -> None:
+    def open_file(self, rel_path: str, line: int | None = None) -> None:
         if self.project is None:
             return
+        target = line if (line is not None and line > 0) else None
         same = self.project.viewer_path == rel_path and self.get_visible()
         if same:
-            scroll = self.scroller.get_vadjustment().get_value()
+            if target is not None:
+                self._target_line = target
+                self._scroll_to_target = True
+                scroll: float | None = None
+            else:
+                self._target_line = None
+                self._scroll_to_target = False
+                scroll = self.scroller.get_vadjustment().get_value()
         else:
             self.project.viewer_path = rel_path
             self.project.viewer_scroll = 0.0
+            self._target_line = target
+            self._scroll_to_target = target is not None
             scroll = 0.0
         self._open_internal(rel_path, restore_scroll=scroll)
 
-    def _open_internal(self, rel_path: str, restore_scroll: float = 0.0) -> None:
+    def _open_internal(self, rel_path: str, restore_scroll: float | None = 0.0) -> None:
         if self.project is None:
             return
         was_visible = self.get_visible()
@@ -587,6 +605,8 @@ class PreviewPanel(Gtk.Box):
         self._stamp = None
         self._deleted = False
         self._token = None
+        self._target_line = None
+        self._scroll_to_target = False
         self.set_visible(False)
         self.window.on_preview_closed()
 
@@ -654,7 +674,20 @@ class PreviewPanel(Gtk.Box):
             self._deleted = False
             self.deleted_label.set_visible(False)
             self._render_data(data, blocks)
-            if keep_bottom:
+            if self._scroll_to_target:
+                self._scroll_to_target = False
+                target = self._target_line
+                if data.kind == "text" and not data.is_markdown and target is not None:
+                    line_count = len(data.text.splitlines())
+                    if 1 <= target <= line_count:
+                        GLib.idle_add(self._scroll_to_line, target)
+                    else:
+                        GLib.idle_add(self._scroll_to_bottom)
+                elif preserve_scroll is not None:
+                    GLib.idle_add(self._restore_scroll_pos, preserve_scroll)
+                else:
+                    GLib.idle_add(self._restore_scroll_pos, 0.0)
+            elif keep_bottom:
                 GLib.idle_add(self._scroll_to_bottom)
             elif preserve_scroll is not None:
                 GLib.idle_add(self._restore_scroll_pos, preserve_scroll)
@@ -672,6 +705,16 @@ class PreviewPanel(Gtk.Box):
                 self._last_blocks = None
                 self.view.set_monospace(True)
                 self.buffer.set_text(data.text.replace("\t", "    "))
+                target = self._target_line
+                if target is not None and 1 <= target <= len(data.text.splitlines()):
+                    ok, start_it = self.buffer.get_iter_at_line(target - 1)
+                    if ok:
+                        end_it = start_it.copy()
+                        if not end_it.ends_line():
+                            end_it.forward_to_line_end()
+                        if not end_it.is_end():
+                            end_it.forward_char()
+                        self.buffer.apply_tag_by_name("target-line", start_it, end_it)
         elif data.kind in ("too_large", "binary"):
             self._last_blocks = None
             self.view.set_monospace(False)
@@ -682,6 +725,12 @@ class PreviewPanel(Gtk.Box):
             self.view.set_monospace(False)
             self.buffer.set_text(data.message)
             self.buffer.apply_tag_by_name("error", self.buffer.get_start_iter(), self.buffer.get_end_iter())
+
+    def _scroll_to_line(self, line_num: int) -> bool:
+        ok, it = self.buffer.get_iter_at_line(line_num - 1)
+        if ok:
+            self.view.scroll_to_iter(it, 0.0, True, 0.0, 0.15)
+        return False
 
     def _scroll_to_bottom(self) -> bool:
         adj = self.scroller.get_vadjustment()
