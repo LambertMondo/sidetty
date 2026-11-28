@@ -1718,9 +1718,14 @@ impl App {
                     }
                     // Met à jour les métadonnées des onglets d'agent ouverts.
                     for tab in &mut p.tabs {
-                        if let Tab::Agent { key, agent, .. } = tab {
+                        if let Tab::Agent { key, agent, entries, .. } = tab {
                             if let Some(fresh) = p.agents.iter().find(|a| &a.key == key) {
                                 if agent != fresh {
+                                    // L'état final peut arriver après la ligne de fin (processus vu
+                                    // mort avant que le lanceur n'écrive son état) : on la corrige.
+                                    if agent.state != fresh.state {
+                                        agents::refresh_end_entry(entries, fresh, now);
+                                    }
                                     *agent = fresh.clone();
                                     changed = true;
                                 }

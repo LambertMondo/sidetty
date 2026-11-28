@@ -369,6 +369,22 @@ def end_line(agent: Agent, now: int) -> LogEntry | None:
     return LogEntry("end", text)
 
 
+def refresh_end_entry(entries: list[LogEntry], agent: Agent, now: int) -> bool:
+    """Remplace le texte de la dernière ligne de fin quand l'état final de l'agent arrive après
+    elle (processus vu mort avant que le lanceur n'écrive `succeeded` ou `cancelled`).
+    Renvoie vrai si une ligne a changé."""
+    fresh = end_line(agent, now)
+    if fresh is None:
+        return False
+    for entry in reversed(entries):
+        if entry.kind == "end":
+            if entry.text == fresh.text:
+                return False
+            entry.text = fresh.text
+            return True
+    return False
+
+
 # ------------------------------------------------------------------ #
 # Source A — sous-agents de Claude Code (§3)
 # ------------------------------------------------------------------ #

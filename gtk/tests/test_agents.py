@@ -227,6 +227,21 @@ class AgentsModelTest(unittest.TestCase):
             at_exp = (FIXTURES_ROOT / "conversations" / "expected" / "agy-transcript.txt").read_text(encoding="utf-8").splitlines()
             self.assertEqual(_serialize_entries(at_entries), at_exp)
 
+    def test_refresh_end_entry_follows_a_late_final_state(self):
+        agent = _make_test_agent("generic", Path("/tmp/inexistant.log"))
+        agent.state = "interrupted"
+        entries = [agents.LogEntry("plain", "ligne"), agents.end_line(agent, 0)]
+        self.assertEqual(entries[1].text, "? Interrompu")
+        agent.state = "cancelled"
+        self.assertTrue(agents.refresh_end_entry(entries, agent, 0))
+        self.assertEqual(entries[1].text, "■ Arrêté par l'utilisateur")
+        self.assertEqual(entries[0].text, "ligne")
+        self.assertFalse(agents.refresh_end_entry(entries, agent, 0))
+        agent.state = "running"
+        self.assertFalse(agents.refresh_end_entry(entries, agent, 0))
+        agent.state = "succeeded"
+        self.assertFalse(agents.refresh_end_entry([agents.LogEntry("plain", "x")], agent, 0))
+
     def test_incremental_tailer_and_partial_line(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "agent.jsonl"

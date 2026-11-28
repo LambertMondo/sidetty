@@ -529,6 +529,20 @@ pub fn end_line(agent: &Agent, now: i64) -> Option<LogEntry> {
     Some(LogEntry { kind: EntryKind::End, text })
 }
 
+/// Remplace le texte de la dernière ligne de fin quand l'état final de l'agent arrive après
+/// elle (processus vu mort avant que le lanceur n'écrive `succeeded` ou `cancelled`).
+/// Renvoie vrai si une ligne a changé.
+pub fn refresh_end_entry(entries: &mut [LogEntry], agent: &Agent, now: i64) -> bool {
+    let Some(fresh) = end_line(agent, now) else { return false };
+    match entries.iter_mut().rev().find(|e| e.kind == EntryKind::End) {
+        Some(entry) if entry.text != fresh.text => {
+            entry.text = fresh.text;
+            true
+        }
+        _ => false,
+    }
+}
+
 // ------------------------------------------------------------------ //
 // Source A — sous-agents de Claude Code (§3)
 // ------------------------------------------------------------------ //
@@ -2162,6 +2176,27 @@ mod tests {
             pid: None,
             pid_start: None,
         }
+    }
+
+    #[test]
+    fn refresh_end_entry_follows_a_late_final_state() {
+        i18n::with_lang(i18n::Lang::Fr, || {
+            let tmp = TempDir::new("endfix");
+            let mut agent = make_test_agent(AgentSource::Generic, tmp.0.join("output.log"), Vec::new());
+            agent.state = AgentState::Interrupted;
+            let mut entries = vec![LogEntry { kind: EntryKind::Plain, text: "ligne".into() }, end_line(&agent, 0).unwrap()];
+            assert_eq!(entries[1].text, "? Interrompu");
+            agent.state = AgentState::Cancelled;
+            assert!(refresh_end_entry(&mut entries, &agent, 0));
+            assert_eq!(entries[1].text, "■ Arrêté par l'utilisateur");
+            assert_eq!(entries[0].text, "ligne");
+            assert!(!refresh_end_entry(&mut entries, &agent, 0));
+            agent.state = AgentState::Running;
+            assert!(!refresh_end_entry(&mut entries, &agent, 0));
+            let mut no_end = vec![LogEntry { kind: EntryKind::Plain, text: "x".into() }];
+            agent.state = AgentState::Succeeded;
+            assert!(!refresh_end_entry(&mut no_end, &agent, 0));
+        });
     }
 
     #[test]

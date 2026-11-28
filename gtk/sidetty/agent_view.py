@@ -181,6 +181,8 @@ class AgentView(Gtk.Box):
         self.agent = agent
         self._refresh_header()
         if prev_state != agent.state and any(e.kind == "end" for e in self._entries):
+            # L'état final peut arriver après la ligne de fin : on la corrige avant de redessiner.
+            agent_mod.refresh_end_entry(self._entries, agent, int(time.time()))
             self._rebuild_buffer()
         if not agent.is_active and not self._end_appended:
             self._poll_once()
