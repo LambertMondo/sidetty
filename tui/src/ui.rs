@@ -1719,6 +1719,71 @@ pub fn render_setup(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &mut
     Some(card)
 }
 
+/// Découpe un choix (case ou bouton radio) sur plusieurs lignes à la largeur `width`,
+/// en alignant les lignes de continuation sous le texte (après `prefix`).
+fn wrap_setup_choice(prefix: &str, label: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let prefix_w = prefix.width();
+    if width <= prefix_w {
+        let row = fit(&format!("{prefix}{label}"), width);
+        let pad = " ".repeat(width.saturating_sub(row.width()));
+        return vec![format!("{row}{pad}")];
+    }
+    let text_w = width - prefix_w;
+    let wrapped = markdown::wrap_runs(&[(label.to_string(), Style::new())], text_w);
+    if wrapped.is_empty() {
+        return vec![format!("{prefix}{}", " ".repeat(width.saturating_sub(prefix_w)))];
+    }
+    let indent = " ".repeat(prefix_w);
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let text: String = line.spans.into_iter().map(|s| s.content.into_owned()).collect();
+            let head = if i == 0 { prefix } else { indent.as_str() };
+            let raw = format!("{head}{text}");
+            let pad = " ".repeat(width.saturating_sub(raw.width()));
+            format!("{raw}{pad}")
+        })
+        .collect()
+}
+
+/// Dessine un choix potentiellement sur plusieurs lignes, inscrit toute sa hauteur dans
+/// `hit.setup_items` et renvoie le nombre de lignes consommées.
+#[allow(clippy::too_many_arguments)]
+fn render_setup_choice(
+    f: &mut Frame,
+    x: u16,
+    y: u16,
+    width: u16,
+    max_rows: u16,
+    prefix: &str,
+    label: &str,
+    style: Style,
+    idx: usize,
+    hit: &mut HitMap,
+) -> u16 {
+    if max_rows == 0 || width == 0 {
+        return 0;
+    }
+    let lines = wrap_setup_choice(prefix, label, width as usize);
+    let drawn = (lines.len().min(max_rows as usize)) as u16;
+    if drawn == 0 {
+        return 0;
+    }
+    let styled: Vec<Line<'static>> = lines
+        .into_iter()
+        .take(drawn as usize)
+        .map(|row| Line::from(Span::styled(row, style)))
+        .collect();
+    let rect = Rect::new(x, y, width, drawn);
+    f.render_widget(Paragraph::new(styled), rect);
+    hit.setup_items.push((idx, rect));
+    drawn
+}
+
 fn render_setup_language(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut HitMap) {
     let w = area.width as usize;
     let mut y = area.y;
@@ -1749,24 +1814,18 @@ fn render_setup_language(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mu
     let sys_label = i18n::trf("Langue du système (actuellement : {lang})", &[("lang", sys_name)]);
     let options: [&str; 3] = ["English", "Français", &sys_label];
     for (idx, label) in options.iter().enumerate() {
-        if y >= bottom {
+        let avail = bottom.saturating_sub(y);
+        if avail == 0 {
             break;
         }
         let selected = idx == setup.language_idx;
-        let mark = if selected { "(●) " } else { "( ) " };
-        let row_text = fit(&format!(" {mark}{label}"), w);
+        let prefix = if selected { " (●) " } else { " ( ) " };
         let style = if selected {
             Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else {
             Style::new()
         };
-        let pad_right = " ".repeat(w.saturating_sub(row_text.width()));
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(format!("{row_text}{pad_right}"), style))),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        hit.setup_items.push((idx, Rect::new(area.x, y, area.width, 1)));
-        y += 1;
+        y += render_setup_choice(f, area.x, y, area.width, avail, prefix, label, style, idx, hit);
     }
 }
 
@@ -1801,33 +1860,57 @@ fn render_setup_theme(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &m
     let list_h = remaining.saturating_sub(sample_h + gap_h) as usize;
     let total = setup.themes.len();
     if list_h > 0 && total > 0 {
-        if setup.theme_idx < setup.theme_scroll {
-            setup.theme_scroll = setup.theme_idx;
-        } else if setup.theme_idx >= setup.theme_scroll + list_h {
-            setup.theme_scroll = (setup.theme_idx + 1).saturating_sub(list_h);
-        }
-        setup.theme_scroll = setup.theme_scroll.min(total.saturating_sub(list_h));
-
-        for (offset_row, idx) in (setup.theme_scroll..total).take(list_h).enumerate() {
-            let row_y = y + offset_row as u16;
-            let selected = idx == setup.theme_idx;
-            let mark = if selected { "(●) " } else { "( ) " };
-            let label = match &setup.themes[idx].name {
+        let theme_label = |idx: usize| -> &str {
+            match &setup.themes[idx].name {
                 Some(name) => name.as_str(),
                 None => i18n::tr("Système (couleurs du terminal hôte)"),
-            };
-            let row_text = fit(&format!(" {mark}{label}"), w);
-            let pad_right = " ".repeat(w.saturating_sub(row_text.width()));
+            }
+        };
+        let heights: Vec<usize> = (0..total)
+            .map(|i| wrap_setup_choice(" ( ) ", theme_label(i), w).len().max(1))
+            .collect();
+
+        if setup.theme_idx < setup.theme_scroll {
+            setup.theme_scroll = setup.theme_idx;
+        } else {
+            while setup.theme_scroll < setup.theme_idx {
+                let needed: usize = heights[setup.theme_scroll..=setup.theme_idx].iter().sum();
+                if needed <= list_h {
+                    break;
+                }
+                setup.theme_scroll += 1;
+            }
+        }
+        if setup.theme_scroll >= total {
+            setup.theme_scroll = total - 1;
+        }
+
+        let mut used_rows = 0usize;
+        for idx in setup.theme_scroll..total {
+            if used_rows >= list_h {
+                break;
+            }
+            let avail = (list_h - used_rows) as u16;
+            let selected = idx == setup.theme_idx;
+            let prefix = if selected { " (●) " } else { " ( ) " };
             let style = if selected {
                 Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
             } else {
                 Style::new()
             };
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(format!("{row_text}{pad_right}"), style))),
-                Rect::new(area.x, row_y, area.width, 1),
+            let drawn = render_setup_choice(
+                f,
+                area.x,
+                y + used_rows as u16,
+                area.width,
+                avail,
+                prefix,
+                theme_label(idx),
+                style,
+                idx,
+                hit,
             );
-            hit.setup_items.push((idx, Rect::new(area.x, row_y, area.width, 1)));
+            used_rows += drawn as usize;
         }
         y += list_h as u16;
     }
@@ -1869,21 +1952,15 @@ fn render_setup_agents(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut 
     }
 
     if y < bottom {
-        let mark = if setup.agents_enabled { "[✓] " } else { "[ ] " };
+        let prefix = if setup.agents_enabled { " [✓] " } else { " [ ] " };
         let label = i18n::tr("Afficher les agents qui travaillent pour tes projets (carré Agents)");
-        let row_text = fit(&format!(" {mark}{label}"), w);
-        let pad_right = " ".repeat(w.saturating_sub(row_text.width()));
         let style = if setup.agents_sel == 0 {
             Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
         } else {
             Style::new()
         };
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(format!("{row_text}{pad_right}"), style))),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        hit.setup_items.push((0, Rect::new(area.x, y, area.width, 1)));
-        y += 1;
+        let avail = bottom.saturating_sub(y);
+        y += render_setup_choice(f, area.x, y, area.width, avail, prefix, label, style, 0, hit);
     }
 
     let desc = i18n::tr("Un carré apparaît dans la barre latérale dès qu'un agent tourne en arrière-plan, pour suivre son journal en direct.");
@@ -1935,19 +2012,19 @@ fn render_setup_agents(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut 
     }
 
     for (k, item) in setup.instruction_items.iter().enumerate() {
-        if y >= bottom {
+        let avail = bottom.saturating_sub(y);
+        if avail == 0 {
             break;
         }
         let item_idx = k + 1;
-        let mark = if item.checked { "[✓] " } else { "[ ] " };
+        let prefix = if item.checked { " [✓] " } else { " [ ] " };
         let shown = util::shorten_home(&item.path);
         let suffix = if item.already_added {
             format!(" {}", i18n::tr("(déjà ajouté)"))
         } else {
             String::new()
         };
-        let row_text = fit(&format!(" {mark}{} — {shown}{suffix}", item.label), w);
-        let pad_right = " ".repeat(w.saturating_sub(row_text.width()));
+        let label = format!("{} — {shown}{suffix}", item.label);
         let selected = setup.agents_sel == item_idx;
         let style = match (selected, item.already_added) {
             (true, true) => dim().add_modifier(Modifier::REVERSED),
@@ -1955,12 +2032,7 @@ fn render_setup_agents(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut 
             (false, true) => dim(),
             (false, false) => Style::new(),
         };
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(format!("{row_text}{pad_right}"), style))),
-            Rect::new(area.x, y, area.width, 1),
-        );
-        hit.setup_items.push((item_idx, Rect::new(area.x, y, area.width, 1)));
-        y += 1;
+        y += render_setup_choice(f, area.x, y, area.width, avail, prefix, &label, style, item_idx, hit);
     }
 }
 
@@ -2045,7 +2117,9 @@ fn render_setup_footer(f: &mut Frame, area: Rect, step: Step, hit: &mut HitMap) 
         Style::new().fg(Color::Reset).bg(Color::Indexed(236))
     };
     buf.set_stringn(area.x, area.y, &back_text, back_w as usize, back_style);
-    hit.setup_actions.push((SetupAction::Back, Rect::new(area.x, area.y, back_w, 1)));
+    if step != Step::Language {
+        hit.setup_actions.push((SetupAction::Back, Rect::new(area.x, area.y, back_w, 1)));
+    }
 
     let skip_w = (skip_text.width() as u16).min(area.width.saturating_sub(back_w + 1));
     if skip_w > 0 {
@@ -2589,7 +2663,18 @@ mod tests {
                                 for (_, r) in &hit.setup_items {
                                     assert!(r.x >= card.x && r.y >= card.y && r.right() <= card.right() && r.bottom() <= card.bottom());
                                 }
-                                assert_eq!(hit.setup_actions.len(), 3, "{lang:?} {w}×{h} {step:?} doit avoir 3 boutons");
+                                let expected_actions = if step == Step::Language { 2 } else { 3 };
+                                assert_eq!(
+                                    hit.setup_actions.len(),
+                                    expected_actions,
+                                    "{lang:?} {w}×{h} {step:?} doit avoir {expected_actions} boutons cliquables"
+                                );
+                                if step == Step::Language {
+                                    assert!(
+                                        !hit.setup_actions.iter().any(|(a, _)| *a == SetupAction::Back),
+                                        "l'action Retour ne doit pas être cliquable à l'étape 1"
+                                    );
+                                }
                                 for (_, r) in &hit.setup_actions {
                                     assert!(r.x >= card.x && r.y >= card.y && r.right() <= card.right() && r.bottom() <= card.bottom());
                                 }
@@ -2608,5 +2693,69 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn setup_choice_wraps_long_labels_and_keeps_full_hit_rect() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        i18n::with_lang(i18n::Lang::Fr, || {
+            let mut state = SetupState::new(
+                true,
+                None,
+                i18n::Lang::Fr,
+                i18n::Lang::Fr,
+                None,
+                true,
+                crate::themes::all(),
+                Vec::new(),
+            );
+            state.step = Step::Agents;
+            let mut hit = HitMap::default();
+            let backend = TestBackend::new(120, 40);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let now = state.opened_at + setup::LOGO_ANIM_DURATION;
+            terminal
+                .draw(|f| {
+                    render_setup(f, f.area(), &mut state, &mut hit, now);
+                })
+                .unwrap();
+
+            let (idx, rect) = hit.setup_items[0];
+            assert_eq!(idx, 0);
+            assert!(rect.height >= 2, "le libellé long de la case Agents doit revenir à la ligne (height={})", rect.height);
+
+            // Aucun « … » dans le libellé de la case, et ligne de continuation alignée sous le texte (5 espaces).
+            let buf = terminal.backend().buffer();
+            let mut rendered_rows = Vec::new();
+            for row_y in rect.y..rect.bottom() {
+                let s: String = (rect.x..rect.right()).map(|x| buf[(x, row_y)].symbol()).collect();
+                rendered_rows.push(s);
+            }
+            let joined = rendered_rows.iter().map(|s| s.trim()).collect::<Vec<_>>().join(" ");
+            assert!(!joined.contains('…'), "le libellé ne doit pas être coupé : {rendered_rows:?}");
+            assert!(joined.contains("(carré Agents)"), "la fin du libellé doit être visible : {rendered_rows:?}");
+            assert!(
+                rendered_rows[1].starts_with("     "),
+                "la ligne de continuation doit être alignée sous le texte : {:?}",
+                rendered_rows[1]
+            );
+
+            // Défilement de la liste des thèmes sur écran étroit : le dernier thème sélectionné reste visible.
+            state.step = Step::Theme;
+            state.theme_idx = state.themes.len() - 1;
+            let mut hit_theme = HitMap::default();
+            let mut term_small = Terminal::new(TestBackend::new(40, 14)).unwrap();
+            term_small
+                .draw(|f| {
+                    render_setup(f, f.area(), &mut state, &mut hit_theme, now);
+                })
+                .unwrap();
+            assert!(
+                hit_theme.setup_items.iter().any(|(i, _)| *i == state.theme_idx),
+                "le thème sélectionné doit rester visible après défilement"
+            );
+        });
     }
 }
