@@ -177,7 +177,7 @@ enum GitLock {
     None,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Activity {
     None,
     Running,
@@ -321,19 +321,90 @@ impl Project {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Focus {
     Main,
     Sidebar,
     Viewer,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     Projects,
     Agents,
     Changes,
     Graph,
+}
+
+/// Carte de la barre latérale pouvant être repliée sur sa ligne de titre (partie B).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Card {
+    Projects,
+    Agents,
+    Git,
+    Graph,
+}
+
+impl Card {
+    pub const ALL: [Card; 4] = [Card::Projects, Card::Agents, Card::Git, Card::Graph];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Card::Projects => "projects",
+            Card::Agents => "agents",
+            Card::Git => "git",
+            Card::Graph => "graph",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Card> {
+        match s {
+            "projects" => Some(Card::Projects),
+            "agents" => Some(Card::Agents),
+            "git" => Some(Card::Git),
+            "graph" => Some(Card::Graph),
+            _ => None,
+        }
+    }
+
+    pub fn from_section(section: Section) -> Card {
+        match section {
+            Section::Projects => Card::Projects,
+            Section::Agents => Card::Agents,
+            Section::Changes => Card::Git,
+            Section::Graph => Card::Graph,
+        }
+    }
+}
+
+/// Section suivante ou précédente dans la barre latérale en sautant les cartes repliées.
+pub fn next_section(current: Section, has_agents: bool, collapsed: &HashSet<Card>, forward: bool) -> Option<Section> {
+    let mut order = Vec::with_capacity(4);
+    order.push(Section::Projects);
+    if has_agents {
+        order.push(Section::Agents);
+    }
+    order.push(Section::Changes);
+    order.push(Section::Graph);
+    let pos = order.iter().position(|&s| s == current).unwrap_or(0);
+    let n = order.len();
+    for step in 1..=n {
+        let idx = if forward { (pos + step) % n } else { (pos + n - step) % n };
+        let cand = order[idx];
+        if !collapsed.contains(&Card::from_section(cand)) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Cible cliquable dans le rail fin (partie A).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RailHit {
+    Expand,
+    Project(usize),
+    Agents,
+    Git,
 }
 
 #[derive(Default, Clone)]
@@ -479,6 +550,7 @@ pub enum Action {
     Refresh,
     ToggleAllBranches,
     ToggleSidebar,
+    ToggleCard(Card),
     SidebarWider,
     SidebarNarrower,
     GraphBigger,
@@ -540,7 +612,7 @@ fn shortcut_action(key: &KeyEvent) -> Option<Action> {
 #[derive(Clone)]
 pub enum Drag {
     Sidebar,
-    Graph,
+    Graph { start_y: u16, dragged: bool },
     Viewer,
     Separator(Sep),
 }
@@ -577,6 +649,9 @@ pub struct HitMap {
     pub new_tab: Option<Rect>,
     pub projects: Vec<(usize, Rect)>,
     pub add_project: Option<Rect>,
+    pub collapse_sidebar: Option<Rect>,
+    pub rail_items: Vec<(RailHit, Rect)>,
+    pub card_titles: Vec<(Card, Rect)>,
     pub agents: Vec<(usize, Rect)>,
     pub git_tabs: Vec<(GitTab, Rect)>,
     pub changes: Vec<(usize, Rect)>,
@@ -633,7 +708,8 @@ pub struct App {
     pub graph_offset: usize,
     pub modal: Modal,
     pub toast: Option<(String, bool, Instant)>,
-    pub sidebar_visible: bool,
+    pub sidebar_collapsed: bool,
+    pub collapsed_cards: HashSet<Card>,
     pub sidebar_width: u16,
     pub viewer_width: Option<u16>,
     pub all_branches: bool,
@@ -651,6 +727,7 @@ pub struct App {
     mouse_target: Option<(PaneId, u8)>,
     settings: Settings,
     state: State,
+    persist: bool,
     pub quit: bool,
     pub dirty: bool,
     last_others_poll: Instant,
@@ -703,7 +780,8 @@ impl App {
             graph_offset: 0,
             modal: Modal::None,
             toast: config_warning.map(|msg| (msg, true, Instant::now())),
-            sidebar_visible: true,
+            sidebar_collapsed: state.sidebar_collapsed,
+            collapsed_cards: state.collapsed_cards.iter().filter_map(|s| Card::from_str(s)).collect(),
             sidebar_width: state.sidebar_width.unwrap_or(42).clamp(24, 120),
             viewer_width: state.viewer_width,
             all_branches: state.graph_all_branches.unwrap_or(true),
@@ -720,6 +798,7 @@ impl App {
             mouse_target: None,
             settings,
             state: state.clone(),
+            persist: true,
             quit: false,
             dirty: true,
             last_others_poll: now,
@@ -832,7 +911,7 @@ impl App {
             self.focus = Focus::Main;
         }
         if self.section == Section::Agents && !self.agents_panel_visible() {
-            self.section = Section::Changes;
+            self.leave_hidden_agents_section();
         }
         let project = &mut self.projects[index];
         project.activity = Activity::None;
@@ -874,12 +953,65 @@ impl App {
     fn save_state(&mut self) {
         self.state.projects = self.projects.iter().map(|p| p.path.clone()).collect();
         self.state.active_project = self.project().map(|p| p.path.clone());
+        self.state.sidebar_collapsed = self.sidebar_collapsed;
+        self.state.collapsed_cards = Card::ALL
+            .iter()
+            .filter(|c| self.collapsed_cards.contains(c))
+            .map(|c| c.as_str().to_string())
+            .collect();
         self.state.sidebar_width = Some(self.sidebar_width);
         self.state.graph_all_branches = Some(self.all_branches);
         self.state.theme = self.theme.as_ref().map(|t| t.id.clone());
         self.state.graph_height = self.graph_height;
         self.state.viewer_width = self.viewer_width;
-        self.state.save();
+        if self.persist {
+            self.state.save();
+        }
+    }
+
+    pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
+        if self.sidebar_collapsed == collapsed {
+            return;
+        }
+        self.sidebar_collapsed = collapsed;
+        if collapsed && self.focus == Focus::Sidebar {
+            self.focus = Focus::Main;
+        }
+        self.save_state();
+        self.dirty = true;
+    }
+
+    pub fn toggle_card(&mut self, card: Card) {
+        if !self.collapsed_cards.remove(&card) {
+            self.collapsed_cards.insert(card);
+            if self.focus == Focus::Sidebar && Card::from_section(self.section) == card {
+                if let Some(next) = next_section(self.section, self.agents_panel_visible(), &self.collapsed_cards, true) {
+                    self.section = next;
+                } else {
+                    self.focus = Focus::Main;
+                }
+            }
+        }
+        self.save_state();
+        self.dirty = true;
+    }
+
+    pub fn expand_card(&mut self, card: Card) {
+        if self.collapsed_cards.remove(&card) {
+            self.save_state();
+            self.dirty = true;
+        }
+    }
+
+    fn leave_hidden_agents_section(&mut self) {
+        if let Some(next) = next_section(Section::Agents, false, &self.collapsed_cards, true) {
+            self.section = next;
+        } else {
+            self.section = Section::Changes;
+            if self.focus == Focus::Sidebar {
+                self.focus = Focus::Main;
+            }
+        }
     }
 
     // ------------------------------------------------------------------ //
@@ -1244,7 +1376,7 @@ impl App {
                 p.last_active_agent = None;
             }
             if self.section == Section::Agents {
-                self.section = Section::Changes;
+                self.leave_hidden_agents_section();
             }
         }
     }
@@ -1790,7 +1922,7 @@ impl App {
                     }
                 }
                 if self.section == Section::Agents && !self.agents_panel_visible() {
-                    self.section = Section::Changes;
+                    self.leave_hidden_agents_section();
                     changed = true;
                 }
                 if changed {
@@ -2519,7 +2651,7 @@ impl App {
                             p_mut.last_active_agent = None;
                         }
                         if self.section == Section::Agents {
-                            self.section = Section::Changes;
+                            self.leave_hidden_agents_section();
                         }
                         self.dirty = true;
                     }
@@ -2544,7 +2676,7 @@ impl App {
             }
         }
         // Actualisation périodique (3 s) des onglets Fichiers et Markdown quand ils sont visibles.
-        if self.focused_window && self.sidebar_visible && self.active.is_some() {
+        if self.focused_window && !self.sidebar_collapsed && !self.collapsed_cards.contains(&Card::Git) && self.active.is_some() {
             match self.git_tab {
                 GitTab::Files if !self.files_inflight && now.duration_since(self.last_files_poll) >= FILES_POLL_INTERVAL => {
                     self.refresh_files_tree();
@@ -2786,6 +2918,26 @@ impl App {
             Action::ToggleAllBranches,
         ));
         v.push(e(i18n::tr("Affichage : barre latérale"), i18n::tr("Alt+Maj+B"), Action::ToggleSidebar));
+        v.push(e(
+            i18n::trf("Affichage : replier ou déplier la carte {name}", &[("name", i18n::tr("Projets"))]),
+            "",
+            Action::ToggleCard(Card::Projects),
+        ));
+        v.push(e(
+            i18n::trf("Affichage : replier ou déplier la carte {name}", &[("name", i18n::tr("Agents"))]),
+            "",
+            Action::ToggleCard(Card::Agents),
+        ));
+        v.push(e(
+            i18n::trf("Affichage : replier ou déplier la carte {name}", &[("name", "Git")]),
+            "",
+            Action::ToggleCard(Card::Git),
+        ));
+        v.push(e(
+            i18n::trf("Affichage : replier ou déplier la carte {name}", &[("name", i18n::tr("Graphe"))]),
+            "",
+            Action::ToggleCard(Card::Graph),
+        ));
         v.push(e(i18n::tr("Affichage : élargir la barre latérale"), "", Action::SidebarWider));
         v.push(e(i18n::tr("Affichage : rétrécir la barre latérale"), "", Action::SidebarNarrower));
         v.push(e(i18n::tr("Affichage : agrandir le graphe"), "", Action::GraphBigger));
@@ -2824,6 +2976,7 @@ impl App {
             Action::NextProject => self.cycle_project(1),
             Action::PrevProject => self.cycle_project(-1),
             Action::OpenProject(i) => {
+                self.set_sidebar_collapsed(false);
                 self.activate(i);
                 self.focus = Focus::Main;
             }
@@ -2832,7 +2985,8 @@ impl App {
                     return;
                 }
                 if self.agents_panel_visible() {
-                    self.sidebar_visible = true;
+                    self.set_sidebar_collapsed(false);
+                    self.expand_card(Card::Agents);
                     self.focus = Focus::Sidebar;
                     self.section = Section::Agents;
                 } else {
@@ -2859,24 +3013,28 @@ impl App {
                 self.modal = Modal::Instructions { targets, selected: 0 };
             }
             Action::GitPanel => {
-                self.sidebar_visible = true;
+                self.set_sidebar_collapsed(false);
+                self.expand_card(Card::Git);
                 self.focus = Focus::Sidebar;
                 self.section = Section::Changes;
             }
             Action::GitChanges => {
-                self.sidebar_visible = true;
+                self.set_sidebar_collapsed(false);
+                self.expand_card(Card::Git);
                 self.focus = Focus::Sidebar;
                 self.section = Section::Changes;
                 self.set_git_tab(GitTab::Changes);
             }
             Action::FilesTree => {
-                self.sidebar_visible = true;
+                self.set_sidebar_collapsed(false);
+                self.expand_card(Card::Git);
                 self.focus = Focus::Sidebar;
                 self.section = Section::Changes;
                 self.set_git_tab(GitTab::Files);
             }
             Action::FilesMarkdown => {
-                self.sidebar_visible = true;
+                self.set_sidebar_collapsed(false);
+                self.expand_card(Card::Git);
                 self.focus = Focus::Sidebar;
                 self.section = Section::Changes;
                 self.set_git_tab(GitTab::Markdown);
@@ -2920,20 +3078,26 @@ impl App {
                 self.reload_graph(true);
             }
             Action::ToggleSidebar => {
-                self.sidebar_visible = !self.sidebar_visible;
-                if !self.sidebar_visible {
-                    self.focus = Focus::Main;
-                }
+                self.set_sidebar_collapsed(!self.sidebar_collapsed);
+            }
+            Action::ToggleCard(card) => {
+                self.set_sidebar_collapsed(false);
+                self.toggle_card(card);
             }
             Action::SidebarWider => {
+                self.set_sidebar_collapsed(false);
                 self.sidebar_width = (self.sidebar_width + 4).min(120);
                 self.save_state();
             }
             Action::SidebarNarrower => {
+                self.set_sidebar_collapsed(false);
                 self.sidebar_width = self.sidebar_width.saturating_sub(4).max(24);
                 self.save_state();
             }
             Action::GraphBigger | Action::GraphSmaller => {
+                self.set_sidebar_collapsed(false);
+                self.expand_card(Card::Git);
+                self.expand_card(Card::Graph);
                 let current = self.hit.graph_area.height.max(3);
                 let next = if matches!(action, Action::GraphBigger) { current + 3 } else { current.saturating_sub(3).max(3) };
                 self.graph_height = Some(next);
@@ -3077,23 +3241,23 @@ impl App {
                 return;
             }
             KeyCode::Tab => {
-                let has_agents = self.agents_panel_visible();
-                self.section = match self.section {
-                    Section::Projects => if has_agents { Section::Agents } else { Section::Changes },
-                    Section::Agents => Section::Changes,
-                    Section::Changes => Section::Graph,
-                    Section::Graph => Section::Projects,
-                };
+                if let Some(next) = next_section(self.section, self.agents_panel_visible(), &self.collapsed_cards, true) {
+                    self.section = next;
+                } else {
+                    self.focus = Focus::Main;
+                }
                 return;
             }
             KeyCode::BackTab => {
-                let has_agents = self.agents_panel_visible();
-                self.section = match self.section {
-                    Section::Projects => Section::Graph,
-                    Section::Agents => Section::Projects,
-                    Section::Changes => if has_agents { Section::Agents } else { Section::Projects },
-                    Section::Graph => Section::Changes,
-                };
+                if let Some(prev) = next_section(self.section, self.agents_panel_visible(), &self.collapsed_cards, false) {
+                    self.section = prev;
+                } else {
+                    self.focus = Focus::Main;
+                }
+                return;
+            }
+            KeyCode::Char('-') => {
+                self.toggle_card(Card::from_section(self.section));
                 return;
             }
             KeyCode::Up | KeyCode::Char('k') => return self.move_selection(-1),
@@ -3730,12 +3894,24 @@ impl App {
             return;
         }
         // Bordure en cours de déplacement.
-        if let Some(drag) = self.drag.clone() {
+        if let Some(mut drag) = self.drag.clone() {
             match mouse.kind {
-                MouseEventKind::Drag(MouseButton::Left) => self.drag_to(&drag, x, y),
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Drag::Graph { start_y, ref mut dragged } = drag {
+                        if y != start_y {
+                            *dragged = true;
+                        }
+                        self.drag = Some(drag.clone());
+                    }
+                    self.drag_to(&drag, x, y);
+                }
                 MouseEventKind::Up(MouseButton::Left) => {
                     self.drag = None;
-                    self.save_state();
+                    if let Drag::Graph { dragged: false, .. } = drag {
+                        self.toggle_card(Card::Graph);
+                    } else {
+                        self.save_state();
+                    }
                 }
                 _ => {}
             }
@@ -3746,8 +3922,20 @@ impl App {
                 self.drag = Some(Drag::Sidebar);
                 return;
             }
+            if let Some((action, _)) = self.hit.buttons.iter().find(|(_, r)| inside(r)).cloned() {
+                self.run_action(action);
+                return;
+            }
+            if self.hit.collapse_sidebar.is_some_and(|r| inside(&r)) {
+                self.set_sidebar_collapsed(true);
+                return;
+            }
+            if self.hit.add_project.is_some_and(|r| inside(&r)) {
+                self.open_add_project();
+                return;
+            }
             if self.hit.graph_border.is_some_and(|r| inside(&r)) {
-                self.drag = Some(Drag::Graph);
+                self.drag = Some(Drag::Graph { start_y: y, dragged: false });
                 return;
             }
             if self.hit.viewer_border.is_some_and(|r| inside(&r)) {
@@ -3758,8 +3946,32 @@ impl App {
                 self.drag = Some(Drag::Separator(sep));
                 return;
             }
-            if let Some((action, _)) = self.hit.buttons.iter().find(|(_, r)| inside(r)).cloned() {
-                self.run_action(action);
+            if let Some((rail_hit, _)) = self.hit.rail_items.iter().find(|(_, r)| inside(r)).copied() {
+                match rail_hit {
+                    RailHit::Expand => self.set_sidebar_collapsed(false),
+                    RailHit::Project(i) => {
+                        self.activate(i);
+                        self.focus = Focus::Main;
+                    }
+                    RailHit::Agents => {
+                        self.set_sidebar_collapsed(false);
+                        self.expand_card(Card::Agents);
+                        if self.agents_panel_visible() {
+                            self.focus = Focus::Sidebar;
+                            self.section = Section::Agents;
+                        }
+                    }
+                    RailHit::Git => {
+                        self.set_sidebar_collapsed(false);
+                        self.expand_card(Card::Git);
+                        self.focus = Focus::Sidebar;
+                        self.section = Section::Changes;
+                    }
+                }
+                return;
+            }
+            if let Some((card, _)) = self.hit.card_titles.iter().find(|(_, r)| inside(r)).copied() {
+                self.toggle_card(card);
                 return;
             }
         }
@@ -3782,9 +3994,6 @@ impl App {
                 }
                 if self.hit.new_tab.is_some_and(|r| inside(&r)) {
                     return self.new_tab(None);
-                }
-                if self.hit.add_project.is_some_and(|r| inside(&r)) {
-                    return self.open_add_project();
                 }
                 if let Some((i, _)) = self.hit.projects.iter().find(|(_, r)| inside(r)) {
                     let i = *i;
@@ -3866,7 +4075,7 @@ impl App {
                     (self.hit.changes_area, Section::Changes),
                     (self.hit.graph_area, Section::Graph),
                 ] {
-                    if inside(&area) {
+                    if inside(&area) && !self.collapsed_cards.contains(&Card::from_section(section)) {
                         self.focus = Focus::Sidebar;
                         self.section = section;
                         return;
@@ -3985,7 +4194,7 @@ impl App {
                         (self.hit.changes_area, Section::Changes),
                         (self.hit.graph_area, Section::Graph),
                     ] {
-                        if inside(&area) {
+                        if inside(&area) && !self.collapsed_cards.contains(&Card::from_section(section)) {
                             let saved = self.section;
                             self.section = section;
                             self.move_selection(if up { -3 } else { 3 });
@@ -4034,7 +4243,7 @@ impl App {
                 let total = self.hit.sidebar_area.width + self.hit.workspace_area.width;
                 self.sidebar_width = (x.saturating_sub(self.hit.sidebar_area.x) + 1).clamp(24, total.saturating_sub(30).max(24));
             }
-            Drag::Graph => {
+            Drag::Graph { .. } => {
                 let side = self.hit.sidebar_area;
                 let height = side.bottom().saturating_sub(y);
                 let max = side.height.saturating_sub(self.hit.projects_area.height + self.hit.agents_area.height + 6).max(3);
@@ -4101,7 +4310,7 @@ fn default_color(index: usize) -> Rgb {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4162,7 +4371,8 @@ mod tests {
             graph_offset: 0,
             modal: Modal::None,
             toast: None,
-            sidebar_visible: true,
+            sidebar_collapsed: false,
+            collapsed_cards: HashSet::new(),
             sidebar_width: 42,
             viewer_width: None,
             all_branches: true,
@@ -4179,6 +4389,7 @@ mod tests {
             mouse_target: None,
             settings: Settings::default(),
             state: State::default(),
+            persist: false,
             quit: false,
             dirty: false,
             last_others_poll: now,
@@ -4254,5 +4465,223 @@ mod tests {
         assert!(app.quit);
         assert!(!app.state.setup_done);
         assert_eq!(app.theme.as_ref().map(|t| t.id.as_str()), Some("nord"));
+    }
+
+    pub(crate) fn test_app_with_projects() -> App {
+        use std::sync::mpsc;
+
+        let (tx, _rx) = mpsc::channel();
+        let now = Instant::now();
+        let mut p1 = Project::new(PathBuf::from("/tmp/alpha"));
+        p1.discovered = true;
+        let mut p2 = Project::new(PathBuf::from("/tmp/beta"));
+        p2.discovered = true;
+        App {
+            tx,
+            projects: vec![p1, p2],
+            active: Some(0),
+            panes: HashMap::new(),
+            pane_project: HashMap::new(),
+            next_pane: 1,
+            focus: Focus::Main,
+            section: Section::Projects,
+            git_tab: GitTab::Changes,
+            sel_project: 0,
+            sel_agent: 0,
+            sel_change: 0,
+            sel_file: 0,
+            sel_file_path: None,
+            sel_md: 0,
+            sel_md_path: None,
+            sel_commit: 0,
+            agent_offset: 0,
+            change_offset: 0,
+            file_offset: 0,
+            md_offset: 0,
+            graph_offset: 0,
+            modal: Modal::None,
+            toast: None,
+            sidebar_collapsed: false,
+            collapsed_cards: HashSet::new(),
+            sidebar_width: 42,
+            viewer_width: None,
+            all_branches: true,
+            busy: 0,
+            ai_busy: false,
+            ai_available: false,
+            hit: HitMap::default(),
+            focused_window: true,
+            theme: None,
+            graph_height: None,
+            drag: None,
+            clipboard: None,
+            selecting: None,
+            mouse_target: None,
+            settings: Settings::default(),
+            state: State::default(),
+            persist: false,
+            quit: false,
+            dirty: false,
+            last_others_poll: now,
+            last_git_watch: now,
+            git_watch_state: None,
+            agents_inflight: false,
+            last_agents_poll: now,
+            last_agents_all_poll: now,
+            last_agents_cleanup: now,
+            last_agents_anim: now,
+            stop_requests: HashMap::new(),
+            files_inflight: false,
+            md_inflight: false,
+            last_files_poll: now,
+            last_md_poll: now,
+            last_viewer_check: now,
+        }
+    }
+
+    #[test]
+    fn tab_cycle_skips_collapsed_cards() {
+        let mut collapsed = HashSet::new();
+        assert_eq!(next_section(Section::Projects, false, &collapsed, true), Some(Section::Changes));
+        assert_eq!(next_section(Section::Projects, true, &collapsed, true), Some(Section::Agents));
+        assert_eq!(next_section(Section::Changes, false, &collapsed, false), Some(Section::Projects));
+
+        collapsed.insert(Card::Projects);
+        assert_eq!(next_section(Section::Graph, false, &collapsed, true), Some(Section::Changes));
+        assert_eq!(next_section(Section::Changes, false, &collapsed, false), Some(Section::Graph));
+
+        collapsed.insert(Card::Agents);
+        assert_eq!(next_section(Section::Graph, true, &collapsed, true), Some(Section::Changes));
+        assert_eq!(next_section(Section::Changes, true, &collapsed, false), Some(Section::Graph));
+
+        collapsed.insert(Card::Git);
+        collapsed.insert(Card::Graph);
+        assert_eq!(next_section(Section::Projects, true, &collapsed, true), None);
+    }
+
+    #[test]
+    fn shortcuts_unfold_sidebar_and_target_cards_and_minus_collapses() {
+        let mut app = test_app_with_projects();
+        // Passage en rail via Alt+Maj+B : focus revient au terminal et état mémorisé.
+        app.focus = Focus::Sidebar;
+        app.run_action(Action::ToggleSidebar);
+        assert!(app.sidebar_collapsed);
+        assert!(app.state.sidebar_collapsed);
+        assert_eq!(app.focus, Focus::Main);
+
+        // Replier Git puis utiliser Alt+Maj+G déplie la barre ET la carte Git.
+        app.collapsed_cards.insert(Card::Git);
+        app.run_action(Action::GitPanel);
+        assert!(!app.sidebar_collapsed);
+        assert!(!app.state.sidebar_collapsed);
+        assert!(!app.collapsed_cards.contains(&Card::Git));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert_eq!(app.section, Section::Changes);
+
+        // Touche '-' replie la carte active (Git) et passe à la carte dépliée suivante (Graph).
+        app.handle_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE));
+        assert!(app.collapsed_cards.contains(&Card::Git));
+        assert_eq!(app.section, Section::Graph);
+
+        // Alt+Maj+F déplie Git et passe sur l'onglet Fichiers.
+        app.sidebar_collapsed = true;
+        app.run_action(Action::FilesTree);
+        assert!(!app.sidebar_collapsed);
+        assert!(!app.collapsed_cards.contains(&Card::Git));
+        assert_eq!(app.git_tab, GitTab::Files);
+        assert_eq!(app.section, Section::Changes);
+
+        // Ouvrir un projet depuis la palette déplie la barre.
+        app.sidebar_collapsed = true;
+        app.run_action(Action::OpenProject(1));
+        assert!(!app.sidebar_collapsed);
+        assert_eq!(app.active, Some(1));
+
+        // Alt+Maj+A quand un agent est visible déplie barre et carte Agents.
+        let now = util::now_secs();
+        app.projects[1].agents.push(agents::Agent {
+            key: "a1".into(),
+            id: "a1".into(),
+            source: agents::AgentSource::Generic,
+            name: "Relecture".into(),
+            tool: "claude".into(),
+            agent_type: None,
+            model: None,
+            project: PathBuf::from("/tmp/beta"),
+            cwd: Some(PathBuf::from("/tmp/beta")),
+            command: Vec::new(),
+            state: agents::AgentState::Running,
+            started_at: now - 5,
+            ended_at: None,
+            last_activity: now,
+            exit_code: None,
+            log_path: PathBuf::from("/tmp/nonexistent.log"),
+            log_format: agents::LogFormat::Text,
+            pid: None,
+            pid_start: None,
+        });
+        app.sidebar_collapsed = true;
+        app.collapsed_cards.insert(Card::Agents);
+        app.run_action(Action::AgentsFocus);
+        assert!(!app.sidebar_collapsed);
+        assert!(!app.collapsed_cards.contains(&Card::Agents));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert_eq!(app.section, Section::Agents);
+    }
+
+    #[test]
+    fn mouse_clicks_on_rail_and_card_titles() {
+        let mut app = test_app_with_projects();
+        // Clic sur le titre Projets replie la carte.
+        app.hit.card_titles.push((Card::Projects, Rect::new(0, 0, 20, 1)));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.collapsed_cards.contains(&Card::Projects));
+
+        // Clic sur la bordure haute du Graphe sans glisser replie le Graphe.
+        app.hit.graph_border = Some(Rect::new(0, 20, 20, 1));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 4,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(app.collapsed_cards.contains(&Card::Graph));
+
+        // Clic sur « » » dans le rail déplie la barre.
+        app.sidebar_collapsed = true;
+        app.hit.rail_items.push((RailHit::Expand, Rect::new(0, 0, 3, 1)));
+        app.hit.rail_items.push((RailHit::Git, Rect::new(0, 4, 3, 1)));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.sidebar_collapsed);
+
+        // Clic sur Git dans le rail déplie la barre, déplie Git et donne le focus à Git.
+        app.sidebar_collapsed = true;
+        app.collapsed_cards.insert(Card::Git);
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.sidebar_collapsed);
+        assert!(!app.collapsed_cards.contains(&Card::Git));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert_eq!(app.section, Section::Changes);
     }
 }

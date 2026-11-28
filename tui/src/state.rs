@@ -17,6 +17,8 @@ pub struct State {
     pub graph_height: Option<u16>,
     pub viewer_width: Option<u16>,
     pub setup_done: bool,
+    pub sidebar_collapsed: bool,
+    pub collapsed_cards: Vec<String>,
 }
 
 fn path() -> PathBuf {
@@ -90,5 +92,25 @@ mod tests {
         let decoded: State = serde_json::from_str(&json).unwrap();
         assert!(decoded.setup_done);
         assert_eq!(decoded.theme.as_deref(), Some("dracula"));
+    }
+
+    #[test]
+    fn legacy_json_without_sidebar_rail_and_collapsed_cards_uses_defaults() {
+        let legacy = r#"{"projects": ["/tmp/demo"], "sidebar_width": 36}"#;
+        let state: State = serde_json::from_str(legacy).unwrap();
+        assert!(!state.sidebar_collapsed);
+        assert!(state.collapsed_cards.is_empty());
+        assert_eq!(state.sidebar_width, Some(36));
+    }
+
+    #[test]
+    fn sidebar_collapsed_and_collapsed_cards_round_trip() {
+        let mut state = State::default();
+        state.sidebar_collapsed = true;
+        state.collapsed_cards = vec!["projects".into(), "graph".into()];
+        let json = serde_json::to_string(&state).unwrap();
+        let decoded: State = serde_json::from_str(&json).unwrap();
+        assert!(decoded.sidebar_collapsed);
+        assert_eq!(decoded.collapsed_cards, vec!["projects", "graph"]);
     }
 }

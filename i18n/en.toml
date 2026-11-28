@@ -616,3 +616,8 @@
 "Repère suivant / précédent" = "Next / previous landmark"
 "mode compact (masquer les résultats d'outils)" = "compact mode (hide tool results)"
 "repère suivant · précédent (consigne, réponse, erreur)" = "next · previous landmark (prompt, response, error)"
+
+# --- Barre latérale : rail fin et cartes repliables ---
+"Projets ({n})" = "Projects ({n})"
+"Affichage : replier ou déplier la carte {name}" = "View: collapse or expand {name} card"
+"replier ou déplier la carte" = "collapse or expand card"

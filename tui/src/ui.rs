@@ -1,5 +1,7 @@
 //! Dessin de l'interface : barre latérale (projets, git, graphe), onglets, terminaux, fenêtres.
 
+use std::collections::HashSet;
+use std::ops::Range;
 use std::time::Instant;
 
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -10,7 +12,10 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agents::{self, AgentState, EntryKind, LogEntry};
-use crate::app::{filter_branches, filter_entries, Action, Activity, App, Focus, GitTab, HitMap, Modal, PaletteKind, Section, Tab, TextInput, TreeRowKind};
+use crate::app::{
+    filter_branches, filter_entries, Action, Activity, App, Card, Focus, GitTab, HitMap, Modal, PaletteKind, RailHit, Section, Tab,
+    TextInput, TreeRowKind,
+};
 use crate::files::{self, PreviewData};
 use crate::git::{Group, RefKind};
 use crate::i18n;
@@ -29,7 +34,7 @@ const PALETTE_SIZE: (u16, u16) = (78, 24);
 const MESSAGE_SIZE: (u16, u16) = (76, 14);
 const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
-const HELP_SIZE: (u16, u16) = (94, 39);
+const HELP_SIZE: (u16, u16) = (94, 40);
 const INSTRUCTIONS_SIZE: (u16, u16) = (92, 24);
 
 /// Symbole d'état d'un agent (indicateur animé quand actif, comme les onglets).
@@ -440,6 +445,333 @@ fn fit_start(s: &str, width: usize) -> String {
     out
 }
 
+/// Largeur totale du rail fin : 3 colonnes de contenu + 1 bordure droite │.
+pub const RAIL_WIDTH: u16 = 4;
+
+/// Mode d'affichage effectif de la barre latérale selon l'état et la largeur disponible (partie A).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SidebarMode {
+    Expanded(u16),
+    Rail,
+    Hidden,
+}
+
+/// Calcule le mode et la largeur de la barre latérale sans modifier l'état mémorisé.
+/// Au-delà de 60 colonnes : dépliée (sauf si repliée en rail) ; entre 30 et 60 : rail ; sous 30 : masquée.
+pub fn sidebar_layout(total_width: u16, collapsed: bool, preferred_width: u16) -> SidebarMode {
+    if total_width < 30 {
+        SidebarMode::Hidden
+    } else if collapsed || total_width <= 60 {
+        SidebarMode::Rail
+    } else {
+        let width = preferred_width.clamp(24, 120).min(total_width.saturating_sub(30));
+        SidebarMode::Expanded(width)
+    }
+}
+
+/// Initiale en majuscule sur 1 colonne exactement ; tout caractère large (CJK, émoji) ou vide devient « · ».
+pub fn project_initial(name: &str) -> char {
+    let Some(ch) = name.trim().chars().next() else { return '·' };
+    let upper = ch.to_uppercase().next().unwrap_or(ch);
+    if !upper.is_whitespace() && !upper.is_control() && upper.width() == Some(1) { upper } else { '·' }
+}
+
+/// Nombre de modifications git sur 3 colonnes au plus (« ✓ », « ±7 », « ±42 », « 99+ »).
+pub fn git_changes_badge(count: usize) -> String {
+    if count == 0 {
+        "✓".to_string()
+    } else if count <= 99 {
+        format!("±{count}")
+    } else {
+        "99+".to_string()
+    }
+}
+
+/// Compteur d'agents du rail sur 2 colonnes (« ⚙3 », « ⚙+ » au-delà de 9).
+pub fn rail_agents_badge(count: usize) -> String {
+    if count <= 9 {
+        format!("⚙{count}")
+    } else {
+        "⚙+".to_string()
+    }
+}
+
+/// Plage contiguë de projets affichables dans le rail en gardant toujours le projet actif visible.
+pub fn visible_project_range(total: usize, active: Option<usize>, max_rows: usize) -> Range<usize> {
+    if total == 0 || max_rows == 0 {
+        return 0..0;
+    }
+    if total <= max_rows {
+        return 0..total;
+    }
+    if let Some(a) = active {
+        if a < total && a >= max_rows {
+            let start = a + 1 - max_rows;
+            return start..(a + 1);
+        }
+    }
+    0..max_rows
+}
+
+/// Données d'un projet pour la construction pure du contenu du rail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RailProject {
+    pub index: usize,
+    pub name: String,
+    pub active: bool,
+    pub activity: Activity,
+    pub active_agents: usize,
+}
+
+/// Une ligne du rail (au plus 3 colonnes de large) et sa zone cliquable éventuelle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RailRow {
+    pub line: Line<'static>,
+    pub hit: Option<RailHit>,
+}
+
+/// Construit les lignes du rail fin (partie A) dans la hauteur donnée, chaque ligne tenant dans 3 colonnes.
+#[allow(clippy::too_many_arguments)]
+pub fn build_rail_rows(
+    height: usize,
+    projects: &[RailProject],
+    active_agents_visible: usize,
+    active_agents_running: usize,
+    active_is_repo: bool,
+    active_changes: usize,
+    blink: bool,
+    agent_pulse: bool,
+) -> Vec<RailRow> {
+    let mut rows = Vec::new();
+    if height == 0 {
+        return rows;
+    }
+    // 1. Bouton déplier.
+    rows.push(RailRow {
+        line: Line::from(Span::styled(" » ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))),
+        hit: Some(RailHit::Expand),
+    });
+
+    let has_agents = active_agents_visible > 0;
+    let has_git = active_is_repo;
+    let has_bottom = has_agents || has_git;
+    let bottom_rows = if has_bottom { 1 + has_agents as usize + has_git as usize } else { 0 };
+    let max_projects = height.saturating_sub(1 + bottom_rows);
+
+    // 2. Projets (coupés sans défilement, projet actif toujours visible).
+    let active_pos = projects.iter().position(|p| p.active);
+    let range = visible_project_range(projects.len(), active_pos, max_projects);
+    for p in &projects[range] {
+        let marker = if p.active {
+            Span::styled("▸", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))
+        } else {
+            Span::raw(" ")
+        };
+        let initial = project_initial(&p.name).to_string();
+        let init_style = if p.active || p.active_agents > 0 {
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        let dot = match p.activity {
+            Activity::Running => Span::styled(if blink { "●" } else { "○" }, Style::new().fg(Color::Blue)),
+            Activity::Done => Span::styled("●", Style::new().fg(Color::Green)),
+            Activity::Bell => Span::styled("●", Style::new().fg(Color::Yellow)),
+            Activity::None => Span::raw(" "),
+        };
+        rows.push(RailRow {
+            line: Line::from(vec![marker, Span::styled(initial, init_style), dot]),
+            hit: Some(RailHit::Project(p.index)),
+        });
+    }
+
+    // 3. Séparateur.
+    if has_bottom && rows.len() < height {
+        rows.push(RailRow {
+            line: Line::from(Span::styled("───", dim())),
+            hit: None,
+        });
+    }
+
+    // 4. Agents du projet actif (si visibles).
+    if has_agents && rows.len() < height {
+        let count = if active_agents_running > 0 { active_agents_running } else { active_agents_visible };
+        let badge = rail_agents_badge(count);
+        let mut chars = badge.chars();
+        let gear = chars.next().unwrap_or('⚙').to_string();
+        let num: String = chars.collect();
+        let gear_style = if active_agents_running > 0 {
+            if agent_pulse {
+                Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(ACCENT)
+            }
+        } else {
+            dim()
+        };
+        let num_style = if active_agents_running > 0 {
+            Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            dim()
+        };
+        rows.push(RailRow {
+            line: Line::from(vec![Span::raw(" "), Span::styled(gear, gear_style), Span::styled(num, num_style)]),
+            hit: Some(RailHit::Agents),
+        });
+    }
+
+    // 5. Git du projet actif (si c'est un dépôt).
+    if has_git && rows.len() < height {
+        let badge = git_changes_badge(active_changes);
+        let (text, style) = if active_changes == 0 {
+            (format!(" {badge} "), dim())
+        } else if badge.width() == 2 {
+            (format!(" {badge}"), Style::new().fg(Color::Yellow))
+        } else {
+            (badge, Style::new().fg(Color::Yellow))
+        };
+        rows.push(RailRow {
+            line: Line::from(Span::styled(text, style)),
+            hit: Some(RailHit::Git),
+        });
+    }
+
+    rows
+}
+
+/// Rectangles des cartes de la barre latérale dépliée selon l'ensemble des cartes repliées (partie B).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SidebarRects {
+    pub projects: Rect,
+    pub agents: Option<Rect>,
+    pub git: Rect,
+    pub graph: Option<Rect>,
+}
+
+/// Répartit la hauteur de la barre latérale entre Projets, Agents, Git et Graphe.
+/// Une carte repliée n'occupe qu'une ligne ; la hauteur libérée va à Git s'il est déplié,
+/// sinon au Graphe ; si les deux sont repliés, l'espace restant reste vide en bas.
+pub fn sidebar_card_rects(
+    area: Rect,
+    projects_count: usize,
+    visible_agents_count: usize,
+    graph_height: Option<u16>,
+    collapsed: &HashSet<Card>,
+) -> SidebarRects {
+    let mut y = area.y;
+    let bottom = area.bottom();
+
+    let proj_wanted = if collapsed.contains(&Card::Projects) {
+        1
+    } else {
+        (projects_count.clamp(1, 8) as u16) + 2
+    };
+    let projects_h = proj_wanted.min(bottom.saturating_sub(y));
+    let projects = Rect::new(area.x, y, area.width, projects_h);
+    y += projects_h;
+
+    let agents = if visible_agents_count > 0 {
+        let wanted = if collapsed.contains(&Card::Agents) {
+            1
+        } else {
+            (visible_agents_count.clamp(1, agents::MAX_PANEL_ROWS) as u16) + 2
+        };
+        let h = wanted.min(bottom.saturating_sub(y));
+        if h > 0 {
+            let r = Rect::new(area.x, y, area.width, h);
+            y += h;
+            Some(r)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let rest = bottom.saturating_sub(y);
+    let git_col = collapsed.contains(&Card::Git);
+    let graph_col = collapsed.contains(&Card::Graph);
+
+    let (git_h, graph_h) = match (git_col, graph_col) {
+        (false, false) => {
+            if rest >= 7 {
+                let default_graph = (rest * 2 / 5).max(5);
+                let max_graph = rest.saturating_sub(5).max(3);
+                let gh = graph_height.unwrap_or(default_graph).clamp(3, max_graph);
+                let gh = gh.min(rest.saturating_sub(4));
+                (rest - gh, gh)
+            } else {
+                (rest, 0)
+            }
+        }
+        (false, true) => {
+            if rest >= 2 {
+                (rest - 1, 1)
+            } else {
+                (rest, 0)
+            }
+        }
+        (true, false) => {
+            let gh_start = 1u16.min(rest);
+            let rem = rest.saturating_sub(gh_start);
+            (gh_start, rem)
+        }
+        (true, true) => {
+            let gh_start = 1u16.min(rest);
+            let graph_1 = 1u16.min(rest.saturating_sub(gh_start));
+            (gh_start, graph_1)
+        }
+    };
+
+    let git = Rect::new(area.x, y, area.width, git_h);
+    y += git_h;
+    let graph = if graph_h > 0 {
+        Some(Rect::new(area.x, y, area.width, graph_h))
+    } else {
+        None
+    };
+
+    SidebarRects { projects, agents, git, graph }
+}
+
+/// Dessine une carte repliée sur une seule ligne de bordure haute avec titre à gauche et actions à droite.
+fn render_collapsed_card(f: &mut Frame, area: Rect, left: Vec<Span<'static>>, right: Vec<Span<'static>>) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let buf = f.buffer_mut();
+    buf.set_string(area.x, area.y, "─".repeat(area.width as usize), dim());
+    let right_w: u16 = right.iter().map(|s| s.content.width() as u16).sum();
+    let mut right_start = area.right().saturating_sub(1);
+    if right_w > 0 && area.width > right_w + 1 {
+        right_start = area.right().saturating_sub(1 + right_w);
+        let mut rx = right_start;
+        for span in &right {
+            let w = span.content.width() as u16;
+            buf.set_string(rx, area.y, span.content.as_ref(), span.style);
+            rx += w;
+        }
+    }
+    let left_start = area.x.saturating_add(1);
+    let budget = right_start.saturating_sub(left_start) as usize;
+    if budget == 0 {
+        return;
+    }
+    let mut x = left_start;
+    let mut used = 0usize;
+    for span in left {
+        let rem = budget.saturating_sub(used);
+        if rem == 0 {
+            break;
+        }
+        let text = fit(&span.content, rem);
+        let tw = text.width();
+        buf.set_string(x, area.y, &text, span.style);
+        x += tw as u16;
+        used += tw;
+    }
+}
+
 /// Découpe l'espace disponible (zone principale + aperçu) en `(zone_principale, bordure, aperçu)`.
 /// En dessous de 61 colonnes, l'aperçu occupe toute la largeur disponible.
 pub fn split_main_viewer(area: Rect, has_viewer: bool, preferred: Option<u16>) -> (Option<Rect>, Option<Rect>, Option<Rect>) {
@@ -562,16 +894,31 @@ impl App {
         let area = f.area();
         self.hit = HitMap::default();
         let [body, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
-        let workspace = if self.sidebar_visible && body.width > 60 {
-            let width = self.sidebar_width.min(body.width.saturating_sub(30));
-            let [side, rest] = Layout::horizontal([Constraint::Length(width), Constraint::Min(20)]).areas(body);
-            self.hit.sidebar_area = side;
-            // Bordure droite de la barre latérale : se déplace à la souris.
-            self.hit.sidebar_border = Some(Rect::new(side.right().saturating_sub(1), side.y, 1, side.height));
-            self.render_sidebar(f, side);
-            rest
-        } else {
-            body
+        let workspace = match sidebar_layout(body.width, self.sidebar_collapsed, self.sidebar_width) {
+            SidebarMode::Expanded(width) => {
+                let [side, rest] = Layout::horizontal([Constraint::Length(width), Constraint::Min(20)]).areas(body);
+                self.hit.sidebar_area = side;
+                // Bordure droite de la barre latérale : se déplace à la souris (uniquement en mode déplié).
+                self.hit.sidebar_border = Some(Rect::new(side.right().saturating_sub(1), side.y, 1, side.height));
+                self.render_sidebar(f, side);
+                rest
+            }
+            SidebarMode::Rail => {
+                if self.focus == Focus::Sidebar {
+                    self.focus = Focus::Main;
+                }
+                let [side, rest] = Layout::horizontal([Constraint::Length(RAIL_WIDTH), Constraint::Min(20)]).areas(body);
+                self.hit.sidebar_area = side;
+                self.hit.sidebar_border = None;
+                self.render_rail(f, side);
+                rest
+            }
+            SidebarMode::Hidden => {
+                if self.focus == Focus::Sidebar {
+                    self.focus = Focus::Main;
+                }
+                body
+            }
         };
         self.hit.workspace_area = workspace;
         let has_viewer = self.project().is_some_and(|p| p.viewer.is_some());
@@ -914,47 +1261,87 @@ impl App {
     }
 
     // ------------------------------------------------------------------ //
-    // Barre latérale
+    // Barre latérale (dépliée et rail fin)
     // ------------------------------------------------------------------ //
 
+    fn render_rail(&mut self, f: &mut Frame, area: Rect) {
+        if area.width == 0 || area.height == 0 {
+            return;
+        }
+        let now = util::now_secs();
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        let blink = (ms / 500) % 2 == 0;
+        let agent_pulse = (ms / 250) % 2 == 0;
+
+        let projects: Vec<RailProject> = self
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| RailProject {
+                index: i,
+                name: p.name.clone(),
+                active: Some(i) == self.active,
+                activity: p.activity,
+                active_agents: p.active_agents_count(),
+            })
+            .collect();
+
+        let (visible_agents, running_agents, is_repo, changes_count) = match self.project() {
+            Some(p) => {
+                let vis = if self.agents_panel_visible() { p.visible_agents(now).len() } else { 0 };
+                let run = if vis > 0 { p.active_agents_count() } else { 0 };
+                let repo = p.repo.is_some();
+                let ch = p.status.as_ref().map(|s| s.total()).unwrap_or(0);
+                (vis, run, repo, ch)
+            }
+            None => (0, 0, false, 0),
+        };
+
+        let content_w = area.width.saturating_sub(1).min(3);
+        let rows = build_rail_rows(area.height as usize, &projects, visible_agents, running_agents, is_repo, changes_count, blink, agent_pulse);
+        for (i, row) in rows.into_iter().enumerate() {
+            let rect = Rect::new(area.x, area.y + i as u16, content_w, 1);
+            f.render_widget(Paragraph::new(row.line), rect);
+            if let Some(hit) = row.hit {
+                self.hit.rail_items.push((hit, rect));
+            }
+        }
+        // Bordure droite │ du rail (non redimensionnable).
+        let border_x = area.right().saturating_sub(1);
+        let buf = f.buffer_mut();
+        for y in area.y..area.bottom() {
+            buf[(border_x, y)].set_symbol("│").set_style(dim());
+        }
+    }
+
     fn render_sidebar(&mut self, f: &mut Frame, area: Rect) {
-        let projects_h = (self.projects.len().clamp(1, 8) as u16) + 2;
         let now = util::now_secs();
         let visible_agents_len = if self.agents_panel_visible() {
             self.project().map(|p| p.visible_agents(now).len()).unwrap_or(0)
         } else {
             0
         };
-        let agents_h = if visible_agents_len > 0 {
-            (visible_agents_len.clamp(1, agents::MAX_PANEL_ROWS) as u16) + 2
-        } else {
-            0
-        };
-        let rest = area.height.saturating_sub(projects_h + agents_h);
-        let default_graph = (rest * 2 / 5).max(5);
-        let graph_h = self.graph_height.unwrap_or(default_graph).clamp(3, rest.saturating_sub(5).max(3));
-        let [projects, agents_area, git_area, graph_area] = Layout::vertical([
-            Constraint::Length(projects_h),
-            Constraint::Length(agents_h),
-            Constraint::Min(4),
-            Constraint::Length(graph_h),
-        ])
-        .areas(area);
-        self.render_projects(f, projects);
-        if agents_h > 0 {
+        let rects = sidebar_card_rects(area, self.projects.len(), visible_agents_len, self.graph_height, &self.collapsed_cards);
+        if rects.projects.height > 0 {
+            self.render_projects(f, rects.projects);
+        }
+        if let Some(agents_area) = rects.agents {
             self.render_agents(f, agents_area);
         }
-        self.render_git(f, git_area);
-        if graph_area.height >= 3 {
-            self.render_graph(f, graph_area);
-            // Bordure haute du graphe : se déplace à la souris pour agrandir l'un ou l'autre.
-            self.hit.graph_border = Some(Rect::new(graph_area.x, graph_area.y, graph_area.width.saturating_sub(1), 1));
+        if rects.git.height > 0 {
+            self.render_git(f, rects.git);
+        }
+        if let Some(graph_area) = rects.graph {
+            if graph_area.height >= 3 || self.collapsed_cards.contains(&Card::Graph) {
+                self.render_graph(f, graph_area);
+            }
         }
     }
 
     fn render_agents(&mut self, f: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Sidebar && self.section == Section::Agents;
         self.hit.agents_area = area;
+        self.hit.card_titles.push((Card::Agents, Rect::new(area.x, area.y, area.width, 1)));
         let now = util::now_secs();
         let (active_n, items) = match self.project() {
             Some(p) => (
@@ -963,10 +1350,20 @@ impl App {
             ),
             None => (0, Vec::new()),
         };
+        if self.collapsed_cards.contains(&Card::Agents) {
+            let label = i18n::trf("Agents ({n})", &[("n", &items.len().to_string())]);
+            render_collapsed_card(
+                f,
+                area,
+                vec![Span::styled(format!(" ▸ {label} "), Style::new().add_modifier(Modifier::BOLD))],
+                vec![],
+            );
+            return;
+        }
         let title = if active_n > 0 {
-            i18n::trf("Agents ({n})", &[("n", &active_n.to_string())])
+            format!("▾ {}", i18n::trf("Agents ({n})", &[("n", &active_n.to_string())]))
         } else {
-            i18n::tr("Agents").to_string()
+            format!("▾ {}", i18n::tr("Agents"))
         };
         let b = block(&title, focused);
         let inner = b.inner(area);
@@ -1006,11 +1403,32 @@ impl App {
 
     fn render_projects(&mut self, f: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Sidebar && self.section == Section::Projects;
-        let b = block(i18n::tr("Projets"), focused).title(Line::from(Span::styled(" + ", Style::new().fg(ACCENT))).right_aligned());
+        self.hit.projects_area = area;
+        if area.width >= 10 {
+            self.hit.collapse_sidebar = Some(Rect::new(area.right().saturating_sub(7), area.y, 3, 1));
+            self.hit.add_project = Some(Rect::new(area.right().saturating_sub(4), area.y, 3, 1));
+            self.hit.card_titles.push((Card::Projects, Rect::new(area.x, area.y, area.width.saturating_sub(7), 1)));
+        } else {
+            self.hit.card_titles.push((Card::Projects, Rect::new(area.x, area.y, area.width, 1)));
+        }
+        let buttons = vec![
+            Span::styled(" « ", Style::new().fg(ACCENT)),
+            Span::styled(" + ", Style::new().fg(ACCENT)),
+        ];
+        if self.collapsed_cards.contains(&Card::Projects) {
+            let label = i18n::trf("Projets ({n})", &[("n", &self.projects.len().to_string())]);
+            render_collapsed_card(
+                f,
+                area,
+                vec![Span::styled(format!(" ▸ {label} "), Style::new().add_modifier(Modifier::BOLD))],
+                buttons,
+            );
+            return;
+        }
+        let title = format!("▾ {}", i18n::tr("Projets"));
+        let b = block(&title, focused).title(Line::from(buttons).right_aligned());
         let inner = b.inner(area);
         f.render_widget(b, area);
-        self.hit.projects_area = area;
-        self.hit.add_project = Some(Rect::new(area.right().saturating_sub(4), area.y, 3, 1));
         let height = inner.height as usize;
         let offset = self.sel_project.saturating_sub(height.saturating_sub(1));
         let width = inner.width as usize;
@@ -1055,8 +1473,40 @@ impl App {
     fn render_git(&mut self, f: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Sidebar && self.section == Section::Changes;
         self.hit.changes_area = area;
+        self.hit.card_titles.push((Card::Git, Rect::new(area.x, area.y, area.width, 1)));
+        if self.collapsed_cards.contains(&Card::Git) {
+            let right = if self.busy > 0 || self.ai_busy {
+                vec![Span::styled(" ⟳ ", Style::new().fg(Color::Yellow))]
+            } else {
+                vec![]
+            };
+            let right_w: usize = right.iter().map(|s| s.content.width()).sum();
+            let left = match self.active.and_then(|i| self.projects[i].status.as_ref()) {
+                Some(st) => {
+                    let branch = st.branch.clone().unwrap_or_else(|| i18n::tr("détachée").into());
+                    let total = st.total();
+                    let count_str = if total > 0 { format!(" {total}") } else { String::new() };
+                    // Garde toujours « ▸ Git ·  » et le compteur visibles en tronquant la branche si besoin.
+                    let fixed_w = " ▸ Git · ".width() + count_str.width() + 1;
+                    let avail = (area.width as usize).saturating_sub(2 + right_w + fixed_w);
+                    let mut spans = vec![
+                        Span::styled(" ▸ Git ", Style::new().add_modifier(Modifier::BOLD)),
+                        Span::styled("· ", dim()),
+                        Span::styled(fit(&branch, avail.max(1)), Style::new().add_modifier(Modifier::BOLD)),
+                    ];
+                    if total > 0 {
+                        spans.push(Span::styled(count_str, Style::new().fg(Color::Yellow)));
+                    }
+                    spans.push(Span::raw(" "));
+                    spans
+                }
+                None => vec![Span::styled(" ▸ Git ", Style::new().add_modifier(Modifier::BOLD))],
+            };
+            render_collapsed_card(f, area, left, right);
+            return;
+        }
         let Some(index) = self.active else {
-            f.render_widget(block("Git", focused), area);
+            f.render_widget(block("▾ Git", focused), area);
             return;
         };
         let mut b = Block::bordered()
@@ -1065,7 +1515,7 @@ impl App {
         if self.busy > 0 || self.ai_busy {
             b = b.title(Line::from(Span::styled(" ⟳ ", Style::new().fg(Color::Yellow))).right_aligned());
         }
-        // Titre du cadre (« Git · ⎇ branche… »), inchangé quel que soit l'onglet.
+        // Titre du cadre (« ▾ Git · ⎇ branche… »), inchangé quel que soit l'onglet.
         let status_opt = self.projects[index].status.clone();
         if let Some(st) = &status_opt {
             let branch = st.branch.clone().unwrap_or_else(|| {
@@ -1073,7 +1523,7 @@ impl App {
                 i18n::trf("détachée {sha}", &[("sha", &sha)])
             });
             let mut title = vec![
-                Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD)),
+                Span::styled(" ▾ Git ", Style::new().add_modifier(Modifier::BOLD)),
                 Span::styled("· ⎇ ", Style::new().fg(ACCENT)),
                 Span::styled(branch, Style::new().add_modifier(Modifier::BOLD)),
             ];
@@ -1087,7 +1537,7 @@ impl App {
             title.push(Span::raw(" "));
             b = b.title(Line::from(title));
         } else {
-            b = b.title(Span::styled(" Git ", Style::new().add_modifier(Modifier::BOLD)));
+            b = b.title(Span::styled(" ▾ Git ", Style::new().add_modifier(Modifier::BOLD)));
         }
         let inner = b.inner(area);
         f.render_widget(b, area);
@@ -1356,10 +1806,38 @@ impl App {
     fn render_graph(&mut self, f: &mut Frame, area: Rect) {
         let focused = self.focus == Focus::Sidebar && self.section == Section::Graph;
         self.hit.graph_area = area;
+        if self.collapsed_cards.contains(&Card::Graph) {
+            self.hit.card_titles.push((Card::Graph, Rect::new(area.x, area.y, area.width, 1)));
+            render_collapsed_card(
+                f,
+                area,
+                vec![Span::styled(format!(" ▸ {} ", i18n::tr("Graphe")), Style::new().add_modifier(Modifier::BOLD))],
+                vec![],
+            );
+            return;
+        }
         let scope = if self.all_branches { i18n::tr("toutes les branches") } else { i18n::tr("branche courante") };
-        let b = block(i18n::tr("Graphe"), focused).title(Line::from(Span::styled(format!(" {scope} "), dim())).right_aligned());
+        let scope_text = format!(" {scope} ");
+        let scope_w = scope_text.width() as u16;
+        let title = format!("▾ {}", i18n::tr("Graphe"));
+        let b = block(&title, focused).title(Line::from(Span::styled(scope_text, dim())).right_aligned());
         let inner = b.inner(area);
         f.render_widget(b, area);
+        // Zone cliquable « toutes les branches » exclue du titre repliable et du glisser.
+        let title_w = if area.width > scope_w + 2 {
+            let sx = area.right().saturating_sub(1 + scope_w);
+            self.hit.buttons.push((Action::ToggleAllBranches, Rect::new(sx, area.y, scope_w, 1)));
+            area.width.saturating_sub(1 + scope_w)
+        } else {
+            area.width.saturating_sub(1)
+        };
+        if title_w > 0 {
+            let title_rect = Rect::new(area.x, area.y, title_w, 1);
+            self.hit.card_titles.push((Card::Graph, title_rect));
+            if !self.collapsed_cards.contains(&Card::Git) {
+                self.hit.graph_border = Some(title_rect);
+            }
+        }
         let Some(project) = self.project() else { return };
         if project.graph.is_empty() {
             let text = if project.repo.is_some() { i18n::tr("Aucun commit pour l'instant") } else { "" };
@@ -2321,6 +2799,7 @@ fn help_lines() -> Vec<Line<'static>> {
         Row::Blank,
         head(i18n::tr("Panneau git (Alt+Maj+G, Échap pour revenir au terminal)")),
         key("Tab · ↑ ↓", i18n::tr("section suivante · se déplacer")),
+        key("-", i18n::tr("replier ou déplier la carte")),
         key("t · T · ← →", i18n::tr("onglets Modifs/Fichiers/Markdown · replier/déplier")),
         key(i18n::tr("Entrée"), i18n::tr("ouvrir le projet / le diff du fichier / le commit")),
         key(i18n::tr("espace (ou s) · u"), i18n::tr("indexer ou retirer de l'index · retirer")),
@@ -2860,5 +3339,192 @@ mod tests {
                 "le thème sélectionné doit rester visible après défilement"
             );
         });
+    }
+
+    #[test]
+    fn sidebar_layout_thresholds_and_rail_mode() {
+        // Largeur suffisante (> 60) : dépliée ou rail selon l'état mémorisé.
+        assert_eq!(sidebar_layout(140, false, 42), SidebarMode::Expanded(42));
+        assert_eq!(sidebar_layout(140, true, 42), SidebarMode::Rail);
+        assert_eq!(sidebar_layout(61, false, 42), SidebarMode::Expanded(31));
+        assert_eq!(sidebar_layout(61, true, 42), SidebarMode::Rail);
+
+        // Fenêtre étroite (30..=60) : rail automatique même si non repliée.
+        assert_eq!(sidebar_layout(60, false, 42), SidebarMode::Rail);
+        assert_eq!(sidebar_layout(45, false, 42), SidebarMode::Rail);
+        assert_eq!(sidebar_layout(30, false, 42), SidebarMode::Rail);
+
+        // Très étroite (< 30) : masquée.
+        assert_eq!(sidebar_layout(29, false, 42), SidebarMode::Hidden);
+        assert_eq!(sidebar_layout(29, true, 42), SidebarMode::Hidden);
+    }
+
+    #[test]
+    fn rail_width_invariant_and_project_clipping_keeps_active() {
+        // Initiales de largeur 2 (CJK, émoji), combinantes et vides ramenées à 1 colonne.
+        assert_eq!(project_initial("terminux"), 'T');
+        assert_eq!(project_initial("école"), 'É');
+        assert_eq!(project_initial("漢字"), '·');
+        assert_eq!(project_initial("🚀rocket"), '·');
+        assert_eq!(project_initial(""), '·');
+        assert_eq!(project_initial("   "), '·');
+
+        // Badges git et agents.
+        assert_eq!(git_changes_badge(0), "✓");
+        assert_eq!(git_changes_badge(7), "±7");
+        assert_eq!(git_changes_badge(42), "±42");
+        assert_eq!(git_changes_badge(99), "±99");
+        assert_eq!(git_changes_badge(100), "99+");
+        assert_eq!(rail_agents_badge(3), "⚙3");
+        assert_eq!(rail_agents_badge(9), "⚙9");
+        assert_eq!(rail_agents_badge(10), "⚙+");
+
+        let projects: Vec<RailProject> = [
+            ("alpha", Activity::Running, 0),
+            ("漢字", Activity::Done, 2),
+            ("🚀app", Activity::Bell, 0),
+            ("delta", Activity::None, 1),
+            ("epsilon", Activity::None, 0),
+            ("zeta", Activity::Running, 0),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, (name, act, ag))| RailProject {
+            index: i,
+            name: (*name).into(),
+            active: i == 5,
+            activity: *act,
+            active_agents: *ag,
+        })
+        .collect();
+
+        // Hauteur contrainte : 1 (») + max 3 projets + 1 (───) + 1 (agents) + 1 (git) = 7 lignes.
+        for changes in [0, 7, 42, 150] {
+            for running in [0, 3, 12] {
+                let rows = build_rail_rows(7, &projects, 3, running, true, changes, true, true);
+                assert_eq!(rows.len(), 7);
+                for (r_idx, row) in rows.iter().enumerate() {
+                    assert!(
+                        row.line.width() <= 3,
+                        "ligne rail {r_idx} dépasse 3 colonnes ({}) : {:?}",
+                        row.line.width(),
+                        row.line
+                    );
+                }
+                assert_eq!(rows[0].hit, Some(RailHit::Expand));
+                // Le projet actif (index 5) doit rester visible malgré la coupure à 3 projets.
+                let shown_projects: Vec<usize> = rows
+                    .iter()
+                    .filter_map(|r| match r.hit {
+                        Some(RailHit::Project(i)) => Some(i),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(shown_projects, vec![3, 4, 5]);
+                assert_eq!(rows[4].hit, None); // séparateur
+                assert_eq!(rows[5].hit, Some(RailHit::Agents));
+                assert_eq!(rows[6].hit, Some(RailHit::Git));
+            }
+        }
+
+        // Sans agents ni dépôt git : pas de séparateur ni d'indicateurs en bas.
+        let rows_plain = build_rail_rows(20, &projects, 0, 0, false, 0, false, false);
+        assert_eq!(rows_plain.len(), 1 + projects.len());
+        for row in &rows_plain {
+            assert!(row.line.width() <= 3);
+        }
+    }
+
+    #[test]
+    fn sidebar_card_rects_redistributes_freed_height() {
+        let area = Rect::new(0, 0, 42, 40);
+        let mut collapsed = HashSet::new();
+
+        // Tout déplié sans agents, hauteur graphe mémorisée = 10.
+        let r = sidebar_card_rects(area, 3, 0, Some(10), &collapsed);
+        assert_eq!(r.projects.height, 5); // 3 + 2
+        assert!(r.agents.is_none());
+        assert_eq!(r.git.height, 25);
+        assert_eq!(r.graph.unwrap().height, 10);
+        assert_eq!(r.graph.unwrap().bottom(), area.bottom());
+
+        // Projets replié : ses 4 lignes libérées vont à Git (graphe garde 10).
+        collapsed.insert(Card::Projects);
+        let r = sidebar_card_rects(area, 3, 0, Some(10), &collapsed);
+        assert_eq!(r.projects.height, 1);
+        assert_eq!(r.git.height, 29);
+        assert_eq!(r.graph.unwrap().height, 10);
+
+        // Agents visible et replié : 1 ligne.
+        collapsed.insert(Card::Agents);
+        let r = sidebar_card_rects(area, 3, 2, Some(10), &collapsed);
+        assert_eq!(r.projects.height, 1);
+        assert_eq!(r.agents.unwrap().height, 1);
+        assert_eq!(r.git.height, 28);
+        assert_eq!(r.graph.unwrap().height, 10);
+
+        // Graphe replié, Git déplié : Git prend tout le reste sauf 1 ligne pour Graphe.
+        collapsed.clear();
+        collapsed.insert(Card::Graph);
+        let r = sidebar_card_rects(area, 3, 0, Some(10), &collapsed);
+        assert_eq!(r.projects.height, 5);
+        assert_eq!(r.git.height, 34);
+        assert_eq!(r.graph.unwrap().height, 1);
+        assert_eq!(r.graph.unwrap().bottom(), area.bottom());
+
+        // Git replié, Graphe déplié : Graphe prend tout le reste sauf 1 ligne pour Git.
+        collapsed.clear();
+        collapsed.insert(Card::Git);
+        let r = sidebar_card_rects(area, 3, 0, Some(10), &collapsed);
+        assert_eq!(r.projects.height, 5);
+        assert_eq!(r.git.height, 1);
+        assert_eq!(r.graph.unwrap().height, 34);
+        assert_eq!(r.graph.unwrap().bottom(), area.bottom());
+
+        // Git et Graphe tous deux repliés : 1 ligne chacun, espace restant vide en bas.
+        collapsed.insert(Card::Graph);
+        let r = sidebar_card_rects(area, 3, 0, Some(10), &collapsed);
+        assert_eq!(r.projects.height, 5);
+        assert_eq!(r.git.height, 1);
+        assert_eq!(r.graph.unwrap().height, 1);
+        assert_eq!(r.graph.unwrap().bottom(), 7);
+        assert!(r.graph.unwrap().bottom() < area.bottom());
+    }
+
+    #[test]
+    fn collapsed_cards_and_rail_render_hit_rects_cleanly() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = crate::app::tests::test_app_with_projects();
+        app.sidebar_collapsed = false;
+        app.collapsed_cards.clear();
+        app.collapsed_cards.insert(Card::Projects);
+        app.collapsed_cards.insert(Card::Graph);
+        app.modal = Modal::None;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        // Zones cliquables des titres présentes, sans recouvrement avec « et +.
+        let proj_title = app.hit.card_titles.iter().find(|(c, _)| *c == Card::Projects).map(|(_, r)| *r).unwrap();
+        let collapse_btn = app.hit.collapse_sidebar.unwrap();
+        let add_btn = app.hit.add_project.unwrap();
+        assert_eq!(proj_title.height, 1);
+        assert!(proj_title.right() <= collapse_btn.x);
+        assert!(collapse_btn.right() <= add_btn.x);
+        assert!(app.hit.card_titles.iter().any(|(c, _)| *c == Card::Git));
+        assert!(app.hit.card_titles.iter().any(|(c, _)| *c == Card::Graph));
+        // Graphe replié : pas de bordure redimensionnable.
+        assert!(app.hit.graph_border.is_none());
+
+        // En mode rail : largeur 4, pas de bordure déplaçable, bouton déplier cliquable.
+        app.sidebar_collapsed = true;
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert_eq!(app.hit.sidebar_area.width, RAIL_WIDTH);
+        assert!(app.hit.sidebar_border.is_none());
+        assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Expand));
+        assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Project(0)));
+        assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Project(1)));
     }
 }
