@@ -131,6 +131,11 @@ It comes in two flavours with the same features:
   from the command palette (**Settings: setup assistant…**) or, in the desktop
   app, from the main menu.
 - **Command palette** (Ctrl+Space): every action, searchable, with its shortcut.
+- **Slim rail & collapsible cards**: collapse the sidebar into a slim rail
+  (**Alt+Shift+B**, or `«` in the terminal flavour) that keeps project initials,
+  activity dots, active agents and the git change count, and collapse any
+  sidebar card (Projects, Agents, Git, Graph) down to its title line by clicking
+  its header or pressing **-** (in the terminal flavour).
 - **Same shortcuts in both flavours**: Alt+Shift+letter.
 - **Themes**, shared by both flavours: Adwaita dark and light, Catppuccin Mocha,
   Dracula, Gruvbox, Nord, Solarized dark and light, Tokyo Night, or your system or
@@ -189,7 +194,7 @@ sidetty agent --name "Review" -- <cmd>       # wrap a background agent (or sidet
 | Agents panel (or history) | Alt+Shift+A |
 | Git panel / commit message | Alt+Shift+G / Alt+Shift+C |
 | Project files (tree) | Alt+Shift+F |
-| Sidebar / refresh git | Alt+Shift+B / Alt+Shift+R |
+| Sidebar (expand / slim rail) / refresh git | Alt+Shift+B / Alt+Shift+R |
 | Help / quit | Alt+Shift+H / Alt+Shift+Q |
 
 The desktop app also accepts Ctrl+Shift+T, W, D, E, Z, O, B, G and R. In the
@@ -202,6 +207,7 @@ In the git panel (Alt+Shift+G, Esc to go back to the terminal):
 | Key | Action |
 |---|---|
 | Tab · ↑ ↓ · Enter | next section · move · open (project, diff, file, commit) |
+| - | collapse or expand the focused card |
 | t · T · ← → | switch tab (Changes / Files / Markdown) · collapse / expand folder |
 | Space (or s) · u | stage or unstage · unstage |
 | x · X | discard the file's changes · all changes (with confirmation) |

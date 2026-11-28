@@ -137,6 +137,11 @@ Il existe en deux versions qui ont les mêmes fonctions :
   depuis le menu principal.
 - **Palette de commandes** (Ctrl+Espace) : toutes les actions, avec recherche et
   raccourci affiché.
+- **Rail fin et cartes repliables** : replie la barre latérale en un rail fin
+  (**Alt+Maj+B**, ou `«` dans la version terminal) qui garde les initiales et
+  pastilles des projets, les agents actifs et le compteur git, et replie chaque
+  carte (Projets, Agents, Git, Graphe) sur sa ligne de titre par un clic sur le
+  titre ou avec **-** (en version terminal).
 - **Mêmes raccourcis dans les deux versions** : Alt+Maj+lettre.
 - **Thèmes**, partagés par les deux versions : Adwaita sombre et clair, Catppuccin
   Mocha, Dracula, Gruvbox, Nord, Solarized sombre et clair, Tokyo Night, ou les
@@ -195,7 +200,7 @@ sidetty agent --name "Relecture" -- <cmd>    # lance un agent suivi (ou sidetty-
 | Carré des agents (ou historique) | Alt+Maj+A |
 | Panneau git / message de commit | Alt+Maj+G / Alt+Maj+C |
 | Fichiers du projet (arborescence) | Alt+Maj+F |
-| Barre latérale / actualiser git | Alt+Maj+B / Alt+Maj+R |
+| Barre latérale (dépliée / rail fin) / actualiser git | Alt+Maj+B / Alt+Maj+R |
 | Aide / quitter | Alt+Maj+H / Alt+Maj+Q |
 
 L'application de bureau accepte aussi Ctrl+Maj+T, W, D, E, Z, O, B, G et R. Dans
@@ -209,6 +214,7 @@ Dans le panneau git (Alt+Maj+G, Échap pour revenir au terminal) :
 | Touche | Action |
 |---|---|
 | Tab · ↑ ↓ · Entrée | section suivante · se déplacer · ouvrir (projet, diff, fichier, commit) |
+| - | replier ou déplier la carte active |
 | t · T · ← → | changer d'onglet (Modifs / Fichiers / Markdown) · replier / déplier un dossier |
 | Espace (ou s) · u | indexer ou retirer de l'index · retirer |
 | x · X | annuler les modifications du fichier · de tous (avec confirmation) |
