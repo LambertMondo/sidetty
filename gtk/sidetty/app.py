@@ -20,6 +20,7 @@ ACCELS = {
     "win.zoom-pane": ["<Ctrl><Shift>z", "<Alt><Shift>z"],
     "win.next-tab": ["<Alt><Shift>n"],
     "win.prev-tab": ["<Alt><Shift>p"],
+    "win.search-terminal": ["<Alt><Shift>s"],
     "win.add-project": ["<Ctrl><Shift>o", "<Alt><Shift>o"],
     "win.toggle-sidebar": ["<Ctrl><Shift>b", "<Alt><Shift>b"],
     "win.agents": ["<Alt><Shift>a"],

@@ -418,6 +418,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("sidebar-narrower", lambda: self._adjust_sidebar(-40)),
             ("graph-bigger", lambda: self._adjust_graph(60)),
             ("graph-smaller", lambda: self._adjust_graph(-60)),
+            ("search-terminal", lambda: self._with_view(lambda v: v.open_search())),
         ):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", lambda _a, _p, cb=callback: cb())
@@ -1004,6 +1005,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Terminal : égaliser les panneaux"), "", act("win.equalize")),
             (tr("Terminal : onglet suivant"), tr("Alt+Maj+N"), act("win.next-tab")),
             (tr("Terminal : onglet précédent"), tr("Alt+Maj+P"), act("win.prev-tab")),
+            (tr("Terminal : rechercher dans l'historique"), tr("Alt+Maj+S"), act("win.search-terminal")),
             (tr("Projet : ajouter un dossier…"), tr("Alt+Maj+O"), act("win.add-project")),
             (tr("Projet : suivant"), tr("Alt+Maj+PgSuiv"), act("win.next-project")),
             (tr("Projet : précédent"), tr("Alt+Maj+PgPréc"), act("win.prev-project")),
@@ -1254,6 +1256,8 @@ class SidettyWindow(Adw.ApplicationWindow):
                 (tr("Plein écran du panneau"), "<Alt><Shift>z"),
                 (tr("Aller au panneau voisin"), "<Alt><Shift>Left <Alt><Shift>Right"),
                 (tr("Onglet suivant / précédent"), "<Alt><Shift>n <Alt><Shift>p"),
+                (tr("Remonter / redescendre dans l'historique"), "<Shift>Page_Up <Shift>Page_Down <Shift>Home <Shift>End"),
+                (tr("Rechercher dans l'historique"), "<Alt><Shift>s"),
                 (tr("Projet suivant / précédent"), "<Alt><Shift>Page_Down <Alt><Shift>Page_Up"),
                 (tr("Ajouter un projet"), "<Alt><Shift>o"),
                 (tr("Carré des agents (ou historique)"), "<Alt><Shift>a"),

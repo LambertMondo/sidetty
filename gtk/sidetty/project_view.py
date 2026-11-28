@@ -192,6 +192,11 @@ class ProjectView(Gtk.Box):
                 tab.unzoom()
             tab.queue_rebalance(focus=tab.active)
 
+    def open_search(self):
+        tab = self.current_tab()
+        if tab is not None:
+            tab.open_search()
+
     def close_current_tab(self):
         page = self.tab_view.get_selected_page()
         if page is not None:

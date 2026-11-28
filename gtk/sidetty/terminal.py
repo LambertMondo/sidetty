@@ -1,5 +1,6 @@
 """Terminaux VTE (le moteur du terminal GNOME) et onglets divisibles en panneaux."""
 
+import math
 import os
 import shlex
 import signal
@@ -8,14 +9,19 @@ import time
 from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango, Vte
 
 from .command_watch import CommandWatch
-from .i18n import tr
+from .i18n import tr, tr_n
 from .logo import LogoArea
+from .terminal_logic import (
+    PCRE2_CASELESS,
+    PCRE2_MULTILINE,
+    PCRE2_UCP,
+    PCRE2_UTF,
+    page_scroll_target,
+    scroll_offset_lines,
+    search_flags,
+)
 
 BUSY_WINDOW = 1.5  # secondes : un programme qui vient d'écrire est « au travail »
-PCRE2_UTF = 0x00080000
-PCRE2_UCP = 0x00020000
-PCRE2_MULTILINE = 0x00000400
-PCRE2_CASELESS = 0x00000008
 URL_REGEX = r"""\b(?:https?|ftp|file)://[^\s<>"'`]*[^\s<>"'`.,;:!?)\]}]"""
 
 def _rgba(spec):
@@ -358,6 +364,260 @@ class Pane(Gtk.Overlay):
         terminal.connect("map", lambda *_: self._queue_logo(delay=400))
         terminal.connect("notify::height-request", lambda *_: self._queue_logo())
 
+        self._scroller = scroller
+        self._vadj = None
+        self._vadj_handlers = []
+        self._scroll_badge = Gtk.Button(
+            halign=Gtk.Align.END,
+            valign=Gtk.Align.START,
+            margin_top=8,
+            margin_end=14,
+            can_focus=False,
+            visible=False,
+        )
+        self._scroll_badge.add_css_class("flat")
+        self._scroll_badge.add_css_class("pill")
+        self._scroll_badge.add_css_class("scroll-badge")
+        self._scroll_badge.connect("clicked", self._on_scroll_badge_clicked)
+        self.add_overlay(self._scroll_badge)
+        terminal.connect("notify::vadjustment", lambda *_: self._bind_vadjustment())
+        self._bind_vadjustment()
+
+        self._search_bar = None
+        self._search_entry = None
+        self._search_hint = None
+        self._closing_search = False
+        self._bar_shift = None  # (ajustement, gestionnaire) en attente du défilement de VTE
+
+    def _vadjustment(self):
+        return self.terminal.get_vadjustment() or self._scroller.get_vadjustment()
+
+    def _bind_vadjustment(self):
+        adj = self._vadjustment()
+        if adj is self._vadj:
+            return
+        if self._vadj is not None:
+            for handler_id in self._vadj_handlers:
+                self._vadj.disconnect(handler_id)
+            self._vadj_handlers = []
+        self._vadj = adj
+        if adj is not None:
+            self._vadj_handlers = [
+                adj.connect("value-changed", self._update_scroll_badge),
+                adj.connect("changed", self._update_scroll_badge),
+            ]
+        self._update_scroll_badge()
+
+    def _update_scroll_badge(self, *_args):
+        adj = self._vadj
+        if adj is None:
+            self._scroll_badge.set_visible(False)
+            return
+        n = scroll_offset_lines(adj.get_upper(), adj.get_page_size(), adj.get_value())
+        if n > 0:
+            self._scroll_badge.set_label(
+                tr_n("↑ {n} ligne · Maj+Fin pour revenir", "↑ {n} lignes · Maj+Fin pour revenir", n)
+            )
+            self._scroll_badge.set_visible(True)
+        else:
+            self._scroll_badge.set_visible(False)
+
+    def _on_scroll_badge_clicked(self, *_args):
+        adj = self._vadjustment()
+        if adj is not None:
+            adj.set_value(adj.get_upper() - adj.get_page_size())
+        self.terminal.grab_focus()
+
+    # -- recherche dans l'historique ----------------------------------------- #
+
+    def _ensure_search_bar(self):
+        if self._search_bar is not None:
+            return
+        bar = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            halign=Gtk.Align.FILL,
+            valign=Gtk.Align.END,
+            visible=False,
+        )
+        bar.add_css_class("terminal-search-bar")
+
+        label = Gtk.Label(label=tr("Rechercher :"))
+        label.add_css_class("terminal-search-label")
+        bar.append(label)
+
+        entry = Gtk.Entry(hexpand=True, width_chars=8)
+        entry.connect("changed", self._on_search_changed)
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_search_key_pressed)
+        entry.add_controller(keys)
+        bar.append(entry)
+
+        hint = Gtk.Label(
+            label=tr("Entrée/↑ précédent · ↓ suivant · Échap fermer"),
+            ellipsize=Pango.EllipsizeMode.END,
+            xalign=1.0,
+        )
+        hint.add_css_class("terminal-search-hint")
+        hint.add_css_class("dim-label")
+        bar.append(hint)
+
+        self._search_bar = bar
+        self._search_entry = entry
+        self._search_hint = hint
+        self.add_overlay(bar)
+
+    def open_search(self):
+        self._ensure_search_bar()
+        if not self._search_bar.get_visible():
+            self._search_bar.set_visible(True)
+            if self._search_entry.get_text():
+                self._on_search_changed(self._search_entry)
+        self._search_entry.grab_focus()
+        self._search_entry.set_position(-1)
+
+    def close_search(self):
+        if self._search_bar is None or not self._search_bar.get_visible():
+            return
+        self._closing_search = True
+        try:
+            self._search_bar.set_visible(False)
+            self._search_entry.set_text("")
+            self._set_search_status(False)
+        finally:
+            self._closing_search = False
+        self.terminal.search_set_regex(None, 0)
+        self.terminal.unselect_all()
+        self.terminal.grab_focus()
+
+    def _set_search_status(self, not_found):
+        if self._search_hint is None:
+            return
+        if not_found:
+            self._search_hint.set_label(tr("Aucun résultat"))
+            self._search_hint.remove_css_class("dim-label")
+            self._search_hint.add_css_class("error")
+        else:
+            self._search_hint.set_label(tr("Entrée/↑ précédent · ↓ suivant · Échap fermer"))
+            self._search_hint.remove_css_class("error")
+            self._search_hint.add_css_class("dim-label")
+
+    def _on_search_changed(self, entry):
+        if self._closing_search:
+            return
+        text = entry.get_text()
+        if not text:
+            self.terminal.search_set_regex(None, 0)
+            self.terminal.unselect_all()
+            self._set_search_status(False)
+            return
+        try:
+            escaped = GLib.Regex.escape_string(text, -1)
+            regex = Vte.Regex.new_for_search(escaped, -1, search_flags(text))
+        except GLib.Error:
+            self.terminal.search_set_regex(None, 0)
+            self.terminal.unselect_all()
+            self._set_search_status(True)
+            return
+        self.terminal.search_set_regex(regex, 0)
+        self.terminal.search_set_wrap_around(True)
+        self.terminal.unselect_all()
+        before = self._vadj_value()
+        found = self.terminal.search_find_previous()
+        self._keep_match_above_bar(before)
+        self._set_search_status(not found)
+
+    def _search_step(self, previous):
+        if self._search_entry is None or not self._search_entry.get_text():
+            return
+        before = self._vadj_value()
+        found = self.terminal.search_find_previous() if previous else self.terminal.search_find_next()
+        self._keep_match_above_bar(before)
+        self._set_search_status(not found)
+
+    def _vadj_value(self):
+        adj = self._vadjustment()
+        return adj.get_value() if adj is not None else 0.0
+
+    def _keep_match_above_bar(self, before):
+        # Quand VTE fait défiler vers une occurrence, il l'amène au bord bas de la vue, sous la
+        # barre de recherche. Il le fait un peu plus tard (à son prochain cycle) : on attend ce
+        # défilement, puis on redescend du nombre de lignes que la barre recouvre.
+        adj = self._vadjustment()
+        if adj is None or self._search_bar is None:
+            return
+        self._cancel_bar_shift()
+
+        def on_value_changed(a):
+            self._cancel_bar_shift()
+            if abs(a.get_value() - before) < 0.5:
+                return
+            rows = math.ceil(self._search_bar.get_height() / max(1, self.terminal.get_char_height())) or 2
+
+            def shift():
+                a.set_value(min(a.get_upper() - a.get_page_size(), a.get_value() + rows))
+                return False
+
+            GLib.idle_add(shift)
+
+        token = (adj, adj.connect("value-changed", on_value_changed))
+        self._bar_shift = token
+
+        def expire():
+            # Pas de défilement dans la seconde : l'occurrence était déjà visible.
+            if self._bar_shift is token:
+                self._cancel_bar_shift()
+            return False
+
+        GLib.timeout_add(1000, expire)
+
+    def _cancel_bar_shift(self):
+        pending = self._bar_shift
+        if pending is not None:
+            adj, handler_id = pending
+            self._bar_shift = None
+            if adj.handler_is_connected(handler_id):
+                adj.disconnect(handler_id)
+        return False
+
+    def _scroll_page(self, direction):
+        adj = self._vadjustment()
+        if adj is None:
+            return
+        target = page_scroll_target(
+            adj.get_lower(),
+            adj.get_upper(),
+            adj.get_page_size(),
+            adj.get_value(),
+            direction,
+        )
+        adj.set_value(target)
+
+    def _on_search_key_pressed(self, _controller, keyval, _keycode, state):
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if mods == (Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SHIFT_MASK) and keyval in (Gdk.KEY_S, Gdk.KEY_s):
+            self._search_entry.grab_focus()
+            return True
+        if mods & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK):
+            return False
+        if keyval == Gdk.KEY_Escape:
+            self.close_search()
+            return True
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_Up):
+            self._search_step(previous=True)
+            return True
+        if keyval == Gdk.KEY_Down:
+            self._search_step(previous=False)
+            return True
+        if keyval == Gdk.KEY_Page_Up:
+            self._scroll_page(-1)
+            return True
+        if keyval == Gdk.KEY_Page_Down:
+            self._scroll_page(1)
+            return True
+        return False
+
     def _queue_logo(self, delay=250):
         if not self._logo_pending:
             self._logo_pending = True
@@ -462,6 +722,13 @@ class TerminalTab(Gtk.Box):
         if self.active is not None:
             self.active.grab_focus()
         return False
+
+    def open_search(self):
+        if self.active is None:
+            return
+        pane = self._pane_of(self.active)
+        if pane is not None:
+            pane.open_search()
 
     # -- division / fermeture ---------------------------------------------- #
 

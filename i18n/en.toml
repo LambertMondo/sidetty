@@ -650,6 +650,7 @@
 "↑ {n} lignes · Maj+Fin pour revenir" = "↑ {n} lines · Shift+End to return"
 "Maj+PgPréc/Suiv · Début/Fin" = "Shift+PgUp/PgDn · Home/End"
 "remonter / redescendre dans l'historique" = "scroll up / down in history"
+"Remonter / redescendre dans l'historique" = "Scroll up / down in history"
 
 # --- Recherche dans l'historique ---
 "Terminal : rechercher dans l'historique" = "Terminal: search history"
@@ -658,3 +659,4 @@
 "Entrée/↑ précédent · ↓ suivant · Échap fermer" = "Enter/↑ previous · ↓ next · Esc close"
 "Aucun résultat" = "No results"
 "rechercher dans l'historique" = "search history"
+"Rechercher dans l'historique" = "Search history"
