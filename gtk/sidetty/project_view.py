@@ -1,6 +1,7 @@
 """Zone principale d'un projet : ses onglets de terminaux et de diffs."""
 
 import os
+import time
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
@@ -61,9 +62,9 @@ class ProjectView(Gtk.Box):
         for widget in (title, hint, button):
             empty.append(widget)
 
-        # État des onglets (repos, programme lancé, au travail) : mis à jour régulièrement,
-        # car rien ne signale le lancement ou la fin d'une commande.
-        GLib.timeout_add(700, self._refresh_tab_states)
+        # État des onglets (repos, programme lancé, au travail) et fin des commandes longues :
+        # mis à jour régulièrement, car rien ne signale le lancement ou la fin d'une commande.
+        GLib.timeout_add(500, self._refresh_tab_states)
 
         self.stack = Gtk.Stack(vexpand=True)
         self.stack.add_named(tabs, "tabs")
@@ -95,11 +96,32 @@ class ProjectView(Gtk.Box):
         GLib.idle_add(tab.focus_active)
         return tab
 
+    def _is_terminal_visible(self, page, tab, term):
+        return (
+            self.window.is_project_visible(self.project)
+            and self.tab_view.get_selected_page() is page
+            and tab.is_terminal_visible(term)
+        )
+
+    def clear_selected_done(self):
+        page = self.tab_view.get_selected_page()
+        if page is not None:
+            page.set_indicator_icon(None)
+
     def _refresh_tab_states(self):
         if self.get_root() is None:
             return False  # vue fermée
+        now = time.monotonic()
         for tab in self.terminal_tabs():
             page = self.tab_view.get_page(tab)
+            for term in tab.terminals():
+                if term.has_exited:
+                    continue
+                done = term.cmd_watch.update(term.foreground_process(), now)
+                if done is not None and not self._is_terminal_visible(page, tab, term):
+                    name, secs = done
+                    page.set_indicator_icon(Gio.ThemedIcon.new("emblem-ok-symbolic"))
+                    self.window.on_long_command_done(self.project, name, secs)
             title = tab.title()
             if page.get_title() != title:
                 page.set_title(title)
@@ -160,6 +182,8 @@ class ProjectView(Gtk.Box):
         tab = self.current_tab()
         if tab is not None:
             tab.toggle_zoom()
+            if not tab.zoomed and self.window.active is self.project:
+                self.clear_selected_done()
 
     def equalize(self):
         tab = self.current_tab()
@@ -203,6 +227,8 @@ class ProjectView(Gtk.Box):
 
     def set_active(self, active):
         self.tab_view.set_shortcuts(TAB_SHORTCUTS if active else Adw.TabViewShortcuts.NONE)
+        if active:
+            self.clear_selected_done()
 
     # -- diffs et commits -------------------------------------------------- #
 
@@ -292,6 +318,8 @@ class ProjectView(Gtk.Box):
         if page is None:
             return
         page.set_needs_attention(False)
+        if self.window.active is self.project:
+            page.set_indicator_icon(None)
         child = page.get_child()
         if isinstance(child, TerminalTab):
             GLib.idle_add(child.focus_active)

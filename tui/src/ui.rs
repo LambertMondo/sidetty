@@ -991,9 +991,9 @@ impl App {
         let project = &self.projects[index];
         let buf = f.buffer_mut();
         for (i, tab) in project.tabs.iter().enumerate() {
-            // Contenu : numéro, état (○ repos, ● programme lancé, ⠋ au travail), nom, croix.
-            let (state, name) = match tab {
-                Tab::Term { active, root, zoomed } => {
+            // Contenu : numéro, état (○ repos ou ✓ terminé, ● programme lancé, ⠋ au travail), nom, croix.
+            let (state, done, name) = match tab {
+                Tab::Term { active, root, zoomed, done } => {
                     let pane = self.panes.get(active);
                     let state = pane.map(|p| p.state()).unwrap_or(PaneState::Idle);
                     let mut name = fit(&pane.map(|p| p.display_title()).unwrap_or_default(), 22);
@@ -1001,10 +1001,10 @@ impl App {
                     if count > 1 {
                         name = format!("{name} ⊞{count}{}", if *zoomed { " ⛶" } else { "" });
                     }
-                    (Some(state), name)
+                    (Some(state), *done, name)
                 }
-                Tab::Doc { title, .. } => (None, fit(title, 28)),
-                Tab::Agent { agent, .. } => (None, fit(&format!("◆ {}", agent.name), 28)),
+                Tab::Doc { title, .. } => (None, false, fit(title, 28)),
+                Tab::Agent { agent, .. } => (None, false, fit(&format!("◆ {}", agent.name), 28)),
             };
             let is_active = i == project.active_tab;
             let base = if is_active {
@@ -1012,15 +1012,21 @@ impl App {
             } else {
                 Style::new().fg(Color::Gray).bg(Color::Indexed(236))
             };
-            let state_style = match state {
-                _ if is_active => base,
-                Some(PaneState::Idle) => base.fg(Color::DarkGray),
-                Some(_) => base.fg(Color::Green),
-                None => base,
+            let (symbol, state_style) = match state {
+                Some(PaneState::Idle) if done => ("✓", if is_active { base } else { base.fg(Color::Green) }),
+                Some(s) => (
+                    s.symbol(),
+                    match s {
+                        _ if is_active => base,
+                        PaneState::Idle => base.fg(Color::DarkGray),
+                        _ => base.fg(Color::Green),
+                    },
+                ),
+                None => ("", base),
             };
             let mut parts: Vec<(String, Style)> = vec![(format!(" {} ", i + 1), base)];
-            if let Some(state) = state {
-                parts.push((format!("{} ", state.symbol()), state_style));
+            if state.is_some() {
+                parts.push((format!("{symbol} "), state_style));
             }
             parts.push((format!("{name} "), base));
             let close = (" × ".to_string(), if is_active { base } else { base.fg(Color::DarkGray) });
@@ -1110,7 +1116,7 @@ impl App {
                 self.hit.doc_area = Some(text);
             }
             Some(Tab::Agent { .. }) => unreachable!(),
-            Some(Tab::Term { root, active, zoomed }) => {
+            Some(Tab::Term { root, active, zoomed, .. }) => {
                 let active = *active;
                 let mut panes = Vec::new();
                 let mut seps = Vec::new();

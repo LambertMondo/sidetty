@@ -7,6 +7,7 @@ import time
 
 from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango, Vte
 
+from .command_watch import CommandWatch
 from .i18n import tr
 from .logo import LogoArea
 
@@ -42,6 +43,7 @@ class Terminal(Vte.Terminal):
         self.title = ""
         self.program_title = None  # titre posé par le programme en cours (ex. Claude Code)
         self.last_output = 0.0
+        self.cmd_watch = CommandWatch()
         self._popover = None
         self._menu_link = None
 
@@ -448,6 +450,9 @@ class TerminalTab(Gtk.Box):
 
     def running_processes(self):
         return [name for name in (t.foreground_process() for t in self.terminals()) if name]
+
+    def is_terminal_visible(self, terminal):
+        return not self.zoomed or terminal is self.active
 
     def focus_active(self):
         if self.active is not None:

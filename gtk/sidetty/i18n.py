@@ -91,7 +91,7 @@ def _substitute(template, values):
     )
 
 
-def tr(s, **kw) -> str:
+def tr(s, /, **kw) -> str:
     """Traduit `s` et remplace littéralement chaque `{nom}` fourni."""
     template = _get_catalog().get(s, s) if _lang == "en" else s
     return _substitute(template, kw)

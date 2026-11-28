@@ -71,6 +71,48 @@ impl EventListener for Listener {
 
 /// Délai pendant lequel un programme qui vient d'écrire est considéré « au travail ».
 pub const BUSY_WINDOW: Duration = Duration::from_millis(1500);
+/// Durée minimale (en secondes) d'une commande avant notification de fin hors de vue.
+pub const LONG_COMMAND_SECS: u64 = 10;
+
+/// Suit la durée de la commande au premier plan dans un terminal.
+/// Un changement de nom en cours de route ne réinitialise pas le début.
+#[derive(Default, Debug)]
+pub struct CommandWatch {
+    running: Option<(String, Instant)>,
+}
+
+impl CommandWatch {
+    pub fn update(&mut self, fg: Option<&str>, now: Instant) -> Option<(String, u64)> {
+        match (fg, &self.running) {
+            (Some(name), None) => {
+                self.running = Some((name.to_string(), now));
+                None
+            }
+            (Some(_), Some(_)) => None,
+            (None, Some(_)) => {
+                let (name, started) = self.running.take()?;
+                let secs = now.saturating_duration_since(started).as_secs();
+                if secs >= LONG_COMMAND_SECS { Some((name, secs)) } else { None }
+            }
+            (None, None) => None,
+        }
+    }
+}
+
+/// Formate une durée de commande (« 9 s », « 1 min 15 s », « 1 h 2 min »).
+pub fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        crate::i18n::trf("{s} s", &[("s", &secs.to_string())])
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        crate::i18n::trf("{m} min {s} s", &[("m", &m.to_string()), ("s", &s.to_string())])
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        crate::i18n::trf("{h} h {m} min", &[("h", &h.to_string()), ("m", &m.to_string())])
+    }
+}
 
 /// État d'un terminal, affiché dans les onglets.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -120,6 +162,7 @@ pub struct Pane {
     /// Dernière sortie reçue : « travaille » si récente.
     pub last_output: Instant,
     fg_cache: RefCell<(Instant, Option<String>)>,
+    pub cmd_watch: CommandWatch,
     pub start_dir: PathBuf,
     child_pid: u32,
     master_fd: i32,
@@ -181,6 +224,7 @@ impl Pane {
             program_title: None,
             last_output: Instant::now(),
             fg_cache: RefCell::new((Instant::now() - Duration::from_secs(1), None)),
+            cmd_watch: CommandWatch::default(),
             start_dir: cwd.to_path_buf(),
             child_pid,
             master_fd,
@@ -742,5 +786,42 @@ mod tests {
         sel.update(Point::new(Line(0), Column(0)), Side::Right);
         sel.include_all();
         assert_eq!(term.selection_to_string().as_deref(), Some("un d"));
+    }
+
+    #[test]
+    fn command_watch_transitions() {
+        let t0 = Instant::now();
+        let mut watch = CommandWatch::default();
+
+        // Au repos : rien.
+        assert_eq!(watch.update(None, t0), None);
+        assert_eq!(watch.update(None, t0 + Duration::from_secs(20)), None);
+
+        // Commande courte (< 10 s) : rien.
+        assert_eq!(watch.update(Some("ls"), t0 + Duration::from_secs(21)), None);
+        assert_eq!(watch.update(None, t0 + Duration::from_secs(30)), None);
+
+        // Commande longue (>= 10 s) : notification avec nom et durée.
+        assert_eq!(watch.update(Some("pytest"), t0 + Duration::from_secs(40)), None);
+        assert_eq!(watch.update(None, t0 + Duration::from_secs(50)), Some(("pytest".into(), 10)));
+        assert_eq!(watch.update(None, t0 + Duration::from_secs(70)), None);
+
+        // Changement de nom en cours de route : le nom et l'instant de départ sont gardés.
+        assert_eq!(watch.update(Some("cargo"), t0 + Duration::from_secs(100)), None);
+        assert_eq!(watch.update(Some("rustc"), t0 + Duration::from_secs(108)), None);
+        assert_eq!(watch.update(Some("ld"), t0 + Duration::from_secs(114)), None);
+        assert_eq!(watch.update(None, t0 + Duration::from_secs(115)), Some(("cargo".into(), 15)));
+    }
+
+    #[test]
+    fn format_duration_expected_strings() {
+        assert_eq!(format_duration(0), "0 s");
+        assert_eq!(format_duration(9), "9 s");
+        assert_eq!(format_duration(59), "59 s");
+        assert_eq!(format_duration(60), "1 min 0 s");
+        assert_eq!(format_duration(75), "1 min 15 s");
+        assert_eq!(format_duration(3599), "59 min 59 s");
+        assert_eq!(format_duration(3600), "1 h 0 min");
+        assert_eq!(format_duration(3725), "1 h 2 min");
     }
 }

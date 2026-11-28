@@ -44,6 +44,8 @@ const AGENTS_CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
 const AGENT_LOG_POLL: Duration = Duration::from_millis(350);
 const FILES_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const VIEWER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Cadence d'interrogation des commandes au premier plan (fin de commande longue).
+const CMD_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 /// Cadence de redessin pendant qu'un agent tourne (indicateur animé, durées) : pas 60 images/s.
 const AGENTS_ANIM: Duration = Duration::from_millis(250);
 /// Délai maximal entre deux clics gauches pour un double ou triple clic.
@@ -191,7 +193,7 @@ pub enum Activity {
 }
 
 pub enum Tab {
-    Term { root: Node, active: PaneId, zoomed: bool },
+    Term { root: Node, active: PaneId, zoomed: bool, done: bool },
     Doc { key: String, title: String, subtitle: String, lines: Vec<Line<'static>>, scroll: usize, loading: bool },
     Agent {
         key: String,
@@ -779,6 +781,7 @@ pub struct App {
     last_files_poll: Instant,
     last_md_poll: Instant,
     last_viewer_check: Instant,
+    last_cmd_watch: Instant,
 }
 
 impl App {
@@ -854,6 +857,7 @@ impl App {
             last_files_poll: now - FILES_POLL_INTERVAL,
             last_md_poll: now - FILES_POLL_INTERVAL,
             last_viewer_check: now,
+            last_cmd_watch: now,
         };
         if agents_enabled {
             let dir = agents::agents_dir();
@@ -959,6 +963,7 @@ impl App {
             let dir = project.path.clone();
             self.new_tab(Some(dir));
         }
+        self.clear_active_tab_done();
         self.request_refresh(index, Duration::ZERO, false);
         let name = self.projects[index].name.clone();
         let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::SetTitle(format!("{name} — sidetty")));
@@ -1097,7 +1102,7 @@ impl App {
         let size = self.content_size();
         if let Some(id) = self.spawn_pane(&project_path, &cwd, size) {
             let project = &mut self.projects[index];
-            project.tabs.push(Tab::Term { root: Node::Leaf(id), active: id, zoomed: false });
+            project.tabs.push(Tab::Term { root: Node::Leaf(id), active: id, zoomed: false, done: false });
             project.active_tab = project.tabs.len() - 1;
             self.focus = Focus::Main;
         }
@@ -1183,7 +1188,7 @@ impl App {
         let project_path = self.projects[index].path.clone();
         if let Some(id) = self.spawn_pane(&project_path, &cwd, size) {
             let project = &mut self.projects[index];
-            if let Some(Tab::Term { root, active, zoomed }) = project.tabs.get_mut(project.active_tab) {
+            if let Some(Tab::Term { root, active, zoomed, .. }) = project.tabs.get_mut(project.active_tab) {
                 root.split(target, id, dir);
                 *active = id;
                 *zoomed = false;
@@ -1211,7 +1216,7 @@ impl App {
         let project = &mut self.projects[index];
         let mut empty_tab = None;
         for (t, tab) in project.tabs.iter_mut().enumerate() {
-            if let Tab::Term { root, active, zoomed } = tab {
+            if let Tab::Term { root, active, zoomed, .. } = tab {
                 if root.panes().contains(&id) {
                     if root.remove(id) {
                         if *active == id {
@@ -1229,6 +1234,9 @@ impl App {
             project.tabs.remove(t);
             if project.active_tab >= project.tabs.len() {
                 project.active_tab = project.tabs.len().saturating_sub(1);
+            }
+            if Some(index) == self.active {
+                self.clear_active_tab_done();
             }
         }
         self.dirty = true;
@@ -1285,6 +1293,7 @@ impl App {
                 }
             }
         }
+        self.clear_active_tab_done();
         self.dirty = true;
     }
 
@@ -1297,7 +1306,16 @@ impl App {
                 }
             }
         }
+        self.clear_active_tab_done();
         self.dirty = true;
+    }
+
+    fn clear_active_tab_done(&mut self) {
+        if let Some(project) = self.project_mut() {
+            if let Some(Tab::Term { done, .. }) = project.tabs.get_mut(project.active_tab) {
+                *done = false;
+            }
+        }
     }
 
     fn select_tab(&mut self, index: usize) {
@@ -1306,6 +1324,7 @@ impl App {
                 project.active_tab = index;
             }
         }
+        self.clear_active_tab_done();
         self.focus = Focus::Main;
         self.dirty = true;
     }
@@ -1317,6 +1336,7 @@ impl App {
                 project.active_tab = ((project.active_tab as isize + step).rem_euclid(n)) as usize;
             }
         }
+        self.clear_active_tab_done();
         self.dirty = true;
     }
 
@@ -1373,11 +1393,81 @@ impl App {
 
     fn toggle_zoom(&mut self) {
         if let Some(project) = self.project_mut() {
-            if let Some(Tab::Term { zoomed, .. }) = project.tabs.get_mut(project.active_tab) {
+            if let Some(Tab::Term { zoomed, done, .. }) = project.tabs.get_mut(project.active_tab) {
                 *zoomed = !*zoomed;
+                if !*zoomed {
+                    *done = false;
+                }
             }
         }
         self.dirty = true;
+    }
+
+    /// Indique si ce terminal est actuellement sous les yeux de l'utilisateur.
+    fn is_pane_visible(&self, project_idx: usize, tab_idx: usize, pane_id: PaneId) -> bool {
+        if !self.focused_window || self.active != Some(project_idx) {
+            return false;
+        }
+        let project = &self.projects[project_idx];
+        if project.active_tab != tab_idx {
+            return false;
+        }
+        match project.tabs.get(tab_idx) {
+            Some(Tab::Term { active, zoomed, .. }) => !zoomed || *active == pane_id,
+            _ => false,
+        }
+    }
+
+    fn notify_command_done(&mut self, project_idx: usize, tab_idx: usize, name: &str, secs: u64) {
+        if let Some(Tab::Term { done, .. }) = self.projects[project_idx].tabs.get_mut(tab_idx) {
+            *done = true;
+        }
+        let duration = crate::pane::format_duration(secs);
+        let is_active_project = self.active == Some(project_idx);
+        let msg = if is_active_project {
+            i18n::trf("{name} terminé ({duration})", &[("name", name), ("duration", &duration)])
+        } else {
+            let project_name = self.projects[project_idx].name.clone();
+            i18n::trf(
+                "{name} terminé dans {project} ({duration})",
+                &[("name", name), ("project", &project_name), ("duration", &duration)],
+            )
+        };
+        self.toast(msg);
+        if !is_active_project && self.projects[project_idx].activity != Activity::Bell {
+            self.projects[project_idx].activity = Activity::Done;
+        }
+        if !self.focused_window {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(b"\x07");
+            let _ = out.flush();
+        }
+        self.dirty = true;
+    }
+
+    fn poll_command_watches(&mut self, now: Instant) {
+        let mut finished = Vec::new();
+        for (p_idx, project) in self.projects.iter().enumerate() {
+            for (t_idx, tab) in project.tabs.iter().enumerate() {
+                if let Tab::Term { root, .. } = tab {
+                    for pane_id in root.panes() {
+                        let Some(pane) = self.panes.get_mut(&pane_id) else { continue };
+                        if pane.exited {
+                            continue;
+                        }
+                        let fg = pane.foreground_process();
+                        if let Some((name, secs)) = pane.cmd_watch.update(fg.as_deref(), now) {
+                            finished.push((p_idx, t_idx, pane_id, name, secs));
+                        }
+                    }
+                }
+            }
+        }
+        for (p_idx, t_idx, pane_id, name, secs) in finished {
+            if !self.is_pane_visible(p_idx, t_idx, pane_id) {
+                self.notify_command_done(p_idx, t_idx, &name, secs);
+            }
+        }
     }
 
     fn running_processes(&self) -> Vec<String> {
@@ -2907,6 +2997,10 @@ impl App {
                 _ => {}
             }
         }
+        if now.duration_since(self.last_cmd_watch) >= CMD_WATCH_INTERVAL {
+            self.last_cmd_watch = now;
+            self.poll_command_watches(now);
+        }
         // Rechargement automatique de la colonne d'aperçu (vérification légère toutes les secondes).
         if now.duration_since(self.last_viewer_check) >= VIEWER_CHECK_INTERVAL {
             self.last_viewer_check = now;
@@ -2957,6 +3051,7 @@ impl App {
             Event::Paste(text) => self.handle_paste(&text),
             Event::FocusGained => {
                 self.focused_window = true;
+                self.clear_active_tab_done();
                 if let Some(i) = self.active {
                     self.request_refresh(i, Duration::ZERO, false);
                 }
@@ -4787,6 +4882,7 @@ pub(crate) mod tests {
             last_files_poll: now,
             last_md_poll: now,
             last_viewer_check: now,
+            last_cmd_watch: now,
         };
 
         let items = vec![setup::InstructionItem {
@@ -4923,6 +5019,7 @@ pub(crate) mod tests {
             last_files_poll: now,
             last_md_poll: now,
             last_viewer_check: now,
+            last_cmd_watch: now,
         }
     }
 
@@ -5107,7 +5204,7 @@ pub(crate) mod tests {
     #[test]
     fn focused_pane_loses_and_regains_focus_around_palette_and_window() {
         let mut app = test_app_with_projects();
-        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(7), active: 7, zoomed: false });
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(7), active: 7, zoomed: false, done: false });
         app.projects[0].active_tab = 0;
         app.sync_pane_focus();
         assert_eq!(app.focused_pane(), Some(7));
@@ -5176,5 +5273,62 @@ pub(crate) mod tests {
         assert_eq!(host_cursor_style(Some((CursorShape::HollowBlock, true))), SetCursorStyle::DefaultUserShape);
         assert_eq!(host_cursor_style(Some((CursorShape::Hidden, false))), SetCursorStyle::DefaultUserShape);
         assert_eq!(host_cursor_style(None), SetCursorStyle::DefaultUserShape);
+    }
+
+    #[test]
+    fn long_command_visibility_and_done_mark_lifecycle() {
+        let mut app = test_app_with_projects();
+        // Projet 0 : deux onglets (onglet 0 avec deux panneaux 1 et 2, onglet 1 avec panneau 3).
+        let mut root = Node::Leaf(1);
+        root.split(1, 2, Dir::Horizontal);
+        app.projects[0].tabs.push(Tab::Term { root, active: 1, zoomed: false, done: false });
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(3), active: 3, zoomed: false, done: false });
+        app.projects[0].active_tab = 0;
+        // Projet 1 : un onglet avec panneau 4.
+        app.projects[1].tabs.push(Tab::Term { root: Node::Leaf(4), active: 4, zoomed: false, done: false });
+        app.projects[1].active_tab = 0;
+
+        // Visibilité : les deux panneaux de l'onglet actif sont visibles tant que non zoomé.
+        assert!(app.is_pane_visible(0, 0, 1));
+        assert!(app.is_pane_visible(0, 0, 2));
+        assert!(!app.is_pane_visible(0, 1, 3));
+        assert!(!app.is_pane_visible(1, 0, 4));
+
+        // Plein écran sur le panneau 1 : le panneau 2 n'est plus visible.
+        if let Tab::Term { zoomed, .. } = &mut app.projects[0].tabs[0] {
+            *zoomed = true;
+        }
+        assert!(app.is_pane_visible(0, 0, 1));
+        assert!(!app.is_pane_visible(0, 0, 2));
+
+        // Fenêtre sans focus : rien n'est sous les yeux.
+        app.focused_window = false;
+        assert!(!app.is_pane_visible(0, 0, 1));
+        app.focused_window = true;
+
+        // Notification sur un onglet inactif du projet actif : coche + toast, sans changer activity.
+        app.notify_command_done(0, 1, "pytest", 75);
+        assert!(matches!(app.projects[0].tabs[1], Tab::Term { done: true, .. }));
+        assert_eq!(app.projects[0].activity, Activity::None);
+        assert!(app.toast.as_ref().is_some_and(|(m, _, _)| m.contains("pytest") && m.contains("1 min 15 s")));
+
+        // Sélectionner l'onglet retire la coche.
+        app.select_tab(1);
+        assert!(matches!(app.projects[0].tabs[1], Tab::Term { done: false, .. }));
+
+        // Notification sur un autre projet : coche + toast avec nom du projet + Activity::Done.
+        app.notify_command_done(1, 0, "cargo", 3725);
+        assert!(matches!(app.projects[1].tabs[0], Tab::Term { done: true, .. }));
+        assert_eq!(app.projects[1].activity, Activity::Done);
+        assert!(app.toast.as_ref().is_some_and(|(m, _, _)| m.contains("cargo") && m.contains("beta") && m.contains("1 h 2 min")));
+
+        // Activity::Bell n'est pas écrasée par Activity::Done.
+        app.projects[1].activity = Activity::Bell;
+        app.notify_command_done(1, 0, "make", 12);
+        assert_eq!(app.projects[1].activity, Activity::Bell);
+
+        // Activer le projet 1 retire la coche de son onglet sélectionné.
+        app.activate(1);
+        assert!(matches!(app.projects[1].tabs[0], Tab::Term { done: false, .. }));
     }
 }

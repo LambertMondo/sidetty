@@ -7,6 +7,7 @@ from gi.repository import Adw, Gio, GLib, Gtk
 
 from . import agents as agent_mod
 from .agents_panel import AgentsPanel
+from .command_watch import format_duration
 from .git_panel import GitPanel
 from .gitrepo import Repo
 from .i18n import tr
@@ -459,6 +460,8 @@ class SidettyWindow(Adw.ApplicationWindow):
         view.set_active(True)
         self.main_stack.set_visible_child(view)
         project.activity = None
+        if self.is_active():
+            self.app.withdraw_notification(f"done-{project.path}")
         if previous is not None:
             self.projects_panel.update(previous)
         self.projects_panel.update(project)
@@ -579,13 +582,34 @@ class SidettyWindow(Adw.ApplicationWindow):
         notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
         self.app.send_notification(f"bell-{project.path}", notification)
 
+    def on_long_command_done(self, project, name, secs):
+        duration = format_duration(secs)
+        if project is self.active:
+            message = tr("{name} terminé ({duration})", name=name, duration=duration)
+        else:
+            message = tr("{name} terminé dans {project} ({duration})", name=name, project=project.name, duration=duration)
+        self.toast(message)
+        if project is not self.active and project.activity != "bell":
+            project.activity = "done"
+            self.projects_panel.update(project)
+            self.sidebar_rail.refresh()
+        if not self.is_active():
+            notification = Gio.Notification.new(f"Sidetty — {project.name}")
+            notification.set_body(message)
+            notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
+            self.app.send_notification(f"done-{project.path}", notification)
+
     def _on_active_changed(self, *_args):
         if self.is_active() and self.active is not None:
             if self.active.activity:
                 self.active.activity = None
                 self.projects_panel.update(self.active)
                 self.sidebar_rail.refresh()
+            view = self.current_view()
+            if view is not None:
+                view.clear_selected_done()
             self.app.withdraw_notification(f"bell-{self.active.path}")
+            self.app.withdraw_notification(f"done-{self.active.path}")
             self.git_ctl.request(self.active, 0)
 
     # -- divers -------------------------------------------------------------- #

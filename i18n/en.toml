@@ -637,3 +637,10 @@
 "Projets ({n})" = "Projects ({n})"
 "Affichage : replier ou déplier la carte {name}" = "View: collapse or expand {name} card"
 "replier ou déplier la carte" = "collapse or expand card"
+
+# --- Fin de commande longue ---
+"{s} s" = "{s} s"
+"{m} min {s} s" = "{m} min {s} s"
+"{h} h {m} min" = "{h} h {m} min"
+"{name} terminé ({duration})" = "{name} finished ({duration})"
+"{name} terminé dans {project} ({duration})" = "{name} finished in {project} ({duration})"
