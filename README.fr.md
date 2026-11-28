@@ -61,6 +61,10 @@ Il existe en deux versions qui ont les mêmes fonctions :
   shell est au repos, occupé ou en train d'écrire ; une commande d'au moins 10 s
   qui se termine hors de vue laisse une **✓** sur son onglet, un message, et une
   sonnerie ou une notification de bureau.
+- **Passer de la sortie au code.** Ctrl+clic sur un chemin comme `src/app.rs:42`
+  l'ouvre à cette ligne à côté des terminaux (ou son diff s'il a changé), sur un
+  identifiant de commit pour voir le commit ; **Alt+Maj+U** étiquette chaque lien,
+  chemin et commit à l'écran pour en ouvrir ou copier un en deux touches.
 - **Lire et réutiliser la sortie des terminaux.** Ctrl+clic sur les liens,
   sélection d'un mot ou d'une ligne, menu au clic droit, défilement de
   l'historique au clavier et recherche dans l'historique.
@@ -116,6 +120,13 @@ Il existe en deux versions qui ont les mêmes fonctions :
 - Fais défiler l'historique à la molette, avec **Maj+PgPréc/PgSuiv** et
   **Maj+Début/Fin** ; une étiquette cliquable **↑ n lignes** signale que tu es
   remonté et te ramène en bas.
+- **Ctrl+clic sur un chemin de fichier** (`src/app.rs`, `./tui/main.rs:12:5`,
+  `a/src/x.rs` dans un diff…) l'ouvre dans la colonne d'aperçu à cette ligne,
+  surlignée ; sans ligne, un fichier modifié s'ouvre sur son diff. **Ctrl+clic sur
+  un identifiant de commit** ouvre le commit. Seuls les fichiers du projet
+  comptent.
+- **Alt+Maj+U** pose une courte étiquette sur chaque lien, chemin et commit à
+  l'écran : tape-la pour ouvrir, avec **Maj** pour copier ; **Échap** annule.
 - **Alt+Maj+S** cherche dans l'historique : texte simple, casse intelligente,
   **Entrée** ou **↑** pour les occurrences plus anciennes, **↓** pour les plus
   récentes, **Échap** pour fermer.
@@ -267,6 +278,7 @@ sidetty agent --name "Relecture" -- <cmd>    # lance un agent suivi (ou sidetty-
 | Panneau voisin | Alt+Maj+← ↑ ↓ → |
 | Onglet suivant / précédent | Alt+Maj+N / Alt+Maj+P |
 | Rechercher dans l'historique du terminal | Alt+Maj+S |
+| Étiqueter liens, chemins et commits (taper pour ouvrir, Maj pour copier) | Alt+Maj+U |
 | Faire défiler l'historique du terminal | Maj+PgPréc / Maj+PgSuiv · Maj+Début / Maj+Fin |
 | Saut de ligne dans Claude Code (pendant qu'il tourne) | Maj+Entrée (ou Alt+Entrée) |
 | Projet suivant / précédent | Alt+Maj+PgSuiv / Alt+Maj+PgPréc |
@@ -292,6 +304,7 @@ Claude Code, readline ou tmux).
 | Étendre la sélection | Maj+clic |
 | Sélectionner dans un programme qui utilise la souris | Maj+glisser |
 | Ouvrir un lien | Ctrl+clic |
+| Ouvrir un fichier à sa ligne / un commit | Ctrl+clic sur un chemin / un identifiant de commit |
 | Menu du terminal | clic droit (dans la version terminal, Maj+clic droit dans les programmes qui utilisent la souris) |
 | Coller la dernière sélection | clic milieu |
 | Revenir en bas de l'historique | clic sur l'étiquette **↑ n lignes** |

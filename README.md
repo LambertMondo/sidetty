@@ -58,6 +58,10 @@ It comes in two flavours with the same features:
 - **Never lose track of long tasks.** Each tab shows whether its shell is idle,
   running or producing output; a command of 10 s or more that ends out of view
   leaves a **✓** on its tab, a message, and a bell or a desktop notification.
+- **Jump from output to code.** Ctrl+click a path such as `src/app.rs:42` to open
+  it at that line beside the terminals (or its diff if it changed), or a commit id
+  to see the commit; **Alt+Shift+U** labels every link, path and commit on screen
+  so you can open or copy one with a couple of keys.
 - **Read and reuse terminal output.** Ctrl+click links, word and line selection,
   a right-click menu, history scrolling from the keyboard and a history search.
 - **Arrange your workspace and get it back.** Tabs, splits, renamed tabs, panes
@@ -105,6 +109,12 @@ It comes in two flavours with the same features:
 - Scroll the history with the wheel, **Shift+PgUp/PgDn** and **Shift+Home/End**;
   a clickable **↑ n lines** badge tells you that you are scrolled up and brings
   you back to the bottom.
+- **Ctrl+click on a file path** (`src/app.rs`, `./tui/main.rs:12:5`, `a/src/x.rs`
+  from a diff…) opens it in the preview column at that line, highlighted; without
+  a line, a changed file opens as its diff. **Ctrl+click on a commit id** opens
+  the commit. Only files inside the project count.
+- **Alt+Shift+U** puts a short label on every link, path and commit on screen:
+  type it to open, with **Shift** to copy instead; **Esc** cancels.
 - **Alt+Shift+S** searches the history: plain text, smart case, **Enter** or
   **↑** for older matches, **↓** for newer ones, **Esc** to close.
 
@@ -248,6 +258,7 @@ sidetty agent --name "Review" -- <cmd>       # wrap a background agent (or sidet
 | Neighbouring pane | Alt+Shift+← ↑ ↓ → |
 | Next / previous tab | Alt+Shift+N / Alt+Shift+P |
 | Search the terminal history | Alt+Shift+S |
+| Label links, paths and commits (type to open, Shift to copy) | Alt+Shift+U |
 | Scroll the terminal history | Shift+PgUp / Shift+PgDn · Shift+Home / Shift+End |
 | New line in Claude Code (while it runs) | Shift+Enter (or Alt+Enter) |
 | Next / previous project | Alt+Shift+PgDn / Alt+Shift+PgUp |
@@ -272,6 +283,7 @@ always go to your programs (Ctrl+B, Ctrl+R… for Claude Code, readline or tmux)
 | Extend the selection | Shift+click |
 | Select inside a program that uses the mouse | Shift+drag |
 | Open a link | Ctrl+click |
+| Open a file at its line / a commit | Ctrl+click on a path / a commit id |
 | Terminal menu | right-click (in the terminal flavour, Shift+right-click inside programs that use the mouse) |
 | Paste the last selection | middle-click |
 | Back to the bottom of the history | click the **↑ n lines** badge |
