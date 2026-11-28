@@ -660,3 +660,17 @@
 "Aucun résultat" = "No results"
 "rechercher dans l'historique" = "search history"
 "Rechercher dans l'historique" = "Search history"
+
+# --- Onglets et panneaux (renommage, déplacement, redimensionnement) ---
+"Terminal : renommer l'onglet…" = "Terminal: rename tab…"
+"Renommer l'onglet" = "Rename tab"
+"Entrée : valider · Échap : annuler · vide : nom automatique" = "Enter: confirm · Esc: cancel · empty: automatic name"
+"Seuls les onglets de terminal se renomment" = "Only terminal tabs can be renamed"
+"Terminal : déplacer l'onglet à gauche" = "Terminal: move tab left"
+"Terminal : déplacer l'onglet à droite" = "Terminal: move tab right"
+"Terminal : déplacer le panneau (flèches)" = "Terminal: move pane (arrows)"
+"Terminal : redimensionner le panneau (flèches)" = "Terminal: resize pane (arrows)"
+"Il faut au moins deux panneaux" = "At least two panes are required"
+"Flèches : déplacer le panneau · Entrée/Échap : terminer" = "Arrows: move pane · Enter/Esc: done"
+"Flèches : redimensionner le panneau · Entrée/Échap : terminer" = "Arrows: resize pane · Enter/Esc: done"
+" PANNEAU " = " PANE "

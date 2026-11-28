@@ -6,7 +6,7 @@ use ratatui::layout::Rect;
 
 use crate::pane::PaneId;
 
-const UNIT: u32 = 1000;
+pub(crate) const UNIT: u32 = 1000;
 const MIN_CELLS: u16 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,6 +110,201 @@ impl Node {
             *weights = vec![UNIT; children.len()];
             children.iter_mut().for_each(Node::equalize);
         }
+    }
+
+    /// Échange deux feuilles dans l'arbre sans modifier les poids ni la structure.
+    pub fn swap(&mut self, a: PaneId, b: PaneId) -> bool {
+        if a == b {
+            return false;
+        }
+        let panes = self.panes();
+        if !panes.contains(&a) || !panes.contains(&b) {
+            return false;
+        }
+        self.swap_unchecked(a, b);
+        true
+    }
+
+    fn swap_unchecked(&mut self, a: PaneId, b: PaneId) {
+        match self {
+            Node::Leaf(id) if *id == a => *id = b,
+            Node::Leaf(id) if *id == b => *id = a,
+            Node::Leaf(_) => {}
+            Node::Split { children, .. } => {
+                for c in children {
+                    c.swap_unchecked(a, b);
+                }
+            }
+        }
+    }
+
+    /// Chemin d'indices d'enfants depuis la racine jusqu'à la feuille `target`.
+    fn find_path(&self, target: PaneId, out: &mut Vec<usize>) -> bool {
+        match self {
+            Node::Leaf(id) => *id == target,
+            Node::Split { children, .. } => {
+                for (i, child) in children.iter().enumerate() {
+                    out.push(i);
+                    if child.find_path(target, out) {
+                        return true;
+                    }
+                    out.pop();
+                }
+                false
+            }
+        }
+    }
+
+    /// Nombre minimal de cellules nécessaires à ce sous-arbre le long de `dir`.
+    fn min_extent(&self, dir: Dir) -> u16 {
+        match self {
+            Node::Leaf(_) => MIN_CELLS,
+            Node::Split { dir: d, children, .. } if *d == dir => {
+                let seps = (children.len() as u16).saturating_sub(1);
+                children.iter().map(|c| c.min_extent(dir)).sum::<u16>().saturating_add(seps)
+            }
+            Node::Split { children, .. } => children.iter().map(|c| c.min_extent(dir)).max().unwrap_or(MIN_CELLS),
+        }
+    }
+
+    /// Agrandit (`grow = true`) ou rétrécit (`grow = false`) le panneau `pane` de 10 %
+    /// dans la division la plus proche orientée selon `dir`, sans descendre sous `MIN_CELLS`.
+    /// Prend ou rend les poids aux frères proportionnellement.
+    pub fn resize(&mut self, pane: PaneId, dir: Dir, grow: bool, area: Rect) -> bool {
+        let mut leaf_path = Vec::new();
+        if !self.find_path(pane, &mut leaf_path) {
+            return false;
+        }
+        // Recherche de l'ancêtre Split le plus proche dans le sens `dir`.
+        let mut target_split: Option<(Vec<usize>, usize)> = None;
+        let mut node = &*self;
+        for (depth, &child_idx) in leaf_path.iter().enumerate() {
+            let Node::Split { dir: d, children, .. } = node else { break };
+            if *d == dir {
+                target_split = Some((leaf_path[..depth].to_vec(), child_idx));
+            }
+            node = &children[child_idx];
+        }
+        let Some((split_path, idx)) = target_split else {
+            return false;
+        };
+        let Some(split_area) = self.area_at(&split_path, area) else {
+            return false;
+        };
+        let total = match dir {
+            Dir::Horizontal => split_area.width,
+            Dir::Vertical => split_area.height,
+        };
+        let Some(Node::Split { children, weights, .. }) = self.node_at_mut(&split_path) else {
+            return false;
+        };
+        let n = weights.len();
+        if n < 2 || idx >= n {
+            return false;
+        }
+        let usable = total.saturating_sub((n as u16).saturating_sub(1)) as u64;
+        if usable == 0 {
+            return false;
+        }
+        // Normalise des poids trop petits (ex. session éditée à la main) pour garder la précision.
+        let raw_sum: u64 = weights.iter().map(|&w| w as u64).sum();
+        if raw_sum == 0 {
+            *weights = vec![UNIT; n];
+        } else if raw_sum < (n as u64) * 100 {
+            let scale = ((n as u64) * UNIT as u64 / raw_sum).max(1);
+            for w in weights.iter_mut() {
+                *w = ((*w as u64) * scale).max(1) as u32;
+            }
+        }
+        let sum: u64 = weights.iter().map(|&w| w as u64).sum();
+        let step = (sum / 10).max(1);
+
+        // Poids minimal de chaque enfant pour garantir au moins `min_extent(dir)` cellules.
+        let min_w: Vec<u64> = children
+            .iter()
+            .enumerate()
+            .map(|(j, child)| {
+                let min_cells = child.min_extent(dir) as u64;
+                let needed = (min_cells * sum).div_ceil(usable);
+                needed.min(weights[j] as u64)
+            })
+            .collect();
+
+        let mut new_w: Vec<u64> = weights.iter().map(|&w| w as u64).collect();
+        if grow {
+            let total_slack: u64 = (0..n).filter(|&j| j != idx).map(|j| new_w[j].saturating_sub(min_w[j])).sum();
+            let delta = step.min(total_slack);
+            if delta == 0 {
+                return false;
+            }
+            let mut remaining = delta;
+            while remaining > 0 {
+                let eligible_sum: u64 = (0..n).filter(|&j| j != idx && new_w[j] > min_w[j]).map(|j| new_w[j]).sum();
+                if eligible_sum == 0 {
+                    break;
+                }
+                let mut taken = 0u64;
+                for j in 0..n {
+                    if j == idx || new_w[j] <= min_w[j] {
+                        continue;
+                    }
+                    let avail = new_w[j] - min_w[j];
+                    let share = (remaining * new_w[j] / eligible_sum).min(avail);
+                    new_w[j] -= share;
+                    taken += share;
+                }
+                remaining -= taken;
+                if taken == 0 {
+                    for j in 0..n {
+                        if remaining == 0 {
+                            break;
+                        }
+                        if j != idx && new_w[j] > min_w[j] {
+                            new_w[j] -= 1;
+                            remaining -= 1;
+                        }
+                    }
+                }
+            }
+            let gained = delta - remaining;
+            if gained == 0 {
+                return false;
+            }
+            new_w[idx] += gained;
+        } else {
+            let avail = new_w[idx].saturating_sub(min_w[idx]);
+            let delta = step.min(avail);
+            if delta == 0 {
+                return false;
+            }
+            new_w[idx] -= delta;
+            let sib_sum: u64 = (0..n).filter(|&j| j != idx).map(|j| new_w[j]).sum();
+            let mut given = 0u64;
+            if sib_sum > 0 {
+                for j in 0..n {
+                    if j == idx {
+                        continue;
+                    }
+                    let share = delta * new_w[j] / sib_sum;
+                    new_w[j] += share;
+                    given += share;
+                }
+            }
+            let mut rem = delta - given;
+            for j in 0..n {
+                if rem == 0 {
+                    break;
+                }
+                if j != idx {
+                    new_w[j] += 1;
+                    rem -= 1;
+                }
+            }
+        }
+        for (dst, src) in weights.iter_mut().zip(new_w) {
+            *dst = src as u32;
+        }
+        true
     }
 
     fn node_at_mut(&mut self, path: &[usize]) -> Option<&mut Node> {
@@ -234,5 +429,111 @@ mod tests {
         root.layout(area, &mut panes, &mut Vec::new());
         assert_eq!(panes[0].1.width, 30);
         assert_eq!(panes[1].1.width, 70);
+    }
+
+    #[test]
+    fn swap_exchanges_leaves_preserving_weights() {
+        let mut root = Node::Split {
+            dir: Dir::Horizontal,
+            weights: vec![1300, 700],
+            children: vec![
+                Node::Leaf(1),
+                Node::Split {
+                    dir: Dir::Vertical,
+                    weights: vec![400, 600],
+                    children: vec![Node::Leaf(2), Node::Leaf(3)],
+                },
+            ],
+        };
+        assert!(root.swap(1, 3));
+        assert_eq!(root.panes(), vec![3, 2, 1]);
+        match &root {
+            Node::Split { weights, children, .. } => {
+                assert_eq!(weights, &vec![1300, 700]);
+                match &children[1] {
+                    Node::Split { weights: inner_w, .. } => assert_eq!(inner_w, &vec![400, 600]),
+                    _ => panic!("division verticale attendue"),
+                }
+            }
+            _ => panic!("division horizontale attendue"),
+        }
+        assert!(!root.swap(1, 1));
+        assert!(!root.swap(1, 99));
+    }
+
+    #[test]
+    fn resize_grows_shrinks_clamps_to_min_and_ignores_missing_dir() {
+        let area = Rect::new(0, 0, 101, 41);
+        let mut root = Node::Leaf(1);
+        root.split(1, 2, Dir::Horizontal);
+
+        // Pas de division verticale : rien ne change.
+        assert!(!root.resize(1, Dir::Vertical, true, area));
+
+        // Agrandir de 10 % (50 → 60) puis rétrécir (60 → 50).
+        assert!(root.resize(1, Dir::Horizontal, true, area));
+        let mut panes = Vec::new();
+        root.layout(area, &mut panes, &mut Vec::new());
+        assert_eq!(panes[0].1.width, 60);
+        assert_eq!(panes[1].1.width, 40);
+
+        assert!(root.resize(1, Dir::Horizontal, false, area));
+        panes.clear();
+        root.layout(area, &mut panes, &mut Vec::new());
+        assert_eq!(panes[0].1.width, 50);
+        assert_eq!(panes[1].1.width, 50);
+
+        // Agrandir jusqu'à buter sur MIN_CELLS pour le frère.
+        for _ in 0..20 {
+            root.resize(1, Dir::Horizontal, true, area);
+        }
+        assert!(!root.resize(1, Dir::Horizontal, true, area));
+        panes.clear();
+        root.layout(area, &mut panes, &mut Vec::new());
+        assert_eq!(panes[1].1.width, MIN_CELLS);
+        assert_eq!(panes[0].1.width, 100 - MIN_CELLS);
+
+        // Rétrécir jusqu'à buter sur MIN_CELLS pour le panneau actif.
+        for _ in 0..20 {
+            root.resize(1, Dir::Horizontal, false, area);
+        }
+        assert!(!root.resize(1, Dir::Horizontal, false, area));
+        panes.clear();
+        root.layout(area, &mut panes, &mut Vec::new());
+        assert_eq!(panes[0].1.width, MIN_CELLS);
+        assert_eq!(panes[1].1.width, 100 - MIN_CELLS);
+    }
+
+    #[test]
+    fn resize_three_panes_redistributes_proportionally_and_nested_uses_nearest_dir() {
+        let area = Rect::new(0, 0, 92, 41);
+        let mut root = Node::Leaf(1);
+        root.split(1, 2, Dir::Horizontal);
+        root.split(2, 3, Dir::Horizontal);
+
+        // Agrandir le panneau 1 de 10 % prend également aux deux frères (150 chacun).
+        assert!(root.resize(1, Dir::Horizontal, true, area));
+        if let Node::Split { weights, .. } = &root {
+            assert_eq!(weights, &vec![1300, 850, 850]);
+        } else {
+            panic!("division attendue");
+        }
+
+        // Division verticale imbriquée dans le panneau 2 : ↑/↓ agit sur la division verticale,
+        // ←/→ agit sur la division horizontale parente.
+        root.split(2, 4, Dir::Vertical);
+        assert!(root.resize(2, Dir::Vertical, true, area));
+        let mut panes = Vec::new();
+        root.layout(area, &mut panes, &mut Vec::new());
+        let h2 = panes.iter().find(|(id, _)| *id == 2).unwrap().1.height;
+        let h4 = panes.iter().find(|(id, _)| *id == 4).unwrap().1.height;
+        assert!(h2 > h4);
+
+        let w2_before = panes.iter().find(|(id, _)| *id == 2).unwrap().1.width;
+        assert!(root.resize(2, Dir::Horizontal, true, area));
+        panes.clear();
+        root.layout(area, &mut panes, &mut Vec::new());
+        let w2_after = panes.iter().find(|(id, _)| *id == 2).unwrap().1.width;
+        assert!(w2_after > w2_before);
     }
 }

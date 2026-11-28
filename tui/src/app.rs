@@ -31,7 +31,7 @@ use crate::markdown::{self, Block as MdBlock};
 use crate::themes::{self, Theme};
 use crate::pane::{Pane, PaneId, Size};
 use crate::setup::{self, SetupAction, SetupOutcome, SetupState};
-use crate::state::State;
+use crate::state::{self, Session, SessionTab, State};
 use crate::ui;
 use crate::util;
 
@@ -51,6 +51,8 @@ const CMD_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 const AGENTS_ANIM: Duration = Duration::from_millis(250);
 /// Délai maximal entre deux clics gauches pour un double ou triple clic.
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+/// Délai maximal entre deux clics sur un onglet pour ouvrir le renommage.
+const TAB_DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 pub enum AppEvent {
     Input(Event),
@@ -194,7 +196,7 @@ pub enum Activity {
 }
 
 pub enum Tab {
-    Term { root: Node, active: PaneId, zoomed: bool, done: bool },
+    Term { root: Node, active: PaneId, zoomed: bool, done: bool, name: Option<String> },
     Doc { key: String, title: String, subtitle: String, lines: Vec<Line<'static>>, scroll: usize, loading: bool },
     Agent {
         key: String,
@@ -239,6 +241,8 @@ pub struct Project {
     /// État git de chaque fichier et dossiers modifiés, en chemins relatifs au projet (pour l'arborescence).
     pub file_status: HashMap<String, (char, Group)>,
     pub dirty_dirs: HashSet<String>,
+    /// Vrai une fois le projet activé au moins une fois (la session n'est restaurée qu'une fois).
+    pub session_initialized: bool,
     /// Sérialise les écritures git de ce dépôt sans bloquer les autres projets.
     write_lock: Arc<Mutex<()>>,
     inflight: bool,
@@ -278,6 +282,7 @@ impl Project {
             viewer: None,
             file_status: HashMap::new(),
             dirty_dirs: HashSet::new(),
+            session_initialized: false,
             write_lock: Arc::new(Mutex::new(())),
             inflight: false,
             again: false,
@@ -513,6 +518,12 @@ pub enum ContextEntry {
     Separator,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PaneModeKind {
+    Move,
+    Resize,
+}
+
 pub enum Modal {
     None,
     Message { input: TextInput, amend: bool },
@@ -526,6 +537,8 @@ pub enum Modal {
     ContextMenu { pane: PaneId, x: u16, y: u16, link: Option<String>, items: Vec<ContextEntry>, selected: usize },
     Setup(Box<SetupState>),
     Search { pane: PaneId, input: TextInput, not_found: bool },
+    RenameTab { index: usize, input: TextInput },
+    PaneMode { kind: PaneModeKind, changed: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -591,6 +604,11 @@ pub enum Action {
     OpenPalette,
     Quit,
     SearchTerminal,
+    RenameTab,
+    MoveTabLeft,
+    MoveTabRight,
+    MovePaneMode,
+    ResizePaneMode,
 }
 
 pub struct Entry {
@@ -660,6 +678,7 @@ pub enum Drag {
     Graph { start_y: u16, dragged: bool },
     Viewer,
     Separator(Sep),
+    Tab { index: usize, dragged: bool, last_x: u16 },
 }
 
 /// Sans accents, en minuscules : « thème » se trouve en tapant « theme ».
@@ -802,6 +821,7 @@ pub struct App {
     last_md_poll: Instant,
     last_viewer_check: Instant,
     last_cmd_watch: Instant,
+    last_tab_click: Option<(usize, Instant)>,
 }
 
 impl App {
@@ -878,6 +898,7 @@ impl App {
             last_md_poll: now - FILES_POLL_INTERVAL,
             last_viewer_check: now,
             last_cmd_watch: now,
+            last_tab_click: None,
         };
         if agents_enabled {
             let dir = agents::agents_dir();
@@ -977,11 +998,15 @@ impl App {
         if self.section == Section::Agents && !self.agents_panel_visible() {
             self.leave_hidden_agents_section();
         }
-        let project = &mut self.projects[index];
-        project.activity = Activity::None;
-        if project.tabs.is_empty() {
-            let dir = project.path.clone();
-            self.new_tab(Some(dir));
+        let should_restore = self.should_restore_session(index);
+        self.projects[index].session_initialized = true;
+        self.projects[index].activity = Activity::None;
+        if self.projects[index].tabs.is_empty() {
+            let restored = should_restore && self.restore_project_session(index);
+            if !restored {
+                let dir = self.projects[index].path.clone();
+                self.new_tab_inner(Some(dir), false);
+            }
         }
         self.clear_active_tab_done();
         self.request_refresh(index, Duration::ZERO, false);
@@ -1009,6 +1034,7 @@ impl App {
             self.forget_pane_ui(id);
         }
         self.projects.remove(index);
+        self.state.sessions.remove(&path.to_string_lossy().into_owned());
         if self.projects.is_empty() {
             self.active = None;
         } else {
@@ -1020,6 +1046,7 @@ impl App {
     }
 
     fn save_state(&mut self) {
+        self.snapshot_sessions();
         self.state.projects = self.projects.iter().map(|p| p.path.clone()).collect();
         self.state.active_project = self.project().map(|p| p.path.clone());
         self.state.sidebar_collapsed = self.sidebar_collapsed;
@@ -1036,6 +1063,97 @@ impl App {
         if self.persist {
             self.state.save();
         }
+    }
+
+    /// Met à jour `state.sessions` pour tous les projets déjà activés pendant cette exécution
+    /// (laisse intactes les sessions mémorisées des projets jamais ouverts).
+    fn snapshot_sessions(&mut self) {
+        for project in &self.projects {
+            if !project.session_initialized {
+                continue;
+            }
+            let key = project.path.to_string_lossy().into_owned();
+            let mut tabs = Vec::new();
+            let mut active_term = 0usize;
+            for (i, tab) in project.tabs.iter().enumerate() {
+                if let Tab::Term { root, active, zoomed, name, .. } = tab {
+                    if i == project.active_tab {
+                        active_term = tabs.len();
+                    }
+                    let leaves = root.panes();
+                    let active_pane = leaves.iter().position(|id| id == active).unwrap_or(0);
+                    let snap_root = state::snapshot_node(root, &|id| {
+                        self.panes
+                            .get(&id)
+                            .map(|p| (p.current_dir(), p.foreground_process()))
+                            .unwrap_or_else(|| (project.path.clone(), None))
+                    });
+                    tabs.push(SessionTab {
+                        name: name.clone(),
+                        root: snap_root,
+                        active_pane,
+                        zoomed: *zoomed && leaves.len() > 1,
+                    });
+                }
+            }
+            if tabs.is_empty() {
+                self.state.sessions.remove(&key);
+            } else {
+                let active_tab = active_term.min(tabs.len().saturating_sub(1));
+                self.state.sessions.insert(key, Session { tabs, active_tab });
+            }
+        }
+    }
+
+    /// Vrai si le projet `index` doit restaurer sa session (première activation, réglage actif).
+    fn should_restore_session(&self, index: usize) -> bool {
+        self.settings.restore_session
+            && self.projects.get(index).is_some_and(|p| !p.session_initialized && p.tabs.is_empty())
+    }
+
+    /// Restaure les onglets terminaux et divisions mémorisés pour le projet `index`.
+    fn restore_project_session(&mut self, index: usize) -> bool {
+        if !self.settings.restore_session {
+            return false;
+        }
+        let project_path = self.projects[index].path.clone();
+        let key = project_path.to_string_lossy().into_owned();
+        let Some(session) = self.state.sessions.get(&key).cloned() else {
+            return false;
+        };
+        if session.tabs.is_empty() {
+            return false;
+        }
+        let size = self.content_size();
+        let mut rebuilt_tabs = Vec::new();
+        for stab in &session.tabs {
+            let built = state::rebuild_node(&stab.root, &mut |cwd, program| {
+                let dir = if cwd.is_dir() { cwd } else { project_path.as_path() };
+                let id = self.spawn_pane(&project_path, dir, size)?;
+                if let Some(cmd) = state::initial_command_for_program(program) {
+                    if let Some(pane) = self.panes.get(&id) {
+                        pane.write(cmd.as_bytes());
+                    }
+                }
+                Some(id)
+            });
+            if let Some((root, leaves)) = built {
+                let active = leaves.get(stab.active_pane).copied().unwrap_or(leaves[0]);
+                let zoomed = stab.zoomed && leaves.len() > 1;
+                let name = stab.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                rebuilt_tabs.push(Tab::Term { root, active, zoomed, done: false, name });
+            }
+        }
+        if rebuilt_tabs.is_empty() {
+            return false;
+        }
+        let active_tab = session.active_tab.min(rebuilt_tabs.len() - 1);
+        let project = &mut self.projects[index];
+        project.tabs = rebuilt_tabs;
+        project.active_tab = active_tab;
+        self.focus = Focus::Main;
+        self.dirty = true;
+        true
     }
 
     pub fn set_sidebar_collapsed(&mut self, collapsed: bool) {
@@ -1119,15 +1237,22 @@ impl App {
     }
 
     pub fn new_tab(&mut self, cwd: Option<PathBuf>) {
+        self.new_tab_inner(cwd, true);
+    }
+
+    fn new_tab_inner(&mut self, cwd: Option<PathBuf>, save: bool) {
         let Some(index) = self.active else { return };
         let project_path = self.projects[index].path.clone();
         let cwd = cwd.unwrap_or_else(|| project_path.clone());
         let size = self.content_size();
         if let Some(id) = self.spawn_pane(&project_path, &cwd, size) {
             let project = &mut self.projects[index];
-            project.tabs.push(Tab::Term { root: Node::Leaf(id), active: id, zoomed: false, done: false });
+            project.tabs.push(Tab::Term { root: Node::Leaf(id), active: id, zoomed: false, done: false, name: None });
             project.active_tab = project.tabs.len() - 1;
             self.focus = Focus::Main;
+            if save {
+                self.save_state();
+            }
         }
         self.dirty = true;
     }
@@ -1216,6 +1341,7 @@ impl App {
                 *active = id;
                 *zoomed = false;
             }
+            self.save_state();
         }
         self.focus = Focus::Main;
         self.dirty = true;
@@ -1265,6 +1391,16 @@ impl App {
                 self.clear_active_tab_done();
             }
         }
+        if matches!(self.modal, Modal::PaneMode { .. }) {
+            let still_multi = self.project().is_some_and(|p| match p.tabs.get(p.active_tab) {
+                Some(Tab::Term { root, .. }) => root.panes().len() >= 2,
+                _ => false,
+            });
+            if !still_multi {
+                self.modal = Modal::None;
+            }
+        }
+        self.save_state();
         self.dirty = true;
     }
 
@@ -1320,6 +1456,7 @@ impl App {
                         project.active_tab = project.active_tab.saturating_sub(1).min(project.tabs.len().saturating_sub(1));
                     }
                 }
+                self.save_state();
             }
         }
         self.clear_active_tab_done();
@@ -1385,24 +1522,7 @@ impl App {
             }
             return;
         };
-        let Some(cur) = self.hit.panes.iter().find(|(id, _)| *id == current).map(|(_, r)| *r) else { return };
-        let (cx, cy) = (cur.x as i32 + cur.width as i32 / 2, cur.y as i32 + cur.height as i32 / 2);
-        let mut best: Option<(PaneId, i32)> = None;
-        for (id, r) in &self.hit.panes {
-            if *id == current {
-                continue;
-            }
-            let (vx, vy) = (r.x as i32 + r.width as i32 / 2 - cx, r.y as i32 + r.height as i32 / 2 - cy);
-            let along = vx * dx + vy * dy;
-            if along <= 0 {
-                continue;
-            }
-            let score = along + 2 * (vx * dy - vy * dx).abs();
-            if best.is_none_or(|(_, s)| score < s) {
-                best = Some((*id, score));
-            }
-        }
-        if let Some((id, _)) = best {
+        if let Some(id) = find_neighbour(&self.hit.panes, current, dx, dy) {
             self.set_active_pane(id);
         } else if dx > 0 && has_viewer {
             self.focus = Focus::Viewer;
@@ -1421,13 +1541,18 @@ impl App {
     }
 
     fn toggle_zoom(&mut self) {
+        let mut changed = false;
         if let Some(project) = self.project_mut() {
             if let Some(Tab::Term { zoomed, done, .. }) = project.tabs.get_mut(project.active_tab) {
                 *zoomed = !*zoomed;
                 if !*zoomed {
                     *done = false;
                 }
+                changed = true;
             }
+        }
+        if changed {
+            self.save_state();
         }
         self.dirty = true;
     }
@@ -1497,6 +1622,142 @@ impl App {
                 self.notify_command_done(p_idx, t_idx, &name, secs);
             }
         }
+    }
+
+    // -- onglets : renommage et déplacement (parties A et B) ---------------- //
+
+    fn open_rename_active_tab(&mut self) {
+        let Some(project) = self.project() else { return };
+        if project.tabs.is_empty() {
+            self.toast(i18n::tr("Seuls les onglets de terminal se renomment"));
+            return;
+        }
+        self.open_rename_tab(project.active_tab);
+    }
+
+    fn open_rename_tab(&mut self, index: usize) {
+        let Some(project) = self.project() else { return };
+        match project.tabs.get(index) {
+            Some(Tab::Term { name, .. }) => {
+                let current = name.as_deref().unwrap_or("");
+                self.modal = Modal::RenameTab { index, input: TextInput::new(current) };
+                self.dirty = true;
+            }
+            Some(_) => {
+                self.toast(i18n::tr("Seuls les onglets de terminal se renomment"));
+            }
+            None => {}
+        }
+    }
+
+    fn rename_tab(&mut self, index: usize, raw: &str) {
+        let trimmed = raw.trim();
+        let new_name = if trimmed.is_empty() { None } else { Some(trimmed.to_string()) };
+        let mut changed = false;
+        if let Some(project) = self.project_mut() {
+            if let Some(Tab::Term { name, .. }) = project.tabs.get_mut(index) {
+                if *name != new_name {
+                    *name = new_name;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.save_state();
+        }
+        self.dirty = true;
+    }
+
+    fn move_tab(&mut self, delta: isize) {
+        let mut moved = false;
+        if let Some(project) = self.project_mut() {
+            let len = project.tabs.len();
+            if len > 1 {
+                let cur = project.active_tab;
+                let target = cur as isize + delta;
+                if target >= 0 && (target as usize) < len {
+                    let dst = target as usize;
+                    project.tabs.swap(cur, dst);
+                    project.active_tab = dst;
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            self.save_state();
+            self.dirty = true;
+        }
+    }
+
+    // -- panneaux : déplacement et redimensionnement au clavier (partie C) -- //
+
+    fn open_pane_mode(&mut self, kind: PaneModeKind) {
+        let can_open = self.project().is_some_and(|p| match p.tabs.get(p.active_tab) {
+            Some(Tab::Term { root, .. }) => root.panes().len() >= 2,
+            _ => false,
+        });
+        if !can_open {
+            self.toast(i18n::tr("Il faut au moins deux panneaux"));
+            return;
+        }
+        if let Some(project) = self.project_mut() {
+            if let Some(Tab::Term { zoomed, .. }) = project.tabs.get_mut(project.active_tab) {
+                *zoomed = false;
+            }
+        }
+        self.focus = Focus::Main;
+        self.modal = Modal::PaneMode { kind, changed: false };
+        self.dirty = true;
+    }
+
+    fn exit_pane_mode(&mut self, kind: PaneModeKind, changed: bool) {
+        if changed && kind == PaneModeKind::Resize {
+            self.save_state();
+        }
+        self.dirty = true;
+    }
+
+    fn move_active_pane(&mut self, dx: i32, dy: i32) {
+        let split_area = self.hit.split_area;
+        let fallback = self.hit.panes.clone();
+        let mut swapped = false;
+        if let Some(project) = self.project_mut() {
+            if let Some(Tab::Term { root, active, .. }) = project.tabs.get_mut(project.active_tab) {
+                let panes = if split_area.width > 0 && split_area.height > 0 {
+                    let mut v = Vec::new();
+                    root.layout(split_area, &mut v, &mut Vec::new());
+                    v
+                } else {
+                    fallback
+                };
+                if let Some(neighbour) = find_neighbour(&panes, *active, dx, dy) {
+                    swapped = root.swap(*active, neighbour);
+                }
+            }
+        }
+        if swapped {
+            self.save_state();
+            self.dirty = true;
+        }
+    }
+
+    fn resize_active_pane(&mut self, dir: Dir, grow: bool) -> bool {
+        let area = if self.hit.split_area.width > 0 && self.hit.split_area.height > 0 {
+            self.hit.split_area
+        } else {
+            let size = self.content_size();
+            Rect::new(0, 0, size.cols as u16, size.lines as u16)
+        };
+        let mut changed = false;
+        if let Some(project) = self.project_mut() {
+            if let Some(Tab::Term { root, active, .. }) = project.tabs.get_mut(project.active_tab) {
+                changed = root.resize(*active, dir, grow, area);
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+        changed
     }
 
     fn running_processes(&self) -> Vec<String> {
@@ -3094,6 +3355,7 @@ impl App {
         match &mut self.modal {
             Modal::Message { input, .. } => input.insert_str(text),
             Modal::AddProject { input } => input.insert_str(text.trim()),
+            Modal::RenameTab { input, .. } => input.insert_str(text.replace(['\r', '\n'], " ").trim()),
             Modal::Branches { filter, .. } => filter.insert_str(text.trim()),
             Modal::Search { pane, input, not_found } => {
                 let cleaned = text.replace(['\r', '\n'], "");
@@ -3217,6 +3479,11 @@ impl App {
         v.push(e(i18n::tr("Terminal : onglet suivant"), i18n::tr("Alt+Maj+N"), Action::NextTab));
         v.push(e(i18n::tr("Terminal : onglet précédent"), i18n::tr("Alt+Maj+P"), Action::PrevTab));
         v.push(e(i18n::tr("Terminal : rechercher dans l'historique"), i18n::tr("Alt+Maj+S"), Action::SearchTerminal));
+        v.push(e(i18n::tr("Terminal : renommer l'onglet…"), "", Action::RenameTab));
+        v.push(e(i18n::tr("Terminal : déplacer l'onglet à gauche"), "", Action::MoveTabLeft));
+        v.push(e(i18n::tr("Terminal : déplacer l'onglet à droite"), "", Action::MoveTabRight));
+        v.push(e(i18n::tr("Terminal : déplacer le panneau (flèches)"), "", Action::MovePaneMode));
+        v.push(e(i18n::tr("Terminal : redimensionner le panneau (flèches)"), "", Action::ResizePaneMode));
         v.push(e(i18n::tr("Projet : ajouter un dossier…"), i18n::tr("Alt+Maj+O"), Action::AddProject));
         v.push(e(i18n::tr("Projet : suivant"), i18n::tr("Alt+Maj+PgSuiv"), Action::NextProject));
         v.push(e(i18n::tr("Projet : précédent"), i18n::tr("Alt+Maj+PgPréc"), Action::PrevProject));
@@ -3321,10 +3588,15 @@ impl App {
             Action::ClosePane => self.close_current(),
             Action::Zoom => self.toggle_zoom(),
             Action::Equalize => {
+                let mut changed = false;
                 if let Some(project) = self.project_mut() {
                     if let Some(Tab::Term { root, .. }) = project.tabs.get_mut(project.active_tab) {
                         root.equalize();
+                        changed = true;
                     }
+                }
+                if changed {
+                    self.save_state();
                 }
             }
             Action::CloseTab => {
@@ -3478,6 +3750,11 @@ impl App {
             Action::OpenPalette => self.open_palette(PaletteKind::Commands),
             Action::Quit => self.request_quit(),
             Action::SearchTerminal => self.open_search(),
+            Action::RenameTab => self.open_rename_active_tab(),
+            Action::MoveTabLeft => self.move_tab(-1),
+            Action::MoveTabRight => self.move_tab(1),
+            Action::MovePaneMode => self.open_pane_mode(PaneModeKind::Move),
+            Action::ResizePaneMode => self.open_pane_mode(PaneModeKind::Resize),
         }
     }
 
@@ -4185,6 +4462,50 @@ impl App {
                 }
                 self.modal = Modal::Search { pane, input, not_found };
             }
+            Modal::RenameTab { index, mut input } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => self.rename_tab(index, &input.text),
+                _ => {
+                    input.edit(&key);
+                    self.modal = Modal::RenameTab { index, input };
+                }
+            },
+            Modal::PaneMode { kind, mut changed } => match key.code {
+                KeyCode::Enter | KeyCode::Esc => {
+                    self.exit_pane_mode(kind, changed);
+                }
+                KeyCode::Left => {
+                    match kind {
+                        PaneModeKind::Move => self.move_active_pane(-1, 0),
+                        PaneModeKind::Resize => changed |= self.resize_active_pane(Dir::Horizontal, false),
+                    }
+                    self.modal = Modal::PaneMode { kind, changed };
+                }
+                KeyCode::Right => {
+                    match kind {
+                        PaneModeKind::Move => self.move_active_pane(1, 0),
+                        PaneModeKind::Resize => changed |= self.resize_active_pane(Dir::Horizontal, true),
+                    }
+                    self.modal = Modal::PaneMode { kind, changed };
+                }
+                KeyCode::Up => {
+                    match kind {
+                        PaneModeKind::Move => self.move_active_pane(0, -1),
+                        PaneModeKind::Resize => changed |= self.resize_active_pane(Dir::Vertical, false),
+                    }
+                    self.modal = Modal::PaneMode { kind, changed };
+                }
+                KeyCode::Down => {
+                    match kind {
+                        PaneModeKind::Move => self.move_active_pane(0, 1),
+                        PaneModeKind::Resize => changed |= self.resize_active_pane(Dir::Vertical, true),
+                    }
+                    self.modal = Modal::PaneMode { kind, changed };
+                }
+                _ => {
+                    self.modal = Modal::PaneMode { kind, changed };
+                }
+            },
         }
     }
 
@@ -4326,6 +4647,13 @@ impl App {
                 }
                 return;
             }
+            if let Modal::PaneMode { kind, changed } = self.modal {
+                if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                    self.modal = Modal::None;
+                    self.exit_pane_mode(kind, changed);
+                }
+                return;
+            }
             if matches!(self.modal, Modal::Setup(_)) {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -4408,10 +4736,31 @@ impl App {
             }
             return;
         }
-        // Bordure en cours de déplacement.
+        // Bordure ou onglet en cours de déplacement.
         if let Some(mut drag) = self.drag.clone() {
             match mouse.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Drag::Tab { mut index, mut dragged, last_x } = drag {
+                        if let Some((target, _)) = self.hit.tabs.iter().find(|(_, r)| x >= r.x && x < r.right().saturating_add(3)) {
+                            let target = *target;
+                            let moving_right = target > index && x > last_x;
+                            let moving_left = target < index && x < last_x;
+                            if moving_right || moving_left {
+                                if let Some(project) = self.project_mut() {
+                                    if index < project.tabs.len() && target < project.tabs.len() {
+                                        let tab = project.tabs.remove(index);
+                                        project.tabs.insert(target, tab);
+                                        project.active_tab = target;
+                                        index = target;
+                                        dragged = true;
+                                        self.dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        self.drag = Some(Drag::Tab { index, dragged, last_x: x });
+                        return;
+                    }
                     if let Drag::Graph { start_y, ref mut dragged } = drag {
                         if y != start_y {
                             *dragged = true;
@@ -4422,10 +4771,14 @@ impl App {
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
                     self.drag = None;
-                    if let Drag::Graph { dragged: false, .. } = drag {
-                        self.toggle_card(Card::Graph);
-                    } else {
-                        self.save_state();
+                    match drag {
+                        Drag::Graph { dragged: false, .. } => self.toggle_card(Card::Graph),
+                        Drag::Tab { dragged: false, .. } => {}
+                        Drag::Tab { dragged: true, .. } => {
+                            self.last_tab_click = None;
+                            self.save_state();
+                        }
+                        _ => self.save_state(),
                     }
                 }
                 _ => {}
@@ -4501,12 +4854,30 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some((i, _)) = self.hit.tab_close.iter().find(|(_, r)| inside(r)) {
                     let i = *i;
+                    self.last_tab_click = None;
                     return self.close_tab(i, true);
                 }
                 if let Some((i, _)) = self.hit.tabs.iter().find(|(_, r)| inside(r)) {
                     let i = *i;
-                    return self.select_tab(i);
+                    let is_term = self
+                        .project()
+                        .and_then(|p| p.tabs.get(i))
+                        .is_some_and(|t| matches!(t, Tab::Term { .. }));
+                    let is_double = is_term
+                        && self
+                            .last_tab_click
+                            .is_some_and(|(prev, at)| prev == i && at.elapsed() <= TAB_DOUBLE_CLICK);
+                    self.select_tab(i);
+                    if is_double {
+                        self.last_tab_click = None;
+                        self.open_rename_tab(i);
+                    } else {
+                        self.last_tab_click = Some((i, Instant::now()));
+                        self.drag = Some(Drag::Tab { index: i, dragged: false, last_x: x });
+                    }
+                    return;
                 }
+                self.last_tab_click = None;
                 if self.hit.new_tab.is_some_and(|r| inside(&r)) {
                     return self.new_tab(None);
                 }
@@ -4843,6 +5214,7 @@ impl App {
                     }
                 }
             }
+            Drag::Tab { .. } => {}
         }
         self.dirty = true;
     }
@@ -4890,6 +5262,27 @@ pub fn host_cursor_style(style: Option<(CursorShape, bool)>) -> SetCursorStyle {
         // Bloc creux = style par défaut du terminal intégré : le programme n'a rien demandé.
         Some((CursorShape::HollowBlock | CursorShape::Hidden, _)) | None => SetCursorStyle::DefaultUserShape,
     }
+}
+
+fn find_neighbour(panes: &[(PaneId, Rect)], current: PaneId, dx: i32, dy: i32) -> Option<PaneId> {
+    let cur = panes.iter().find(|(id, _)| *id == current).map(|(_, r)| *r)?;
+    let (cx, cy) = (cur.x as i32 + cur.width as i32 / 2, cur.y as i32 + cur.height as i32 / 2);
+    let mut best: Option<(PaneId, i32)> = None;
+    for (id, r) in panes {
+        if *id == current {
+            continue;
+        }
+        let (vx, vy) = (r.x as i32 + r.width as i32 / 2 - cx, r.y as i32 + r.height as i32 / 2 - cy);
+        let along = vx * dx + vy * dy;
+        if along <= 0 {
+            continue;
+        }
+        let score = along + 2 * (vx * dy - vy * dx).abs();
+        if best.is_none_or(|(_, s)| score < s) {
+            best = Some((*id, score));
+        }
+    }
+    best.map(|(id, _)| id)
 }
 
 pub fn filter_branches<'a>(list: &'a [Branch], filter: &str) -> Vec<&'a Branch> {
@@ -5032,6 +5425,7 @@ pub(crate) mod tests {
             last_md_poll: now,
             last_viewer_check: now,
             last_cmd_watch: now,
+            last_tab_click: None,
         };
 
         let items = vec![setup::InstructionItem {
@@ -5169,6 +5563,7 @@ pub(crate) mod tests {
             last_md_poll: now,
             last_viewer_check: now,
             last_cmd_watch: now,
+            last_tab_click: None,
         }
     }
 
@@ -5353,7 +5748,7 @@ pub(crate) mod tests {
     #[test]
     fn focused_pane_loses_and_regains_focus_around_palette_and_window() {
         let mut app = test_app_with_projects();
-        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(7), active: 7, zoomed: false, done: false });
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(7), active: 7, zoomed: false, done: false, name: None });
         app.projects[0].active_tab = 0;
         app.sync_pane_focus();
         assert_eq!(app.focused_pane(), Some(7));
@@ -5430,11 +5825,11 @@ pub(crate) mod tests {
         // Projet 0 : deux onglets (onglet 0 avec deux panneaux 1 et 2, onglet 1 avec panneau 3).
         let mut root = Node::Leaf(1);
         root.split(1, 2, Dir::Horizontal);
-        app.projects[0].tabs.push(Tab::Term { root, active: 1, zoomed: false, done: false });
-        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(3), active: 3, zoomed: false, done: false });
+        app.projects[0].tabs.push(Tab::Term { root, active: 1, zoomed: false, done: false, name: None });
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(3), active: 3, zoomed: false, done: false, name: None });
         app.projects[0].active_tab = 0;
         // Projet 1 : un onglet avec panneau 4.
-        app.projects[1].tabs.push(Tab::Term { root: Node::Leaf(4), active: 4, zoomed: false, done: false });
+        app.projects[1].tabs.push(Tab::Term { root: Node::Leaf(4), active: 4, zoomed: false, done: false, name: None });
         app.projects[1].active_tab = 0;
 
         // Visibilité : les deux panneaux de l'onglet actif sont visibles tant que non zoomé.
@@ -5563,7 +5958,7 @@ pub(crate) mod tests {
 
         // Ouverture sur un onglet terminal (sans PTY : état modal uniquement).
         app.projects[0].tabs.clear();
-        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(42), active: 42, zoomed: false, done: false });
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(42), active: 42, zoomed: false, done: false, name: None });
         app.run_action(Action::SearchTerminal);
         assert!(matches!(app.modal, Modal::Search { pane: 42, .. }));
 
@@ -5593,5 +5988,199 @@ pub(crate) mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    fn dummy_doc_tab(key: &str) -> Tab {
+        Tab::Doc {
+            key: key.into(),
+            title: key.into(),
+            subtitle: String::new(),
+            lines: Vec::new(),
+            scroll: 0,
+            loading: false,
+        }
+    }
+
+    #[test]
+    fn rename_tab_modal_double_click_and_non_terminal_rejection() {
+        let mut app = test_app_with_projects();
+        app.projects[0].session_initialized = true;
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(1), active: 1, zoomed: false, done: false, name: None });
+        app.projects[0].tabs.push(dummy_doc_tab("diff:a"));
+        app.projects[0].active_tab = 0;
+
+        // Palette : ouvre la modale sur un onglet terminal.
+        app.run_action(Action::RenameTab);
+        assert!(matches!(app.modal, Modal::RenameTab { index: 0, .. }));
+        for c in "  Serveur API  ".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        if let Tab::Term { name, .. } = &app.projects[0].tabs[0] {
+            assert_eq!(name.as_deref(), Some("Serveur API"));
+        } else {
+            panic!("Tab::Term attendu");
+        }
+        // Nom sauvegardé dans la session.
+        assert_eq!(app.state.sessions["/tmp/alpha"].tabs[0].name.as_deref(), Some("Serveur API"));
+
+        // Double-clic sur l'onglet 0 (< 400 ms) ouvre la modale préremplie.
+        app.hit.tabs.push((0, Rect::new(0, 0, 14, 1)));
+        let click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 4, row: 0, modifiers: KeyModifiers::NONE };
+        let up = MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 4, row: 0, modifiers: KeyModifiers::NONE };
+        app.handle_mouse(click);
+        app.handle_mouse(up);
+        assert!(matches!(app.modal, Modal::None));
+        app.handle_mouse(click);
+        match &app.modal {
+            Modal::RenameTab { index: 0, input } => assert_eq!(input.text, "Serveur API"),
+            _ => panic!("Modal::RenameTab attendue après double-clic"),
+        }
+        // Nom vide remet le titre automatique (None).
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        if let Tab::Term { name, .. } = &app.projects[0].tabs[0] {
+            assert_eq!(*name, None);
+        }
+
+        // Deux clics espacés de > 400 ms ne déclenchent pas le renommage.
+        app.last_tab_click = Some((0, Instant::now() - Duration::from_millis(500)));
+        app.handle_mouse(click);
+        app.handle_mouse(up);
+        assert!(matches!(app.modal, Modal::None));
+
+        // Onglet non terminal : toast et pas de modale.
+        app.projects[0].active_tab = 1;
+        app.toast = None;
+        app.run_action(Action::RenameTab);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.toast.as_ref().is_some_and(|(m, _, _)| m == i18n::tr("Seuls les onglets de terminal se renomment")));
+    }
+
+    #[test]
+    fn move_tab_by_palette_and_mouse_drag() {
+        let mut app = test_app_with_projects();
+        app.projects[0].session_initialized = true;
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(1), active: 1, zoomed: false, done: false, name: Some("A".into()) });
+        app.projects[0].tabs.push(dummy_doc_tab("B"));
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(2), active: 2, zoomed: false, done: false, name: Some("C".into()) });
+        app.projects[0].active_tab = 0;
+
+        // Au bord gauche : rien ne bouge.
+        app.run_action(Action::MoveTabLeft);
+        assert_eq!(app.projects[0].active_tab, 0);
+
+        // Vers la droite : échange avec B (tous types d'onglets) et reste sélectionné.
+        app.run_action(Action::MoveTabRight);
+        assert_eq!(app.projects[0].active_tab, 1);
+        assert!(matches!(app.projects[0].tabs[0], Tab::Doc { .. }));
+        assert!(matches!(&app.projects[0].tabs[1], Tab::Term { name: Some(n), .. } if n == "A"));
+
+        // Glisser l'onglet 1 vers l'onglet 2 à la souris.
+        app.hit.tabs = vec![
+            (0, Rect::new(0, 0, 8, 1)),
+            (1, Rect::new(12, 0, 8, 1)),
+            (2, Rect::new(24, 0, 8, 1)),
+        ];
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 14, row: 0, modifiers: KeyModifiers::NONE });
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Drag(MouseButton::Left), column: 26, row: 0, modifiers: KeyModifiers::NONE });
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Up(MouseButton::Left), column: 26, row: 0, modifiers: KeyModifiers::NONE });
+        assert_eq!(app.projects[0].active_tab, 2);
+        assert!(matches!(&app.projects[0].tabs[2], Tab::Term { name: Some(n), .. } if n == "A"));
+        // Session mémorisée dans le nouvel ordre (uniquement les onglets terminaux : C puis A, actif = 1).
+        let sess = &app.state.sessions["/tmp/alpha"];
+        assert_eq!(sess.tabs.len(), 2);
+        assert_eq!(sess.tabs[0].name.as_deref(), Some("C"));
+        assert_eq!(sess.tabs[1].name.as_deref(), Some("A"));
+        assert_eq!(sess.active_tab, 1);
+    }
+
+    #[test]
+    fn pane_move_and_resize_modes_work_and_exit_cleanly() {
+        let mut app = test_app_with_projects();
+        app.projects[0].session_initialized = true;
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(1), active: 1, zoomed: false, done: false, name: None });
+        app.projects[0].active_tab = 0;
+
+        // Un seul panneau : toast, pas de mode.
+        app.run_action(Action::MovePaneMode);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.toast.as_ref().is_some_and(|(m, _, _)| m == i18n::tr("Il faut au moins deux panneaux")));
+
+        // Deux panneaux côte à côte.
+        let mut root = Node::Leaf(1);
+        root.split(1, 2, Dir::Horizontal);
+        app.projects[0].tabs[0] = Tab::Term { root, active: 1, zoomed: false, done: false, name: None };
+        app.hit.split_area = Rect::new(0, 1, 101, 30);
+
+        // Mode déplacement : flèche droite échange 1 et 2, 1 reste actif, autre touche ignorée, Entrée ferme.
+        app.run_action(Action::MovePaneMode);
+        assert!(matches!(app.modal, Modal::PaneMode { kind: PaneModeKind::Move, .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::PaneMode { kind: PaneModeKind::Move, .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        if let Tab::Term { root, active, .. } = &app.projects[0].tabs[0] {
+            assert_eq!(root.panes(), vec![2, 1]);
+            assert_eq!(*active, 1);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+
+        // Mode redimensionnement : flèche droite agrandit le panneau actif (1, qui est à droite), clic souris ferme et sauvegarde.
+        app.run_action(Action::ResizePaneMode);
+        assert!(matches!(app.modal, Modal::PaneMode { kind: PaneModeKind::Resize, .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 10, row: 5, modifiers: KeyModifiers::NONE });
+        assert!(matches!(app.modal, Modal::None));
+        if let Tab::Term { root: Node::Split { weights, .. }, .. } = &app.projects[0].tabs[0] {
+            assert!(weights[1] > weights[0]);
+        } else {
+            panic!("division attendue");
+        }
+        assert!(app.state.sessions.contains_key("/tmp/alpha"));
+    }
+
+    #[test]
+    fn session_preserves_uninitialized_projects_respects_setting_and_cleans_on_remove() {
+        let mut app = test_app_with_projects();
+        let beta_session = Session {
+            active_tab: 0,
+            tabs: vec![SessionTab {
+                name: Some("Beta".into()),
+                active_pane: 0,
+                zoomed: false,
+                root: state::SessionNode::Pane { cwd: PathBuf::from("/tmp/beta"), program: None },
+            }],
+        };
+        app.state.sessions.insert("/tmp/beta".into(), beta_session.clone());
+        app.projects[0].session_initialized = true;
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(1), active: 1, zoomed: false, done: false, name: Some("Alpha".into()) });
+
+        // Sauvegarder alpha ne doit pas effacer la session de beta jamais activé.
+        app.save_state();
+        assert_eq!(app.state.sessions.get("/tmp/beta"), Some(&beta_session));
+        assert_eq!(app.state.sessions["/tmp/alpha"].tabs[0].name.as_deref(), Some("Alpha"));
+
+        // Avant activation, avec restore_session = true : restauration éligible une seule fois.
+        assert!(app.should_restore_session(1));
+
+        // restore_session = false : refuse de restaurer même si une session valide existe.
+        app.settings.restore_session = false;
+        assert!(!app.should_restore_session(1));
+        assert!(!app.restore_project_session(1));
+
+        // Une fois initialisé (même si tous les onglets sont refermés ensuite), on ne restaure plus.
+        app.settings.restore_session = true;
+        app.projects[1].session_initialized = true;
+        assert!(!app.should_restore_session(1));
+
+        // Session absente ou vide : restore_project_session renvoie false.
+        app.state.sessions.insert("/tmp/alpha".into(), Session::default());
+        assert!(!app.restore_project_session(0));
+
+        // Retirer beta supprime sa session mémorisée.
+        app.remove_project(Path::new("/tmp/beta"));
+        assert!(!app.state.sessions.contains_key("/tmp/beta"));
     }
 }

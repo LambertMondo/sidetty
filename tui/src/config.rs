@@ -25,6 +25,7 @@ pub struct Settings {
     pub language: Option<String>,
     pub agents: bool,
     pub agents_retention_days: u64,
+    pub restore_session: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +38,7 @@ impl Default for Settings {
             language: None,
             agents: true,
             agents_retention_days: DEFAULT_AGENTS_RETENTION_DAYS,
+            restore_session: true,
         }
     }
 }
@@ -180,6 +182,10 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
         if let Ok(days @ 1..) = u64::try_from(n) {
             settings.agents_retention_days = days;
         }
+    }
+
+    if let Some(b) = table.get("restore_session").and_then(|v| v.as_bool()) {
+        settings.restore_session = b;
     }
 
     let warning = (!warnings.is_empty()).then(|| warnings.join(" ; "));
@@ -586,6 +592,26 @@ mod tests {
 
         let (s, _) = parse("agents_retention_days = -3").unwrap();
         assert_eq!(s.agents_retention_days, 7);
+    }
+
+    #[test]
+    fn restore_session_key_defaults_valid_and_invalid() {
+        let (s, w) = parse("").unwrap();
+        assert_eq!(w, None);
+        assert!(s.restore_session);
+
+        let (s, _) = parse("restore_session = false").unwrap();
+        assert!(!s.restore_session);
+
+        let (s, _) = parse("restore_session = true").unwrap();
+        assert!(s.restore_session);
+
+        // Type invalide : garde la valeur par défaut sans erreur.
+        let (s, _) = parse("restore_session = \"non\"").unwrap();
+        assert!(s.restore_session);
+
+        let (s, _) = parse("restore_session = 0").unwrap();
+        assert!(s.restore_session);
     }
 
     struct TempDir(PathBuf);

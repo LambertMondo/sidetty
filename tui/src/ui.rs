@@ -14,7 +14,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::agents::{self, AgentState, EntryKind, LogEntry};
 use crate::app::{
     filter_branches, filter_entries, host_cursor_style, Action, Activity, App, Card, ContextEntry, Focus, GitTab, HitMap, Modal,
-    PaletteKind, RailHit, Section, Tab, TextInput, TreeRowKind,
+    PaletteKind, PaneModeKind, RailHit, Section, Tab, TextInput, TreeRowKind,
 };
 use crate::files::{self, PreviewData};
 use crate::git::{Group, RefKind};
@@ -33,6 +33,7 @@ const LANE_COLORS: [Color; 7] = [Color::Blue, Color::Yellow, Color::Green, Color
 const PALETTE_SIZE: (u16, u16) = (78, 24);
 const MESSAGE_SIZE: (u16, u16) = (76, 14);
 const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
+const RENAME_TAB_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
 const HELP_SIZE: (u16, u16) = (96, 47);
 const INSTRUCTIONS_SIZE: (u16, u16) = (92, 24);
@@ -993,10 +994,14 @@ impl App {
         for (i, tab) in project.tabs.iter().enumerate() {
             // Contenu : numéro, état (○ repos ou ✓ terminé, ● programme lancé, ⠋ au travail), nom, croix.
             let (state, done, name) = match tab {
-                Tab::Term { active, root, zoomed, done } => {
+                Tab::Term { active, root, zoomed, done, name: custom_name } => {
                     let pane = self.panes.get(active);
                     let state = pane.map(|p| p.state()).unwrap_or(PaneState::Idle);
-                    let mut name = fit(&pane.map(|p| p.display_title()).unwrap_or_default(), 22);
+                    let raw = match custom_name.as_deref() {
+                        Some(n) if !n.is_empty() => n.to_string(),
+                        _ => pane.map(|p| p.display_title()).unwrap_or_default(),
+                    };
+                    let mut name = fit(&raw, 22);
                     let count = root.panes().len();
                     if count > 1 {
                         name = format!("{name} ⊞{count}{}", if *zoomed { " ⛶" } else { "" });
@@ -1127,28 +1132,40 @@ impl App {
                 }
                 self.hit.split_area = content;
                 let multiple = panes.len() > 1;
+                let in_pane_mode = matches!(self.modal, Modal::PaneMode { .. });
                 let focused_main = self.focus == Focus::Main && matches!(self.modal, Modal::None);
                 let mut cursor = None;
                 let mut cursor_style = None;
+                let mut active_rect: Option<Rect> = None;
                 for (id, rect) in panes {
                     let mut pane_area = rect;
+                    let is_active = id == active;
+                    if is_active {
+                        active_rect = Some(rect);
+                    }
                     if multiple && rect.height > 2 {
                         let (title, state) = self.panes.get(&id).map(|p| (p.display_title(), p.state())).unwrap_or_default();
-                        let is_active = id == active;
-                        let style = if is_active { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { dim() };
-                        let state_style = if state == PaneState::Idle { dim() } else { Style::new().fg(Color::Green) };
                         let buf = f.buffer_mut();
-                        buf.set_string(rect.x, rect.y, "─".repeat(rect.width as usize), dim());
-                        buf.set_string(rect.x, rect.y, " ", style);
-                        buf.set_string(rect.x + 1, rect.y, state.symbol(), state_style);
-                        let label = fit(&format!(" {title} "), rect.width.saturating_sub(2) as usize);
-                        buf.set_string(rect.x + 2, rect.y, label, style);
+                        if in_pane_mode && is_active {
+                            let mode_style = Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
+                            buf.set_string(rect.x, rect.y, " ".repeat(rect.width as usize), mode_style);
+                            let label = fit(&format!(" {} {title} ", state.symbol()), rect.width as usize);
+                            buf.set_string(rect.x, rect.y, label, mode_style);
+                        } else {
+                            let style = if is_active { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { dim() };
+                            let state_style = if state == PaneState::Idle { dim() } else { Style::new().fg(Color::Green) };
+                            buf.set_string(rect.x, rect.y, "─".repeat(rect.width as usize), dim());
+                            buf.set_string(rect.x, rect.y, " ", style);
+                            buf.set_string(rect.x + 1, rect.y, state.symbol(), state_style);
+                            let label = fit(&format!(" {title} "), rect.width.saturating_sub(2) as usize);
+                            buf.set_string(rect.x + 2, rect.y, label, style);
+                        }
                         pane_area = Rect::new(rect.x, rect.y + 1, rect.width, rect.height - 1);
                     }
                     if let Some(pane) = self.panes.get_mut(&id) {
                         pane.resize(pane_area.width, pane_area.height);
                         let hover = self.hover_link.and_then(|(pid, s, e)| (pid == id).then_some((s, e)));
-                        let info = pane.render(pane_area, f.buffer_mut(), focused_main && id == active, hover);
+                        let info = pane.render(pane_area, f.buffer_mut(), focused_main && is_active, hover);
                         if info.cursor.is_some() {
                             cursor = info.cursor;
                             cursor_style = info.cursor_style;
@@ -1176,11 +1193,22 @@ impl App {
                     self.hit.panes.push((id, pane_area));
                 }
                 let buf = f.buffer_mut();
+                let accent_border = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
                 for sep in &seps {
                     let ch = if sep.dir == Dir::Horizontal { "│" } else { "─" };
                     for y in sep.rect.y..sep.rect.bottom() {
                         for x in sep.rect.x..sep.rect.right() {
-                            buf[(x, y)].set_symbol(ch).set_style(dim());
+                            let touches_active = in_pane_mode
+                                && active_rect.is_some_and(|r| match sep.dir {
+                                    Dir::Horizontal => (x + 1 == r.x || x == r.right()) && y >= r.y && y < r.bottom(),
+                                    Dir::Vertical => (y + 1 == r.y || y == r.bottom()) && x >= r.x && x < r.right(),
+                                });
+                            if touches_active {
+                                let bold_ch = if sep.dir == Dir::Horizontal { "┃" } else { "━" };
+                                buf[(x, y)].set_symbol(bold_ch).set_style(accent_border);
+                            } else {
+                                buf[(x, y)].set_symbol(ch).set_style(dim());
+                            }
                         }
                     }
                 }
@@ -1914,7 +1942,11 @@ impl App {
         let active_tab = self.project().and_then(|p| p.tabs.get(p.active_tab));
         let in_doc = matches!(active_tab, Some(Tab::Doc { .. }));
         let in_agent = matches!(active_tab, Some(Tab::Agent { .. }));
-        let (badge, color, hints) = status_badge_and_hints(self.focus, self.section, self.git_tab, in_doc, in_agent);
+        let (badge, color, hints) = if let Modal::PaneMode { kind, .. } = self.modal {
+            pane_mode_badge_and_hints(kind)
+        } else {
+            status_badge_and_hints(self.focus, self.section, self.git_tab, in_doc, in_agent)
+        };
         let mut spans = vec![Span::styled(badge, Style::new().fg(Color::Black).bg(color).add_modifier(Modifier::BOLD)), Span::raw(" ")];
         let toast = self.toast.clone();
         let right = match &toast {
@@ -1939,7 +1971,7 @@ impl App {
             return;
         }
         match &self.modal {
-            Modal::None | Modal::Setup(_) => {}
+            Modal::None | Modal::Setup(_) | Modal::PaneMode { .. } => {}
             Modal::Palette { filter, selected, kind } => {
                 let entries = filter_entries(self.palette_entries(*kind), &filter.text);
                 let rect = centered(area, PALETTE_SIZE.0, PALETTE_SIZE.1);
@@ -2024,6 +2056,16 @@ impl App {
                 let [field, help] = Layout::vertical([Constraint::Length(2), Constraint::Length(1)]).areas(inner);
                 render_input(f, input, field, true);
                 f.render_widget(Paragraph::new(Span::styled(add_project_help(), dim())), help);
+            }
+            Modal::RenameTab { input, .. } => {
+                let rect = centered(area, RENAME_TAB_SIZE.0, RENAME_TAB_SIZE.1);
+                f.render_widget(Clear, rect);
+                let b = block(i18n::tr("Renommer l'onglet"), true);
+                let inner = b.inner(rect);
+                f.render_widget(b, rect);
+                let [field, help] = Layout::vertical([Constraint::Length(2), Constraint::Length(1)]).areas(inner);
+                render_input(f, input, field, true);
+                f.render_widget(Paragraph::new(Span::styled(rename_tab_help(), dim())), help);
             }
             Modal::Branches { filter, list, selected, loading } => {
                 let rect = centered(area, BRANCHES_SIZE.0, BRANCHES_SIZE.1);
@@ -2908,8 +2950,20 @@ fn message_help_lines(ai_busy: bool) -> Vec<Line<'static>> {
     ]
 }
 
+fn pane_mode_badge_and_hints(kind: PaneModeKind) -> (&'static str, Color, &'static str) {
+    let hints = match kind {
+        PaneModeKind::Move => i18n::tr("Flèches : déplacer le panneau · Entrée/Échap : terminer"),
+        PaneModeKind::Resize => i18n::tr("Flèches : redimensionner le panneau · Entrée/Échap : terminer"),
+    };
+    (i18n::tr(" PANNEAU "), ACCENT, hints)
+}
+
 fn add_project_help() -> &'static str {
     i18n::tr("Tab : compléter · Entrée : ajouter · Échap : annuler")
+}
+
+fn rename_tab_help() -> &'static str {
+    i18n::tr("Entrée : valider · Échap : annuler · vide : nom automatique")
 }
 
 fn branches_hint() -> &'static str {
@@ -3109,9 +3163,18 @@ mod tests {
                     }
                 }
 
-                // Ajout de projet : 1 ligne d'aide.
+                // Ajout de projet et renommage d'onglet : 1 ligne d'aide.
                 let add_inner_w = (ADD_PROJECT_SIZE.0 - 2) as usize;
                 assert!(add_project_help().width() <= add_inner_w, "{lang:?} aide ajout projet trop large");
+                let rename_inner_w = (RENAME_TAB_SIZE.0 - 2) as usize;
+                assert!(rename_tab_help().width() <= rename_inner_w, "{lang:?} aide renommage onglet trop large");
+
+                // Mode déplacement / redimensionnement de panneau dans la barre d'état.
+                for kind in [PaneModeKind::Move, PaneModeKind::Resize] {
+                    let (badge, _, hints) = pane_mode_badge_and_hints(kind);
+                    let total = badge.width() + 1 + hints.width();
+                    assert!(total <= 110, "{lang:?} barre d'état panneau trop large ({total} > 110) : {badge}{hints}");
+                }
 
                 // Branches : indice de saisie et 2 lignes d'aide.
                 let br_inner_w = (BRANCHES_SIZE.0 - 2) as usize;
