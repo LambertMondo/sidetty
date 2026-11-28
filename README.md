@@ -62,6 +62,16 @@ It comes in two flavours with the same features:
   selection, **right-click** opens a menu (copy, paste, select all, open or copy
   link, split, close), and **middle-click** pastes the latest selection — in
   both flavours.
+- **Long-command notifications**: when a command that ran for at least 10 s
+  finishes out of view (another tab, another project, hidden behind a zoomed
+  pane, or unfocused window), sidetty marks the tab with **✓**, shows a message
+  with its duration, and triggers a bell (terminal flavour) or desktop
+  notification (desktop app) if the window is not focused.
+- **Shift+Enter** inserts a new line without submitting (e.g. in Claude Code)
+  whenever a program is running in the foreground; at the shell prompt it
+  behaves like a normal Enter. In the terminal flavour this requires a host
+  terminal supporting the kitty keyboard protocol (kitty, foot, WezTerm,
+  Ghostty, Alacritty…); otherwise use **Alt+Enter**.
 
 **Projects**
 - A list of folders at the top of the sidebar. Each project keeps its own

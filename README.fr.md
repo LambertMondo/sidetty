@@ -63,6 +63,16 @@ Il existe en deux versions qui ont les mêmes fonctions :
   sélection, le **clic droit** ouvre un menu (copier, coller, tout sélectionner,
   ouvrir ou copier le lien, diviser, fermer) et le **clic milieu** colle la
   dernière sélection — dans les deux versions.
+- **Fin des commandes longues** : quand une commande ayant duré au moins 10 s se
+  termine hors de vue (autre onglet, autre projet, panneau masqué par un plein
+  écran ou fenêtre sans focus), sidetty affiche une coche **✓** sur l'onglet, un
+  message avec sa durée, et déclenche la sonnerie (version terminal) ou une
+  notification de bureau (application de bureau) si la fenêtre n'a pas le focus.
+- **Maj+Entrée** insère un saut de ligne sans envoyer (par exemple dans Claude
+  Code) lorsqu'un programme tourne au premier plan ; au prompt du shell, la
+  touche garde son comportement habituel. Dans la version terminal, cela demande
+  un terminal hôte compatible avec le protocole clavier de kitty (kitty, foot,
+  WezTerm, Ghostty, Alacritty…) ; sinon, utilise **Alt+Entrée**.
 
 **Projets**
 - Une liste de dossiers en haut de la barre latérale. Chaque projet garde ses
