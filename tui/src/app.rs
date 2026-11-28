@@ -3110,7 +3110,9 @@ impl App {
             Some(Tab::Term { active, .. }) => {
                 let id = *active;
                 if let Some(pane) = self.panes.get(&id) {
-                    if let Some(bytes) = keys::encode(key, pane.mode()) {
+                    if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT {
+                        pane.send_input(keys::shift_enter_bytes(pane.foreground_process().is_some()).to_vec());
+                    } else if let Some(bytes) = keys::encode(key, pane.mode()) {
                         pane.send_input(bytes);
                     }
                 }
@@ -5330,5 +5332,33 @@ pub(crate) mod tests {
         // Activer le projet 1 retire la coche de son onglet sélectionné.
         app.activate(1);
         assert!(matches!(app.projects[1].tabs[0], Tab::Term { done: false, .. }));
+    }
+
+    #[test]
+    fn shortcut_action_handles_kitty_and_legacy_forms() {
+        let key = |code, mods| KeyEvent::new(code, mods);
+        // En protocole kitty, Alt+Maj+t peut arriver en minuscule + ALT|SHIFT ou majuscule + ALT|SHIFT.
+        assert!(matches!(
+            shortcut_action(&key(KeyCode::Char('t'), KeyModifiers::ALT | KeyModifiers::SHIFT)),
+            Some(Action::NewTab)
+        ));
+        assert!(matches!(
+            shortcut_action(&key(KeyCode::Char('T'), KeyModifiers::ALT | KeyModifiers::SHIFT)),
+            Some(Action::NewTab)
+        ));
+        assert!(matches!(
+            shortcut_action(&key(KeyCode::Char('H'), KeyModifiers::ALT)),
+            Some(Action::Help)
+        ));
+        assert!(shortcut_action(&key(KeyCode::Char('t'), KeyModifiers::ALT)).is_none());
+        assert!(shortcut_action(&key(KeyCode::Char('t'), KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL)).is_none());
+        assert!(matches!(
+            shortcut_action(&key(KeyCode::Left, KeyModifiers::ALT | KeyModifiers::SHIFT)),
+            Some(Action::Focus(-1, 0))
+        ));
+        assert!(matches!(
+            shortcut_action(&key(KeyCode::PageDown, KeyModifiers::ALT | KeyModifiers::SHIFT)),
+            Some(Action::NextProject)
+        ));
     }
 }

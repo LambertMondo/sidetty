@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
-    EnableMouseCapture,
+    EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 
@@ -69,8 +69,14 @@ fn main() -> std::io::Result<()> {
 
     let mut terminal = ratatui::init();
     execute!(stdout(), EnableMouseCapture, EnableBracketedPaste, EnableFocusChange)?;
+    // Protocole clavier de kitty (distingue Maj+Entrée d'Entrée), avant le fil de lecture.
+    let enhanced_keys = matches!(ratatui::crossterm::terminal::supports_keyboard_enhancement(), Ok(true))
+        && execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)).is_ok();
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if enhanced_keys {
+            let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(
             stdout(),
             SetCursorStyle::DefaultUserShape,
@@ -129,6 +135,9 @@ fn main() -> std::io::Result<()> {
     };
 
     app.shutdown();
+    if enhanced_keys {
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = execute!(
         stdout(),
         SetCursorStyle::DefaultUserShape,

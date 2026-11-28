@@ -40,6 +40,12 @@ fn ctrl_char(c: char) -> Option<u8> {
     })
 }
 
+/// Séquence envoyée par Maj+Entrée : Échap+Entrée quand un programme tourne
+/// au premier plan (saut de ligne dans Claude Code…), Entrée simple au prompt du shell.
+pub fn shift_enter_bytes(foreground: bool) -> &'static [u8] {
+    if foreground { b"\x1b\r" } else { b"\r" }
+}
+
 pub fn encode(key: KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
     let mods = key.modifiers;
     let alt = mods.contains(KeyModifiers::ALT);
@@ -56,6 +62,12 @@ pub fn encode(key: KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
             if ctrl {
                 with_alt(vec![ctrl_char(c)?])
             } else {
+                // En protocole clavier kitty, crossterm peut rapporter une lettre minuscule + SHIFT (ex. Alt+Maj+m).
+                let c = if mods.contains(KeyModifiers::SHIFT) && c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                };
                 let mut b = [0u8; 4];
                 with_alt(c.encode_utf8(&mut b).as_bytes().to_vec())
             }
@@ -157,5 +169,46 @@ mod tests {
         assert_eq!(encode(key(KeyCode::Down, KeyModifiers::CONTROL), app), Some(b"\x1b[1;5B".to_vec()));
         assert_eq!(encode(key(KeyCode::F(1), KeyModifiers::NONE), normal), Some(b"\x1bOP".to_vec()));
         assert_eq!(encode(key(KeyCode::Delete, KeyModifiers::NONE), normal), Some(b"\x1b[3~".to_vec()));
+    }
+
+    #[test]
+    fn shift_enter_depends_on_foreground_process() {
+        assert_eq!(shift_enter_bytes(true), b"\x1b\r");
+        assert_eq!(shift_enter_bytes(false), b"\r");
+    }
+
+    #[test]
+    fn encode_kitty_disambiguated_forms() {
+        use ratatui::crossterm::event::{KeyEventKind, KeyEventState};
+
+        let normal = TermMode::empty();
+        // Échap, Tab / Maj+Tab, Retour arrière, Alt+Entrée, Entrée du pavé numérique.
+        assert_eq!(encode(key(KeyCode::Esc, KeyModifiers::NONE), normal), Some(vec![0x1b]));
+        assert_eq!(encode(key(KeyCode::Tab, KeyModifiers::NONE), normal), Some(vec![b'\t']));
+        assert_eq!(encode(key(KeyCode::BackTab, KeyModifiers::SHIFT), normal), Some(b"\x1b[Z".to_vec()));
+        assert_eq!(encode(key(KeyCode::Backspace, KeyModifiers::ALT), normal), Some(vec![0x1b, 0x7f]));
+        assert_eq!(encode(key(KeyCode::Enter, KeyModifiers::ALT), normal), Some(b"\x1b\r".to_vec()));
+        let kp_enter = KeyEvent::new_with_kind_and_state(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+            KeyEventState::KEYPAD,
+        );
+        assert_eq!(encode(kp_enter, normal), Some(vec![b'\r']));
+        // Alt+Maj+lettre : CSI u envoie la minuscule + ALT|SHIFT.
+        assert_eq!(
+            encode(key(KeyCode::Char('m'), KeyModifiers::ALT | KeyModifiers::SHIFT), normal),
+            Some(vec![0x1b, b'M'])
+        );
+        assert_eq!(
+            encode(key(KeyCode::Char('M'), KeyModifiers::ALT | KeyModifiers::SHIFT), normal),
+            Some(vec![0x1b, b'M'])
+        );
+        // Ctrl+Maj+lettre et Ctrl+Espace.
+        assert_eq!(
+            encode(key(KeyCode::Char('c'), KeyModifiers::CONTROL | KeyModifiers::SHIFT), normal),
+            Some(vec![0x03])
+        );
+        assert_eq!(encode(key(KeyCode::Char(' '), KeyModifiers::CONTROL), normal), Some(vec![0x00]));
     }
 }

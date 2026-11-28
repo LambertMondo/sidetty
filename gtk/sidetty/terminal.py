@@ -234,6 +234,10 @@ class Terminal(Vte.Terminal):
             if keyval in (Gdk.KEY_A, Gdk.KEY_a):
                 self.select_all()
                 return True
+        if mods == Gdk.ModifierType.SHIFT_MASK and keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            if self.foreground_process() is not None:
+                self.feed_child(b"\x1b\r")
+                return True
         return False
 
     def _link_at(self, x, y):
