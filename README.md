@@ -373,7 +373,7 @@ gtk/      desktop app (Python, GTK 4, libadwaita, VTE)
 tui/      terminal flavour (Rust, ratatui, alacritty_terminal)
 themes/   colour themes shared by both
 i18n/     translations shared by both
-tests/    test data shared by both (agent logs and conversations, Markdown documents, config.toml edits)
+tests/    test data shared by both (agent logs and conversations, Markdown documents, config.toml edits, terminal links)
 docs/     build guides, agents protocol, screenshots, logo
 ```
 

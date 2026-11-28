@@ -396,7 +396,7 @@ gtk/      application de bureau (Python, GTK 4, libadwaita, VTE)
 tui/      version terminal (Rust, ratatui, alacritty_terminal)
 themes/   thèmes de couleurs partagés par les deux
 i18n/     traductions partagées par les deux
-tests/    données de test partagées par les deux (journaux et discussions d'agents, documents Markdown, écriture de config.toml)
+tests/    données de test partagées par les deux (journaux et discussions d'agents, documents Markdown, écriture de config.toml, liens du terminal)
 docs/     guides de compilation, protocole des agents, captures, logo
 ```
 

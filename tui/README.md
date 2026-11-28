@@ -4,4 +4,4 @@ Build and install: [../docs/build-tui.md](../docs/build-tui.md) · [français](.
 
 Agents panel & `sidetty-tui agent` launcher: [../docs/agents.md](../docs/agents.md) · [français](../docs/agents.fr.md)
 
-Files tab and Markdown preview: see [Files & Markdown preview](../README.md#features) in the main README · [français](../README.fr.md)
+What sidetty can do today, every feature, the shortcuts and the mouse: see the [main README](../README.md#what-you-can-do-today) · [français](../README.fr.md#ce-que-tu-peux-faire-aujourdhui)
