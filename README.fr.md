@@ -58,6 +58,11 @@ Il existe en deux versions qui ont les mêmes fonctions :
   sortie. Une **×** ferme l'onglet.
 - Les programmes qui utilisent la souris (Claude Code, vim, htop…) la reçoivent.
   Ailleurs, glisser sélectionne et copie.
+- **Ctrl+clic** ouvre les liens (URL et liens OSC 8), le **double-clic** et le
+  **triple-clic** sélectionnent un mot ou une ligne, **Maj+clic** étend la
+  sélection, le **clic droit** ouvre un menu (copier, coller, tout sélectionner,
+  ouvrir ou copier le lien, diviser, fermer) et le **clic milieu** colle la
+  dernière sélection — dans les deux versions.
 
 **Projets**
 - Une liste de dossiers en haut de la barre latérale. Chaque projet garde ses

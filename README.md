@@ -57,6 +57,11 @@ It comes in two flavours with the same features:
   and a spinner while it is producing output. Close a tab with its **×**.
 - Programs that use the mouse (Claude Code, vim, htop…) receive it. Elsewhere,
   drag to select and copy.
+- **Ctrl+click** opens links (URLs and OSC 8 hyperlinks), **double-click** and
+  **triple-click** select a word or a line, **Shift+click** extends the
+  selection, **right-click** opens a menu (copy, paste, select all, open or copy
+  link, split, close), and **middle-click** pastes the latest selection — in
+  both flavours.
 
 **Projects**
 - A list of folders at the top of the sidebar. Each project keeps its own
