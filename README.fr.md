@@ -78,6 +78,13 @@ Il existe en deux versions qui ont les mêmes fonctions :
   touche garde son comportement habituel. Dans la version terminal, cela demande
   un terminal hôte compatible avec le protocole clavier de kitty (kitty, foot,
   WezTerm, Ghostty, Alacritty…) ; sinon, utilise **Alt+Entrée**.
+- Renommage des onglets de terminal (double-clic sur l'onglet ou palette),
+  déplacement des onglets (glisser sur la barre ou palette), déplacement et
+  redimensionnement des panneaux au clavier (palette puis flèches).
+- Restauration des onglets, divisions, noms personnalisés et dossiers par projet
+  au redémarrage, avec `claude --continue` prérempli (sans Entrée) là où
+  Claude Code tournait. Ajoute `restore_session = false` dans `config.toml` pour
+  la désactiver.
 
 **Projets**
 - Une liste de dossiers en haut de la barre latérale. Chaque projet garde ses
@@ -259,7 +266,7 @@ Dans la colonne d'aperçu (Alt+Maj+→ depuis le terminal le plus à droite, ou 
 Facultatif : `~/.config/sidetty/config.toml` (partagé par les deux versions ;
 `font` et `theme` ne valent que pour l'application de bureau, tandis que
 `scrollback`, `shell`, `language`, `poll_interval`, `commit_message_command`,
-`agents` et `agents_retention_days` valent pour les deux) :
+`agents`, `agents_retention_days` et `restore_session` valent pour les deux) :
 
 ```toml
 font = "JetBrains Mono 12"     # application de bureau seulement ; défaut : police à chasse fixe du système
@@ -270,6 +277,7 @@ language = "auto"              # les deux versions : "auto" (système), "fr" ou 
 poll_interval = 3              # les deux versions ; secondes entre deux sondages git avec le focus (min : 1)
 agents = true                  # les deux versions ; false désactive le carré Agents, le balayage et les variables
 agents_retention_days = 7      # les deux versions ; jours de rétention des journaux d'agents terminés (min : 1)
+restore_session = true         # les deux versions ; restaure les onglets, divisions et dossiers au redémarrage
 # Les deux versions : commande (chaîne ou tableau de chaînes) qui reçoit consigne + diff sur stdin
 # et renvoie un message de commit :
 # commit_message_command = "codex exec -"

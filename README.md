@@ -76,6 +76,13 @@ It comes in two flavours with the same features:
   behaves like a normal Enter. In the terminal flavour this requires a host
   terminal supporting the kitty keyboard protocol (kitty, foot, WezTerm,
   Ghostty, Alacritty…); otherwise use **Alt+Enter**.
+- Rename any terminal tab (double-click on the tab or command palette), reorder
+  tabs (drag on the tab bar or command palette), and move or resize panes from
+  the keyboard (command palette, then arrow keys).
+- Tabs, splits, custom tab names and working directories are restored per
+  project on restart, with `claude --continue` pre-filled where Claude Code was
+  running (without pressing Enter). Set `restore_session = false` in
+  `config.toml` to disable it.
 
 **Projects**
 - A list of folders at the top of the sidebar. Each project keeps its own
@@ -250,8 +257,8 @@ In the preview column (Alt+Shift+→ from the rightmost terminal, or a click):
 
 Optional `~/.config/sidetty/config.toml` (shared by both flavours; `font` and
 `theme` apply to the desktop app only, while `scrollback`, `shell`, `language`,
-`poll_interval`, `commit_message_command`, `agents` and `agents_retention_days`
-apply to both):
+`poll_interval`, `commit_message_command`, `agents`, `agents_retention_days` and
+`restore_session` apply to both):
 
 ```toml
 font = "JetBrains Mono 12"     # desktop app only; default: your system monospace font
@@ -262,6 +269,7 @@ language = "auto"              # both flavours: "auto" (system), "fr" or "en"
 poll_interval = 3              # both flavours; seconds between two git polls while focused (min: 1)
 agents = true                  # both flavours; false disables the Agents panel, scanning and env vars
 agents_retention_days = 7      # both flavours; days to keep finished generic agent logs (min: 1)
+restore_session = true         # both flavours; restore terminal tabs, splits and folders on restart
 # Both flavours: command (string or list of strings) that receives instructions + diff on stdin
 # and prints a commit message:
 # commit_message_command = "codex exec -"
