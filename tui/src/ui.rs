@@ -29,7 +29,7 @@ const PALETTE_SIZE: (u16, u16) = (78, 24);
 const MESSAGE_SIZE: (u16, u16) = (76, 14);
 const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
-const HELP_SIZE: (u16, u16) = (94, 34);
+const HELP_SIZE: (u16, u16) = (94, 39);
 const INSTRUCTIONS_SIZE: (u16, u16) = (92, 24);
 
 /// Symbole d'état d'un agent (indicateur animé quand actif, comme les onglets).
@@ -58,23 +58,37 @@ fn agent_state_style(state: AgentState) -> Style {
 }
 
 /// Cache de lignes rendues pour un onglet d'agent : ajout incrémental à largeur constante,
-/// reconstruction complète seulement au changement de largeur, bascule `e`, `reset` ou élagage.
+/// reconstruction complète seulement au changement de largeur, bascule `e`/`c`, `reset` ou élagage.
 #[derive(Clone, Debug, Default)]
 pub struct AgentRenderCache {
     pub lines: Vec<Line<'static>>,
     /// Indice de la première ligne rendue pour chaque entrée (même longueur que `entries`).
     pub entry_offsets: Vec<usize>,
+    /// Indice de la première ligne de contenu pour chaque repère (`prompt`, `text`, `error`).
+    pub landmark_offsets: Vec<usize>,
     pub width: usize,
     pub expanded: bool,
+    pub compact: bool,
     pub state: Option<AgentState>,
     /// Nombre d'entrées rendues (permet de vérifier le rendu incrémental).
     pub rendered_entries: usize,
+}
+
+/// Renvoie le décalage du repère suivant (`forward == true`) ou précédent (`false`)
+/// par rapport au défilement `current`, ou `None` s'il n'y en a pas dans cette direction.
+pub fn jump_landmark(landmarks: &[usize], current: usize, forward: bool) -> Option<usize> {
+    if forward {
+        landmarks.iter().copied().find(|&pos| pos > current)
+    } else {
+        landmarks.iter().rev().copied().find(|&pos| pos < current)
+    }
 }
 
 impl AgentRenderCache {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.entry_offsets.clear();
+        self.landmark_offsets.clear();
         self.width = 0;
         self.state = None;
     }
@@ -93,44 +107,56 @@ impl AgentRenderCache {
         if self.width == 0 {
             return;
         }
-        self.entry_offsets.push(self.lines.len());
-        render_agent_entry(entry, state, self.width, self.expanded, !self.lines.is_empty(), &mut self.lines);
+        let start = self.lines.len();
+        self.entry_offsets.push(start);
+        let has_prior = !self.lines.is_empty();
+        render_agent_entry(entry, state, self.width, self.expanded, self.compact, has_prior, &mut self.lines);
+        if entry.kind.is_landmark() && self.lines.len() > start {
+            let blank = has_prior && matches!(entry.kind, EntryKind::Prompt | EntryKind::Thinking | EntryKind::Text | EntryKind::End);
+            let content_start = if blank && start + 1 < self.lines.len() { start + 1 } else { start };
+            self.landmark_offsets.push(content_start);
+        }
         self.rendered_entries += 1;
     }
 
-    /// Reconstruit l'ensemble du cache à la largeur et à l'état de repli demandés.
-    pub fn rebuild(&mut self, entries: &[LogEntry], state: AgentState, width: usize, expanded: bool) {
+    /// Reconstruit l'ensemble du cache à la largeur, au repli et au mode compact demandés.
+    pub fn rebuild(&mut self, entries: &[LogEntry], state: AgentState, width: usize, expanded: bool, compact: bool) {
         self.lines.clear();
         self.entry_offsets.clear();
+        self.landmark_offsets.clear();
         self.width = width;
         self.expanded = expanded;
+        self.compact = compact;
         self.state = Some(state);
         if width == 0 {
             return;
         }
         for entry in entries {
-            self.entry_offsets.push(self.lines.len());
-            render_agent_entry(entry, state, width, expanded, !self.lines.is_empty(), &mut self.lines);
-            self.rendered_entries += 1;
+            self.append_entry(entry, state);
         }
     }
 
-    /// Synchronise le cache avec la largeur, le repli et l'état courants ; conserve l'entrée
-    /// en haut d'écran quand on n'est pas en mode suivi du bas.
+    /// Synchronise le cache avec la largeur, le repli, le mode compact et l'état courants ;
+    /// conserve l'entrée en haut d'écran quand on n'est pas en mode suivi du bas.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync(
         &mut self,
         entries: &[LogEntry],
         state: AgentState,
         width: usize,
         expanded: bool,
+        compact: bool,
         scroll: &mut usize,
         follow: bool,
         height: usize,
     ) {
         let has_end = entries.iter().any(|e| e.kind == EntryKind::End);
         let state_changed = has_end && self.state != Some(state);
-        let need_rebuild =
-            self.width != width || self.expanded != expanded || state_changed || self.entry_offsets.len() != entries.len();
+        let need_rebuild = self.width != width
+            || self.expanded != expanded
+            || self.compact != compact
+            || state_changed
+            || self.entry_offsets.len() != entries.len();
         if !need_rebuild {
             self.state = Some(state);
             if follow {
@@ -143,7 +169,7 @@ impl AgentRenderCache {
         } else {
             None
         };
-        self.rebuild(entries, state, width, expanded);
+        self.rebuild(entries, state, width, expanded, compact);
         let max_scroll = self.lines.len().saturating_sub(height);
         if follow {
             *scroll = max_scroll;
@@ -189,10 +215,14 @@ pub fn render_agent_entry(
     state: AgentState,
     width: usize,
     expanded: bool,
+    compact: bool,
     has_prior: bool,
     out: &mut Vec<Line<'static>>,
 ) {
     if width == 0 {
+        return;
+    }
+    if compact && entry.kind == EntryKind::Result {
         return;
     }
     if has_prior && matches!(entry.kind, EntryKind::Prompt | EntryKind::Thinking | EntryKind::Text | EntryKind::End) {
@@ -347,10 +377,10 @@ pub fn render_agent_entry(
 
 /// Fonction pure : rend une liste d'entrées de discussion d'agent à la largeur `width` (§3.2).
 #[cfg(test)]
-pub fn render_agent_entries(entries: &[LogEntry], state: AgentState, width: usize, expanded: bool) -> Vec<Line<'static>> {
+pub fn render_agent_entries(entries: &[LogEntry], state: AgentState, width: usize, expanded: bool, compact: bool) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     for entry in entries {
-        render_agent_entry(entry, state, width, expanded, !out.is_empty(), &mut out);
+        render_agent_entry(entry, state, width, expanded, compact, !out.is_empty(), &mut out);
     }
     out
 }
@@ -668,7 +698,7 @@ impl App {
         let active_tab = self.projects[index].active_tab;
         if matches!(self.projects[index].tabs.get(active_tab), Some(Tab::Agent { .. })) {
             let [head, text] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);
-            if let Some(Tab::Agent { agent, entries, cache, prompts_expanded, scroll, follow, tailer, .. }) =
+            if let Some(Tab::Agent { agent, entries, cache, prompts_expanded, compact, scroll, follow, tailer, .. }) =
                 self.projects[index].tabs.get_mut(active_tab)
             {
                 let now = util::now_secs();
@@ -685,6 +715,9 @@ impl App {
                 }
                 meta_parts.push(agents::state_label(agent, now));
                 meta_parts.push(agents::format_duration(agent.duration_secs(now)));
+                if *compact {
+                    meta_parts.push(i18n::tr("compact").to_string());
+                }
                 let info = meta_parts.join(" · ");
                 if head.width > 1 {
                     let max_w = (head.width as usize).saturating_sub(1);
@@ -692,7 +725,7 @@ impl App {
                 }
                 let width = text.width as usize;
                 let height = text.height as usize;
-                cache.sync(entries, agent.state, width, *prompts_expanded, scroll, *follow, height);
+                cache.sync(entries, agent.state, width, *prompts_expanded, *compact, scroll, *follow, height);
                 let effective_scroll = if *follow {
                     cache.lines.len().saturating_sub(height)
                 } else {
@@ -2200,7 +2233,7 @@ fn status_badge_and_hints(focus: Focus, section: Section, git_tab: GitTab, in_do
     if in_doc {
         (" DIFF ", Color::Blue, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
     } else if in_agent {
-        (" AGENT ", ACCENT, i18n::tr("↑↓ PgPréc PgSuiv : défiler · e : consigne · q : fermer · Ctrl+Espace : commandes"))
+        (" AGENT ", ACCENT, i18n::tr("↑↓ défiler · e consigne · c compact · n/N repères · x arrêter · q fermer · Ctrl+Espace commandes"))
     } else {
         (
             " TERMINAL ",
@@ -2275,11 +2308,16 @@ fn help_lines() -> Vec<Line<'static>> {
         key(i18n::tr("Alt+Maj+PgSuiv · PgPréc"), i18n::tr("projet suivant · précédent")),
         key(i18n::tr("Alt+Maj+O"), i18n::tr("ajouter un projet (dossier)")),
         key(i18n::tr("Alt+Maj+A"), i18n::tr("carré des agents (ou historique)")),
-        key(i18n::tr("e (onglet agent)"), i18n::tr("déplier ou replier la consigne")),
         key(i18n::tr("Alt+Maj+G · Alt+Maj+C"), i18n::tr("panneau git · message de commit")),
         key(i18n::tr("Alt+Maj+F"), i18n::tr("fichiers du projet (arborescence)")),
         key(i18n::tr("Alt+Maj+B · Alt+Maj+R"), i18n::tr("barre latérale · actualiser git")),
         key(i18n::tr("Alt+Maj+H · Alt+Maj+Q"), i18n::tr("cette aide · quitter")),
+        Row::Blank,
+        head(i18n::tr("Onglet d'agent")),
+        key("e", i18n::tr("déplier ou replier la consigne")),
+        key("c", i18n::tr("mode compact (masquer les résultats d'outils)")),
+        key("n · N", i18n::tr("repère suivant · précédent (consigne, réponse, erreur)")),
+        key("x", i18n::tr("arrêter l'agent (avec confirmation)")),
         Row::Blank,
         head(i18n::tr("Panneau git (Alt+Maj+G, Échap pour revenir au terminal)")),
         key("Tab · ↑ ↓", i18n::tr("section suivante · se déplacer")),
@@ -2477,32 +2515,34 @@ mod tests {
 
             for w in [10, 20, 40, 80] {
                 for expanded in [false, true] {
-                    let lines = render_agent_entries(&entries, AgentState::Succeeded, w, expanded);
-                    assert!(!lines.is_empty());
-                    for (i, line) in lines.iter().enumerate() {
-                        assert!(
-                            line.width() <= w,
-                            "W={w} expanded={expanded} ligne {i} dépasse ({} > {w}) : {line:?}",
-                            line.width()
-                        );
+                    for compact in [false, true] {
+                        let lines = render_agent_entries(&entries, AgentState::Succeeded, w, expanded, compact);
+                        assert!(!lines.is_empty());
+                        for (i, line) in lines.iter().enumerate() {
+                            assert!(
+                                line.width() <= w,
+                                "W={w} expanded={expanded} compact={compact} ligne {i} dépasse ({} > {w}) : {line:?}",
+                                line.width()
+                            );
+                        }
                     }
                 }
             }
 
             // Repli / dépli de la consigne (> 8 lignes).
-            let collapsed = render_agent_entries(&entries[..1], AgentState::Running, 80, false);
+            let collapsed = render_agent_entries(&entries[..1], AgentState::Running, 80, false, false);
             let collapsed_txt: Vec<String> = collapsed.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
             assert!(collapsed_txt.iter().any(|l| l.contains("… (3 lignes de plus · e : tout afficher)")));
             assert!(!collapsed_txt.iter().any(|l| l.contains("Ligne 11")));
 
-            let expanded = render_agent_entries(&entries[..1], AgentState::Running, 80, true);
+            let expanded = render_agent_entries(&entries[..1], AgentState::Running, 80, true, false);
             let expanded_txt: Vec<String> = expanded.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
             assert!(expanded_txt.iter().any(|l| l.contains("Ligne 11")));
             assert!(expanded_txt.iter().any(|l| l.contains("e : replier")));
 
             // Consigne de 8 lignes ou moins : pas de ligne grisée.
             let short_prompt = LogEntry { kind: EntryKind::Prompt, text: (1..=8).map(|i| format!("L{i}")).collect::<Vec<_>>().join("\n") };
-            let short_lines = render_agent_entries(&[short_prompt], AgentState::Running, 80, false);
+            let short_lines = render_agent_entries(&[short_prompt], AgentState::Running, 80, false, false);
             let short_txt: String = short_lines.iter().flat_map(|l| l.spans.iter().map(|s| s.content.as_ref())).collect();
             assert!(!short_txt.contains("tout afficher"));
             assert!(!short_txt.contains("replier"));
@@ -2517,7 +2557,7 @@ mod tests {
                 .collect();
             let mut cache = AgentRenderCache::default();
             let mut scroll = 0usize;
-            cache.sync(&entries, AgentState::Running, 80, false, &mut scroll, true, 20);
+            cache.sync(&entries, AgentState::Running, 80, false, false, &mut scroll, true, 20);
             assert_eq!(cache.rendered_entries, 4_000);
             assert_eq!(cache.entry_offsets.len(), 4_000);
 
@@ -2531,7 +2571,7 @@ mod tests {
             // Changement de largeur hors suivi du bas : l'entrée en haut d'écran reste la même.
             let target_entry = 1_500usize;
             scroll = cache.entry_offsets[target_entry];
-            cache.sync(&entries, AgentState::Running, 20, false, &mut scroll, false, 20);
+            cache.sync(&entries, AgentState::Running, 20, false, false, &mut scroll, false, 20);
             assert_eq!(cache.top_entry_at(scroll), target_entry);
             assert_eq!(scroll, cache.entry_offsets[target_entry]);
         });
@@ -2693,6 +2733,69 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn agent_compact_mode_hides_results_keeps_errors_and_anchors_landmarks() {
+        i18n::with_lang(i18n::Lang::Fr, || {
+            let entries = vec![
+                LogEntry { kind: EntryKind::Prompt, text: "Consigne initiale".into() },
+                LogEntry { kind: EntryKind::Tool, text: "Read a.rs".into() },
+                LogEntry { kind: EntryKind::Result, text: "contenu resultat masque\nligne 2 resultat".into() },
+                LogEntry { kind: EntryKind::Thinking, text: "Je réfléchis".into() },
+                LogEntry { kind: EntryKind::Tool, text: "Bash cargo test".into() },
+                LogEntry { kind: EntryKind::Error, text: "Erreur importante visible".into() },
+                LogEntry { kind: EntryKind::Text, text: "Réponse finale".into() },
+            ];
+
+            let normal = render_agent_entries(&entries, AgentState::Running, 80, false, false);
+            let normal_txt: String = normal.iter().flat_map(|l| l.spans.iter().map(|s| s.content.as_ref())).collect();
+            assert!(normal_txt.contains("contenu resultat masque"));
+            assert!(normal_txt.contains("Erreur importante visible"));
+
+            let compact = render_agent_entries(&entries, AgentState::Running, 80, false, true);
+            let compact_txt: String = compact.iter().flat_map(|l| l.spans.iter().map(|s| s.content.as_ref())).collect();
+            assert!(!compact_txt.contains("contenu resultat masque"));
+            assert!(!compact_txt.contains("ligne 2 resultat"));
+            assert!(compact_txt.contains("Consigne initiale"));
+            assert!(compact_txt.contains("Read a.rs"));
+            assert!(compact_txt.contains("Je réfléchis"));
+            assert!(compact_txt.contains("Erreur importante visible"));
+            assert!(compact_txt.contains("Réponse finale"));
+
+            // Cache : repères (prompt, error, text uniquement), ancrage lors du basculement compact,
+            // et ajout incrémental en mode compact.
+            let mut cache = AgentRenderCache::default();
+            let mut scroll = 0usize;
+            cache.sync(&entries, AgentState::Running, 80, false, false, &mut scroll, false, 4);
+            assert_eq!(cache.landmark_offsets.len(), 3);
+            let lm = cache.landmark_offsets.clone();
+            assert_eq!(jump_landmark(&lm, lm[0], true), Some(lm[1]));
+            assert_eq!(jump_landmark(&lm, lm[1], true), Some(lm[2]));
+            assert_eq!(jump_landmark(&lm, lm[2], true), None);
+            assert_eq!(jump_landmark(&lm, lm[2], false), Some(lm[1]));
+            assert_eq!(jump_landmark(&lm, lm[1], false), Some(lm[0]));
+            assert_eq!(jump_landmark(&lm, lm[0], false), None);
+
+            // Ancrage sur l'entrée 5 (Error) lors du passage en mode compact.
+            scroll = cache.entry_offsets[5];
+            assert_eq!(cache.top_entry_at(scroll), 5);
+            cache.sync(&entries, AgentState::Running, 80, false, true, &mut scroll, false, 2);
+            assert_eq!(cache.top_entry_at(scroll), 5);
+            assert_eq!(cache.landmark_offsets.len(), 3);
+
+            // Ajout incrémental en mode compact : un Result n'ajoute aucune ligne, un Text met à jour les repères.
+            let before_rendered = cache.rendered_entries;
+            let before_lines = cache.lines.len();
+            cache.append_entry(&LogEntry { kind: EntryKind::Result, text: "caché".into() }, AgentState::Running);
+            assert_eq!(cache.rendered_entries, before_rendered + 1);
+            assert_eq!(cache.lines.len(), before_lines);
+
+            cache.append_entry(&LogEntry { kind: EntryKind::Text, text: "Suite".into() }, AgentState::Running);
+            assert_eq!(cache.rendered_entries, before_rendered + 2);
+            assert!(cache.lines.len() > before_lines);
+            assert_eq!(cache.landmark_offsets.len(), 4);
+        });
     }
 
     #[test]

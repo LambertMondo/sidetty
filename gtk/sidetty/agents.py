@@ -34,6 +34,7 @@ PRUNE_ENTRIES_TO = 4_000
 AGY_TRANSCRIPT_WAIT_SECS = 10.0
 FORCE_STOP_DELAY_SECS = 5.0
 MAX_PID = (1 << 31) - 1
+LANDMARK_KINDS = frozenset(("prompt", "text", "error"))
 
 INSTRUCTIONS_START = "<!-- sidetty:agents:start -->"
 INSTRUCTIONS_END = "<!-- sidetty:agents:end -->"
@@ -304,6 +305,29 @@ def stop_agent(agent: Agent, force: bool = False) -> None:
     except OSError as exc:
         err_msg = exc.strerror or str(exc)
         raise StopError("signal_failed", i18n.tr("Impossible d'arrêter l'agent : {err}", err=err_msg)) from exc
+
+
+# ------------------------------------------------------------------ #
+# Repères de navigation (onglet d'agent)
+# ------------------------------------------------------------------ #
+
+
+def is_landmark_kind(kind: str) -> bool:
+    """Vrai si l'entrée est un repère de navigation (`n` / `N`) : consigne, réponse ou erreur."""
+    return kind in LANDMARK_KINDS
+
+
+def jump_landmark(positions, current: float, forward: bool, eps: float = 0.0):
+    """Renvoie la position du repère suivant (`forward=True`) ou précédent (`False`), ou `None`."""
+    if forward:
+        for pos in positions:
+            if pos > current + eps:
+                return pos
+        return None
+    for pos in reversed(positions):
+        if pos < current - eps:
+            return pos
+    return None
 
 
 # ------------------------------------------------------------------ #

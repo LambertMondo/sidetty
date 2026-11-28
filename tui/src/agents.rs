@@ -131,6 +131,11 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
+    /// Vrai si l'entrée est un repère de navigation (`n` / `N`) : consigne, réponse ou erreur.
+    pub fn is_landmark(self) -> bool {
+        matches!(self, EntryKind::Prompt | EntryKind::Text | EntryKind::Error)
+    }
+
     #[cfg(test)]
     pub fn tag(self) -> &'static str {
         match self {

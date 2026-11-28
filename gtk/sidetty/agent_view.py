@@ -23,7 +23,10 @@ class AgentView(Gtk.Box):
         self._on_stop = on_stop
         self._tailer = agent_mod.LogTailer(agent, brain_dir=brain_dir)
         self._entries: list[agent_mod.LogEntry] = []
+        self._entry_marks: list[Gtk.TextMark | None] = []
+        self._landmark_marks: list[Gtk.TextMark] = []
         self._prompts_expanded = False
+        self._compact = False
         self._inflight = False
         self._stopped = False
         self._was_rooted = False
@@ -46,6 +49,15 @@ class AgentView(Gtk.Box):
         self.expand_btn.add_css_class("mini-button")
         self.expand_btn.connect("toggled", self._on_expand_toggled)
 
+        self.compact_btn = Gtk.ToggleButton(
+            icon_name="view-conceal-symbolic",
+            valign=Gtk.Align.CENTER,
+            tooltip_text=tr("Masquer les résultats d'outils (c)"),
+        )
+        self.compact_btn.add_css_class("flat")
+        self.compact_btn.add_css_class("mini-button")
+        self.compact_btn.connect("toggled", self._on_compact_toggled)
+
         self.stop_btn = Gtk.Button(
             icon_name="process-stop-symbolic",
             valign=Gtk.Align.CENTER,
@@ -58,6 +70,7 @@ class AgentView(Gtk.Box):
         self.spinner = Gtk.Spinner()
         bar.append(self.subtitle)
         bar.append(self.expand_btn)
+        bar.append(self.compact_btn)
         bar.append(self.stop_btn)
         bar.append(self.spinner)
 
@@ -181,6 +194,8 @@ class AgentView(Gtk.Box):
             parts.append(model)
         parts.append(agent_mod.state_label(agent, now))
         parts.append(agent_mod.format_duration(agent.duration_secs(now)))
+        if self._compact:
+            parts.append(tr("compact"))
         self.subtitle.set_label(" · ".join(parts))
         self.stop_btn.set_visible(agent_mod.is_stoppable(agent))
         if agent.is_active:
@@ -212,6 +227,16 @@ class AgentView(Gtk.Box):
         button.set_tooltip_text(tr("Replier la consigne") if expanded else tr("Afficher toute la consigne"))
         self._rebuild_buffer()
 
+    def _on_compact_toggled(self, button: Gtk.ToggleButton) -> None:
+        compact = button.get_active()
+        self._compact = compact
+        button.set_icon_name("view-reveal-symbolic" if compact else "view-conceal-symbolic")
+        button.set_tooltip_text(
+            tr("Afficher les résultats d'outils (c)") if compact else tr("Masquer les résultats d'outils (c)")
+        )
+        self._refresh_header()
+        self._rebuild_buffer()
+
     def _request_stop(self) -> None:
         if self._on_stop is not None:
             self._on_stop(self.agent)
@@ -222,6 +247,15 @@ class AgentView(Gtk.Box):
             return False
         if keyval == Gdk.KEY_e:
             self.expand_btn.set_active(not self.expand_btn.get_active())
+            return True
+        if keyval == Gdk.KEY_c:
+            self.compact_btn.set_active(not self.compact_btn.get_active())
+            return True
+        if keyval == Gdk.KEY_n:
+            self.jump_landmark(forward=True)
+            return True
+        if keyval == Gdk.KEY_N:
+            self.jump_landmark(forward=False)
             return True
         if keyval == Gdk.KEY_x:
             self._request_stop()
@@ -262,6 +296,7 @@ class AgentView(Gtk.Box):
                 self._refresh_header()
             if reset:
                 self._entries.clear()
+                self._clear_marks()
                 self.buffer.set_text("")
                 self._end_appended = False
             new_entries = list(entries)
@@ -294,16 +329,115 @@ class AgentView(Gtk.Box):
         for tag_name in tags:
             buf.apply_tag_by_name(tag_name, start_it, end_it)
 
+    def _clear_marks(self) -> None:
+        for mark in self._entry_marks:
+            if mark is not None:
+                self.buffer.delete_mark(mark)
+        self._entry_marks.clear()
+        self._landmark_marks.clear()
+
+    def _top_entry_index(self) -> int | None:
+        rect = self.view.get_visible_rect()
+        top_it, _ = self.view.get_line_at_y(rect.y)
+        top_off = top_it.get_offset()
+        best = None
+        for idx, mark in enumerate(self._entry_marks):
+            if mark is None:
+                continue
+            off = self.buffer.get_iter_at_mark(mark).get_offset()
+            if off <= top_off:
+                best = idx
+            else:
+                break
+        return best
+
     def _rebuild_buffer(self) -> None:
         prev_val = self._vadj.get_value()
         was_follow = self._follow
+        anchor_idx = None if was_follow else self._top_entry_index()
+        self._clear_marks()
         self.buffer.set_text("")
         for entry in self._entries:
             self._append_entry(entry)
         if was_follow:
             GLib.idle_add(self._scroll_to_bottom)
+        elif anchor_idx is not None:
+            target_mark = None
+            for idx in range(anchor_idx, len(self._entry_marks)):
+                if self._entry_marks[idx] is not None:
+                    target_mark = self._entry_marks[idx]
+                    break
+            if target_mark is None:
+                for idx in range(min(anchor_idx, len(self._entry_marks)) - 1, -1, -1):
+                    if self._entry_marks[idx] is not None:
+                        target_mark = self._entry_marks[idx]
+                        break
+            if target_mark is not None:
+                GLib.idle_add(self._scroll_to_mark_top, target_mark)
+            else:
+                GLib.idle_add(self._restore_scroll, prev_val)
         else:
             GLib.idle_add(self._restore_scroll, prev_val)
+
+    def _scroll_to_mark_top(self, mark: Gtk.TextMark) -> bool:
+        if self._stopped or mark.get_deleted():
+            return False
+        self._updating_scroll = True
+        self.view.scroll_to_mark(mark, 0.0, True, 0.0, 0.0)
+        it = self.buffer.get_iter_at_mark(mark)
+        y, _h = self.view.get_line_yrange(it)
+        max_val = max(0.0, self._vadj.get_upper() - self._vadj.get_page_size())
+        desired = 0.0 if y <= 0 else float(y + self.view.get_top_margin())
+        self._vadj.set_value(min(desired, max_val))
+        self._updating_scroll = False
+        return False
+
+    def jump_landmark(self, forward: bool) -> bool:
+        """Fait défiler jusqu'au repère suivant (`forward=True`) ou précédent (`False`)."""
+        if not self._landmark_marks:
+            return False
+        rect = self.view.get_visible_rect()
+        # À vadj == 0, `rect.y` vaut `-top_margin` : borner à 0 évite de rester bloqué sur le 1er repère.
+        current_y = max(0.0, float(rect.y))
+        pairs = []
+        for mark in self._landmark_marks:
+            if mark.get_deleted():
+                continue
+            it = self.buffer.get_iter_at_mark(mark)
+            y, _h = self.view.get_line_yrange(it)
+            pairs.append((float(y), mark))
+        if not pairs:
+            return False
+        target_y = agent_mod.jump_landmark([y for y, _ in pairs], current_y, forward, eps=2.0)
+        if target_y is None:
+            return False
+        ordered = pairs if forward else reversed(pairs)
+        target_mark = next((m for y, m in ordered if y == target_y), None)
+        if target_mark is None:
+            return False
+        self._updating_scroll = True
+        self.view.scroll_to_mark(target_mark, 0.0, True, 0.0, 0.0)
+        max_val = max(0.0, self._vadj.get_upper() - self._vadj.get_page_size())
+        desired = 0.0 if target_y <= 0.0 else target_y + float(self.view.get_top_margin())
+        self._vadj.set_value(min(desired, max_val))
+        if not forward:
+            self._follow = False
+        else:
+            adj = self._vadj
+            self._follow = adj.get_value() + adj.get_page_size() >= adj.get_upper() - 24.0
+        self._updating_scroll = False
+        GLib.idle_add(self._sync_follow_after_jump, forward)
+        return True
+
+    def _sync_follow_after_jump(self, forward: bool) -> bool:
+        if self._stopped:
+            return False
+        if not forward:
+            self._follow = False
+        else:
+            adj = self._vadj
+            self._follow = adj.get_value() + adj.get_page_size() >= adj.get_upper() - 24.0
+        return False
 
     def _end_tag(self) -> str:
         if self.agent.state == "succeeded":
@@ -314,9 +448,13 @@ class AgentView(Gtk.Box):
 
     def _append_entry(self, entry: agent_mod.LogEntry) -> None:
         buf = self.buffer
+        if self._compact and entry.kind == "result":
+            self._entry_marks.append(None)
+            return
         if buf.get_char_count() > 0:
             sep = "\n\n" if entry.kind in ("prompt", "thinking", "text", "end") else "\n"
             self._insert_styled(sep, [])
+        start_off = buf.get_end_iter().get_offset()
 
         kind = entry.kind
         if kind == "prompt":
@@ -399,6 +537,11 @@ class AgentView(Gtk.Box):
             self._insert_styled(entry.text, ["agent-plain"])
         elif kind == "end":
             self._insert_styled(entry.text, [self._end_tag()])
+
+        mark = buf.create_mark(None, buf.get_iter_at_offset(start_off), False)
+        self._entry_marks.append(mark)
+        if agent_mod.is_landmark_kind(kind):
+            self._landmark_marks.append(mark)
 
     def _scroll_to_bottom(self) -> bool:
         if self._stopped or not self._follow:

@@ -194,6 +194,7 @@ pub enum Tab {
         entries: Vec<LogEntry>,
         cache: ui::AgentRenderCache,
         prompts_expanded: bool,
+        compact: bool,
         scroll: usize,
         follow: bool,
         tailer: LogTailer,
@@ -1630,6 +1631,7 @@ impl App {
                     entries: Vec::new(),
                     cache: ui::AgentRenderCache::default(),
                     prompts_expanded: false,
+                    compact: false,
                     scroll: 0,
                     follow: true,
                     tailer,
@@ -1805,6 +1807,7 @@ impl App {
                         entries: buf,
                         cache,
                         prompts_expanded,
+                        compact,
                         scroll,
                         follow,
                         tailer: cur,
@@ -1841,7 +1844,7 @@ impl App {
                                     } else {
                                         None
                                     };
-                                    cache.rebuild(buf, agent.state, w, *prompts_expanded);
+                                    cache.rebuild(buf, agent.state, w, *prompts_expanded, *compact);
                                     let max = cache.lines.len().saturating_sub(height);
                                     if *follow {
                                         *scroll = max;
@@ -1856,7 +1859,7 @@ impl App {
                                     }
                                 } else {
                                     let w = cache.width;
-                                    cache.rebuild(buf, agent.state, w, *prompts_expanded);
+                                    cache.rebuild(buf, agent.state, w, *prompts_expanded, *compact);
                                 }
                             }
                             if *follow && cache.width > 0 {
@@ -3001,7 +3004,7 @@ impl App {
         }
         let height = self.hit.agent_log_area.map(|r| r.height as usize).unwrap_or(20);
         let Some(project) = self.project_mut() else { return };
-        let Some(Tab::Agent { agent, entries, cache, prompts_expanded, scroll, follow, .. }) =
+        let Some(Tab::Agent { agent, entries, cache, prompts_expanded, compact, scroll, follow, .. }) =
             project.tabs.get_mut(project.active_tab)
         else {
             return;
@@ -3039,7 +3042,26 @@ impl App {
                 *prompts_expanded = !*prompts_expanded;
                 if cache.width > 0 {
                     let w = cache.width;
-                    cache.sync(entries, agent.state, w, *prompts_expanded, scroll, *follow, height);
+                    cache.sync(entries, agent.state, w, *prompts_expanded, *compact, scroll, *follow, height);
+                }
+            }
+            KeyCode::Char('c') => {
+                *compact = !*compact;
+                if cache.width > 0 {
+                    let w = cache.width;
+                    cache.sync(entries, agent.state, w, *prompts_expanded, *compact, scroll, *follow, height);
+                }
+            }
+            KeyCode::Char('n') => {
+                if let Some(target) = ui::jump_landmark(&cache.landmark_offsets, *scroll, true) {
+                    *scroll = target.min(max);
+                    *follow = *scroll >= max;
+                }
+            }
+            KeyCode::Char('N') => {
+                if let Some(target) = ui::jump_landmark(&cache.landmark_offsets, *scroll, false) {
+                    *scroll = target.min(max);
+                    *follow = false;
                 }
             }
             KeyCode::Esc | KeyCode::Char('q') => self.close_doc_tab(),

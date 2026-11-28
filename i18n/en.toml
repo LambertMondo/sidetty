@@ -551,8 +551,7 @@
 "e : replier" = "e: collapse"
 "Afficher toute la consigne" = "Show full prompt"
 "Replier la consigne" = "Collapse prompt"
-"↑↓ PgPréc PgSuiv : défiler · e : consigne · q : fermer · Ctrl+Espace : commandes" = "↑↓ PgUp PgDn: scroll · e: prompt · q: close · Ctrl+Space: commands"
-"e (onglet agent)" = "e (agent tab)"
+"↑↓ défiler · e consigne · c compact · n/N repères · x arrêter · q fermer · Ctrl+Espace commandes" = "↑↓ scroll · e prompt · c compact · n/N landmarks · x stop · q close · Ctrl+Space commands"
 "déplier ou replier la consigne" = "expand or collapse prompt"
 
 # --- Assistant de configuration ---
@@ -604,3 +603,16 @@
 "Cet agent ne peut pas être arrêté depuis sidetty" = "This agent cannot be stopped from sidetty"
 "L'agent est déjà terminé" = "Agent has already finished"
 "Impossible d'arrêter l'agent : {err}" = "Could not stop agent: {err}"
+"Arrêter l'agent" = "Stop agent"
+"arrêter l'agent (avec confirmation)" = "stop agent (with confirmation)"
+
+# --- Mode compact et repères (onglet agent) ---
+"Masquer les résultats d'outils (c)" = "Hide tool results (c)"
+"Afficher les résultats d'outils (c)" = "Show tool results (c)"
+"compact" = "compact"
+"Onglet d'agent" = "Agent tab"
+"Déplier ou replier la consigne" = "Expand or collapse prompt"
+"Mode compact (masquer les résultats d'outils)" = "Compact mode (hide tool results)"
+"Repère suivant / précédent" = "Next / previous landmark"
+"mode compact (masquer les résultats d'outils)" = "compact mode (hide tool results)"
+"repère suivant · précédent (consigne, réponse, erreur)" = "next · previous landmark (prompt, response, error)"

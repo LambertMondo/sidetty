@@ -733,6 +733,22 @@ class AgentsModelTest(unittest.TestCase):
         agent.state = "succeeded"
         self.assertFalse(agents.refresh_end_entry([agents.LogEntry("plain", "x")], agent, 0))
 
+    def test_landmarks_helpers(self):
+        for kind in ("prompt", "text", "error"):
+            self.assertTrue(agents.is_landmark_kind(kind))
+        for kind in ("thinking", "tool", "result", "plain", "end"):
+            self.assertFalse(agents.is_landmark_kind(kind))
+
+        pos = [0, 12, 35, 60]
+        self.assertEqual(agents.jump_landmark(pos, 0, True), 12)
+        self.assertEqual(agents.jump_landmark(pos, 12, True), 35)
+        self.assertEqual(agents.jump_landmark(pos, 60, True), None)
+        self.assertEqual(agents.jump_landmark(pos, 60, False), 35)
+        self.assertEqual(agents.jump_landmark(pos, 20, False), 12)
+        self.assertEqual(agents.jump_landmark(pos, 0, False), None)
+        self.assertEqual(agents.jump_landmark([], 0, True), None)
+        self.assertEqual(agents.jump_landmark([10.0, 40.0], 11.0, True, eps=2.0), 40.0)
+        self.assertEqual(agents.jump_landmark([10.0, 40.0], 39.0, False, eps=2.0), 10.0)
 
 
 class AgentCliTest(unittest.TestCase):

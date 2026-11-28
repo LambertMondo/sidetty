@@ -1104,6 +1104,12 @@ class SidettyWindow(Adw.ApplicationWindow):
                 (tr("Barre latérale / actualiser git"), "<Alt><Shift>b <Alt><Shift>r"),
                 (tr("Aide / quitter"), "<Alt><Shift>h <Alt><Shift>q"),
             ],
+            tr("Onglet d'agent"): [
+                (tr("Déplier ou replier la consigne"), "e"),
+                (tr("Mode compact (masquer les résultats d'outils)"), "c"),
+                (tr("Repère suivant / précédent"), "n <Shift>n"),
+                (tr("Arrêter l'agent"), "x"),
+            ],
             tr("Version graphique uniquement"): [
                 (tr("Les mêmes actions avec Ctrl+Maj (T, W, D, E, Z, O, B, G, R)"), "<Ctrl><Shift>d"),
                 (tr("Palette de commandes"), "<Ctrl><Shift>p"),
