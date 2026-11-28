@@ -45,46 +45,90 @@ Il existe en deux versions qui ont les mêmes fonctions :
   version terminal, les couleurs et la police de ton terminal. Il ne remplace pas
   ton éditeur.
 
+## Ce que tu peux faire aujourd'hui
+
+- **Lancer tes agents et voir ce qu'ils changent.** Claude Code, Codex ou
+  n'importe quel outil dans de vrais terminaux à droite ; l'arbre git, les diffs
+  et le graphe des commits à gauche, actualisés tout seuls.
+- **Regarder les agents travailler.** Les sous-agents de Claude Code et les
+  outils lancés en arrière-plan apparaissent dans un panneau Agents en direct ;
+  ouvre-en un pour suivre sa consigne, ses appels d'outils et ses réponses comme
+  une conversation, et arrête-le au besoin.
+- **Suivre les fichiers qu'ils écrivent.** Une colonne d'aperçu affiche le
+  Markdown ou le texte et se recharge quand le fichier change : lis un plan ou un
+  compte rendu pendant qu'il s'écrit.
+- **Ne plus perdre de vue les tâches longues.** Chaque onglet indique si son
+  shell est au repos, occupé ou en train d'écrire ; une commande d'au moins 10 s
+  qui se termine hors de vue laisse une **✓** sur son onglet, un message, et une
+  sonnerie ou une notification de bureau.
+- **Lire et réutiliser la sortie des terminaux.** Ctrl+clic sur les liens,
+  sélection d'un mot ou d'une ligne, menu au clic droit, défilement de
+  l'historique au clavier et recherche dans l'historique.
+- **Organiser ton espace et le retrouver.** Onglets, divisions, onglets renommés,
+  panneaux déplacés et redimensionnés au clavier ; tout revient, projet par
+  projet, au lancement suivant, avec `claude --continue` qui attend là où Claude
+  Code tournait.
+- **Faire tes commits sans lâcher le clavier.** Indexer, annuler, valider,
+  corriger le dernier commit, push, pull, branches, stash ; Claude Code peut même
+  rédiger le message de commit.
+- **Les mêmes fonctions en deux versions.** Une application de bureau GTK et une
+  version 100 % terminal d'environ 10 Mo, avec la même palette, les mêmes
+  raccourcis Alt+Maj et les mêmes thèmes.
+
 ## Fonctions
 
 **Terminaux**
+
+*Onglets et panneaux*
 - Des onglets, et des divisions à droite ou en bas autant de fois que tu veux, en
-  parts égales. Fais glisser un séparateur pour redimensionner.
-- Plein écran d'un panneau, puis retour (Alt+Maj+Z). Passage d'un panneau à
-  l'autre avec Alt+Maj+flèches.
+  parts égales. Fais glisser un séparateur pour redimensionner, ou redimensionne
+  au clavier (palette → **Terminal : redimensionner le panneau (flèches)**).
+- Plein écran d'un panneau et retour (Alt+Maj+Z). Passe d'un panneau à l'autre
+  avec Alt+Maj+flèches, ou échange deux panneaux (palette → **Terminal : déplacer
+  le panneau (flèches)**).
+- Renomme un onglet d'un double-clic (ou depuis la palette) ; réordonne les
+  onglets en les faisant glisser (ou depuis la palette).
+- **Ta disposition revient** : onglets, divisions, noms des onglets et dossier de
+  chaque panneau sont restaurés, projet par projet, au lancement suivant, avec
+  `claude --continue` prérempli (sans être lancé) là où Claude Code tournait.
+  `restore_session = false` désactive cette restauration.
+
+*Savoir ce qui se passe*
 - Chaque onglet indique ce qui se passe : **○ dossier** quand le shell est au
   repos, **● programme** quand quelque chose tourne (avec le titre qu'il affiche,
   par exemple Claude Code), et un indicateur qui tourne quand il produit de la
   sortie. Une **×** ferme l'onglet.
-- Les programmes qui utilisent la souris (Claude Code, vim, htop…) la reçoivent.
-  Ailleurs, glisser sélectionne et copie.
-- **Ctrl+clic** ouvre les liens (URL et liens OSC 8), le **double-clic** et le
-  **triple-clic** sélectionnent un mot ou une ligne, **Maj+clic** étend la
-  sélection, le **clic droit** ouvre un menu (copier, coller, tout sélectionner,
-  ouvrir ou copier le lien, diviser, fermer) et le **clic milieu** colle la
-  dernière sélection — dans les deux versions.
-- Défilement dans l'historique avec **Maj+PgPréc/PgSuiv** et **Maj+Début/Fin** ;
-  quand tu es remonté, un repère cliquable **↑ n lignes** ramène en bas.
-  Recherche dans l'historique avec **Alt+Maj+S** (casse intelligente,
-  **Entrée**/**↑** et **↓** pour parcourir les résultats, **Échap** pour
-  fermer).
-- **Fin des commandes longues** : quand une commande ayant duré au moins 10 s se
-  termine hors de vue (autre onglet, autre projet, panneau masqué par un plein
-  écran ou fenêtre sans focus), sidetty affiche une coche **✓** sur l'onglet, un
-  message avec sa durée, et déclenche la sonnerie (version terminal) ou une
-  notification de bureau (application de bureau) si la fenêtre n'a pas le focus.
-- **Maj+Entrée** insère un saut de ligne sans envoyer (par exemple dans Claude
-  Code) lorsqu'un programme tourne au premier plan ; au prompt du shell, la
-  touche garde son comportement habituel. Dans la version terminal, cela demande
-  un terminal hôte compatible avec le protocole clavier de kitty (kitty, foot,
-  WezTerm, Ghostty, Alacritty…) ; sinon, utilise **Alt+Entrée**.
-- Renommage des onglets de terminal (double-clic sur l'onglet ou palette),
-  déplacement des onglets (glisser sur la barre ou palette), déplacement et
-  redimensionnement des panneaux au clavier (palette puis flèches).
-- Restauration des onglets, divisions, noms personnalisés et dossiers par projet
-  au redémarrage, avec `claude --continue` prérempli (sans Entrée) là où
-  Claude Code tournait. Ajoute `restore_session = false` dans `config.toml` pour
-  la désactiver.
+- Une commande d'au moins 10 s qui se termine hors de vue (autre onglet ou
+  projet, derrière un panneau en plein écran, fenêtre sans focus) laisse une
+  **✓** sur son onglet et un message avec sa durée (« cargo terminé (2 min
+  13 s) »), plus une sonnerie (version terminal) ou une notification de bureau
+  (application de bureau) quand la fenêtre n'a pas le focus.
+
+*Lire, sélectionner, chercher*
+- Les programmes qui utilisent la souris (Claude Code, vim, htop…) la reçoivent ;
+  garde **Maj** enfoncée pour sélectionner quand même. Ailleurs, glisser
+  sélectionne, le **double-clic** prend un mot, le **triple-clic** une ligne, et
+  **Maj+clic** étend la sélection.
+- **Ctrl+clic** ouvre les liens (URL et liens OSC 8), soulignés au survol. Le
+  **clic droit** ouvre le menu du terminal (copier, coller, tout sélectionner,
+  ouvrir ou copier le lien, diviser, fermer) ; le **clic milieu** colle la
+  dernière sélection.
+- Fais défiler l'historique à la molette, avec **Maj+PgPréc/PgSuiv** et
+  **Maj+Début/Fin** ; une étiquette cliquable **↑ n lignes** signale que tu es
+  remonté et te ramène en bas.
+- **Alt+Maj+S** cherche dans l'historique : texte simple, casse intelligente,
+  **Entrée** ou **↑** pour les occurrences plus anciennes, **↓** pour les plus
+  récentes, **Échap** pour fermer.
+
+*Saisie*
+- **Maj+Entrée** insère un saut de ligne dans Claude Code et les outils
+  semblables pendant qu'ils tournent (au prompt du shell, c'est une Entrée
+  normale). Dans la version terminal, il faut un terminal hôte compatible avec le
+  protocole clavier de kitty (kitty, foot, WezTerm, Ghostty, Alacritty…) ; sinon,
+  utilise **Alt+Entrée**.
+- Les programmes qui demandent les événements de focus (vim, neovim) savent quand
+  leur panneau gagne ou perd le clavier, et le curseur prend la forme qu'ils
+  demandent.
 
 **Projets**
 - Une liste de dossiers en haut de la barre latérale. Chaque projet garde ses
@@ -223,6 +267,8 @@ sidetty agent --name "Relecture" -- <cmd>    # lance un agent suivi (ou sidetty-
 | Panneau voisin | Alt+Maj+← ↑ ↓ → |
 | Onglet suivant / précédent | Alt+Maj+N / Alt+Maj+P |
 | Rechercher dans l'historique du terminal | Alt+Maj+S |
+| Faire défiler l'historique du terminal | Maj+PgPréc / Maj+PgSuiv · Maj+Début / Maj+Fin |
+| Saut de ligne dans Claude Code (pendant qu'il tourne) | Maj+Entrée (ou Alt+Entrée) |
 | Projet suivant / précédent | Alt+Maj+PgSuiv / Alt+Maj+PgPréc |
 | Ajouter un projet | Alt+Maj+O |
 | Carré des agents (ou historique) | Alt+Maj+A |
@@ -236,6 +282,20 @@ la version terminal, Ctrl+Maj appartient à ton terminal (nouvel onglet, copier,
 coller…) : sidetty s'en tient donc à Alt+Maj, que les terminaux laissent libre.
 Les combinaisons Ctrl+lettre vont toujours à tes programmes (Ctrl+B, Ctrl+R… pour
 Claude Code, readline ou tmux).
+
+### Souris dans un terminal (les deux versions)
+
+| Action | Souris |
+|---|---|
+| Sélectionner | glisser (copié aussitôt dans la version terminal ; Ctrl+Maj+C dans l'application de bureau) |
+| Sélectionner un mot / une ligne | double-clic / triple-clic |
+| Étendre la sélection | Maj+clic |
+| Sélectionner dans un programme qui utilise la souris | Maj+glisser |
+| Ouvrir un lien | Ctrl+clic |
+| Menu du terminal | clic droit (dans la version terminal, Maj+clic droit dans les programmes qui utilisent la souris) |
+| Coller la dernière sélection | clic milieu |
+| Revenir en bas de l'historique | clic sur l'étiquette **↑ n lignes** |
+| Renommer / réordonner un onglet | double-clic / glisser l'onglet |
 
 Dans le panneau git (Alt+Maj+G, Échap pour revenir au terminal) :
 
@@ -307,6 +367,9 @@ Variables d'environnement :
   GitHub, plus les métadonnées YAML en première ligne. Les images affichent leur
   texte alternatif et leur adresse, les liens ne sont pas cliquables. Les
   fichiers de plus de 2 Mio et les fichiers binaires ne sont pas affichés.
+- Certains terminaux hôtes gardent **Maj+PgPréc/PgSuiv** pour eux : la version
+  terminal ne les reçoit alors jamais. Fais défiler à la molette, ou ouvre la
+  barre de recherche (Alt+Maj+S) et utilise **PgPréc/PgSuiv**.
 - Push et pull utilisent les identifiants déjà en place (agent ssh, gestionnaire
   d'identifiants git). sidetty ne demande jamais de mot de passe.
 - La version terminal n'affiche pas d'images dans les panneaux (sixel, protocole

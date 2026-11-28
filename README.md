@@ -45,44 +45,76 @@ It comes in two flavours with the same features:
   terminal flavour, your terminal's colours and fonts. It does not replace your
   editor.
 
+## What you can do today
+
+- **Run your agents and see what they change.** Claude Code, Codex or any CLI in
+  real terminals on the right; the git tree, diffs and commit graph on the left,
+  refreshed on their own.
+- **Watch agents at work.** Claude Code sub-agents and background CLIs appear in a
+  live Agents panel; open one to follow its prompt, tool calls and answers like a
+  conversation, and stop it if needed.
+- **Follow the files they write.** A preview column renders Markdown or plain text
+  and reloads as the file changes: read a plan or a report while it is written.
+- **Never lose track of long tasks.** Each tab shows whether its shell is idle,
+  running or producing output; a command of 10 s or more that ends out of view
+  leaves a **✓** on its tab, a message, and a bell or a desktop notification.
+- **Read and reuse terminal output.** Ctrl+click links, word and line selection,
+  a right-click menu, history scrolling from the keyboard and a history search.
+- **Arrange your workspace and get it back.** Tabs, splits, renamed tabs, panes
+  moved and resized from the keyboard; all of it comes back per project on the
+  next start, with `claude --continue` waiting where Claude Code was running.
+- **Commit without leaving the keyboard.** Stage, discard, commit, amend, push,
+  pull, branches, stash; optionally let Claude Code draft the commit message.
+- **One feature set, two flavours.** A GTK desktop app and a 100% terminal
+  version of about 10 MB, with the same palette, Alt+Shift shortcuts and themes.
+
 ## Features
 
 **Terminals**
+
+*Tabs and panes*
 - Tabs, and splits to the right or below as many times as you like, in equal
-  parts. Drag a separator to resize.
+  parts. Drag a separator to resize, or resize from the keyboard (palette →
+  **Terminal: resize the pane (arrows)**).
 - Full-screen a pane and come back (Alt+Shift+Z). Move between panes with
-  Alt+Shift+arrows.
+  Alt+Shift+arrows, or swap two panes (palette → **Terminal: move the pane
+  (arrows)**).
+- Rename a tab with a double-click on it (or from the palette); reorder tabs by
+  dragging them (or from the palette).
+- **Your layout comes back**: tabs, splits, tab names and each pane's folder are
+  restored per project on the next start, with `claude --continue` pre-filled
+  (not run) where Claude Code was running. `restore_session = false` turns it off.
+
+*Knowing what is going on*
 - Every tab tells you what is going on: **○ folder** when the shell is idle,
   **● program** while something runs (with the title it sets, e.g. Claude Code),
   and a spinner while it is producing output. Close a tab with its **×**.
-- Programs that use the mouse (Claude Code, vim, htop…) receive it. Elsewhere,
-  drag to select and copy.
-- **Ctrl+click** opens links (URLs and OSC 8 hyperlinks), **double-click** and
-  **triple-click** select a word or a line, **Shift+click** extends the
-  selection, **right-click** opens a menu (copy, paste, select all, open or copy
-  link, split, close), and **middle-click** pastes the latest selection — in
-  both flavours.
-- Scroll the history with **Shift+PgUp/PgDn** and **Shift+Home/End**; when
-  scrolled up, a clickable **↑ n lines** badge jumps back to the bottom. Search
-  the history with **Alt+Shift+S** (smart case, **Enter**/**↑** and **↓** to
-  step through matches, **Esc** to close).
-- **Long-command notifications**: when a command that ran for at least 10 s
-  finishes out of view (another tab, another project, hidden behind a zoomed
-  pane, or unfocused window), sidetty marks the tab with **✓**, shows a message
-  with its duration, and triggers a bell (terminal flavour) or desktop
-  notification (desktop app) if the window is not focused.
-- **Shift+Enter** inserts a new line without submitting (e.g. in Claude Code)
-  whenever a program is running in the foreground; at the shell prompt it
-  behaves like a normal Enter. In the terminal flavour this requires a host
-  terminal supporting the kitty keyboard protocol (kitty, foot, WezTerm,
+- A command that ran for at least 10 s and ends out of view (another tab or
+  project, behind a zoomed pane, unfocused window) leaves a **✓** on its tab and
+  a message with its duration ("cargo finished (2 min 13 s)"), plus a bell
+  (terminal flavour) or a desktop notification (desktop app) when the window is
+  not focused.
+
+*Reading, selecting, searching*
+- Programs that use the mouse (Claude Code, vim, htop…) receive it; hold
+  **Shift** to select anyway. Elsewhere, drag to select, **double-click** for a
+  word, **triple-click** for a line, **Shift+click** to extend the selection.
+- **Ctrl+click** opens links (URLs and OSC 8 hyperlinks), underlined on hover.
+  **Right-click** opens the terminal menu (copy, paste, select all, open or copy
+  the link, split, close); **middle-click** pastes the last selection.
+- Scroll the history with the wheel, **Shift+PgUp/PgDn** and **Shift+Home/End**;
+  a clickable **↑ n lines** badge tells you that you are scrolled up and brings
+  you back to the bottom.
+- **Alt+Shift+S** searches the history: plain text, smart case, **Enter** or
+  **↑** for older matches, **↓** for newer ones, **Esc** to close.
+
+*Typing*
+- **Shift+Enter** inserts a new line in Claude Code and similar tools while they
+  run (at the shell prompt it stays a plain Enter). In the terminal flavour it
+  needs a host terminal with the kitty keyboard protocol (kitty, foot, WezTerm,
   Ghostty, Alacritty…); otherwise use **Alt+Enter**.
-- Rename any terminal tab (double-click on the tab or command palette), reorder
-  tabs (drag on the tab bar or command palette), and move or resize panes from
-  the keyboard (command palette, then arrow keys).
-- Tabs, splits, custom tab names and working directories are restored per
-  project on restart, with `claude --continue` pre-filled where Claude Code was
-  running (without pressing Enter). Set `restore_session = false` in
-  `config.toml` to disable it.
+- Programs that ask for focus events (vim, neovim) learn when their pane gains or
+  loses the keyboard, and the cursor takes the shape they request.
 
 **Projects**
 - A list of folders at the top of the sidebar. Each project keeps its own
@@ -216,6 +248,8 @@ sidetty agent --name "Review" -- <cmd>       # wrap a background agent (or sidet
 | Neighbouring pane | Alt+Shift+← ↑ ↓ → |
 | Next / previous tab | Alt+Shift+N / Alt+Shift+P |
 | Search the terminal history | Alt+Shift+S |
+| Scroll the terminal history | Shift+PgUp / Shift+PgDn · Shift+Home / Shift+End |
+| New line in Claude Code (while it runs) | Shift+Enter (or Alt+Enter) |
 | Next / previous project | Alt+Shift+PgDn / Alt+Shift+PgUp |
 | Add a project | Alt+Shift+O |
 | Agents panel (or history) | Alt+Shift+A |
@@ -228,6 +262,20 @@ The desktop app also accepts Ctrl+Shift+T, W, D, E, Z, O, B, G and R. In the
 terminal flavour, Ctrl+Shift belongs to your terminal (new tab, copy, paste…), so
 sidetty sticks to Alt+Shift, which terminals leave free. Ctrl+letter combinations
 always go to your programs (Ctrl+B, Ctrl+R… for Claude Code, readline or tmux).
+
+### Mouse in a terminal (both flavours)
+
+| Action | Mouse |
+|---|---|
+| Select | drag (copied at once in the terminal flavour; Ctrl+Shift+C in the desktop app) |
+| Select a word / a line | double-click / triple-click |
+| Extend the selection | Shift+click |
+| Select inside a program that uses the mouse | Shift+drag |
+| Open a link | Ctrl+click |
+| Terminal menu | right-click (in the terminal flavour, Shift+right-click inside programs that use the mouse) |
+| Paste the last selection | middle-click |
+| Back to the bottom of the history | click the **↑ n lines** badge |
+| Rename / reorder a tab | double-click / drag the tab |
 
 In the git panel (Alt+Shift+G, Esc to go back to the terminal):
 
@@ -297,6 +345,9 @@ Environment variables:
   CommonMark with GitHub tables, task lists and strikethrough, plus YAML front
   matter on the first line. Images show their alt text and address, links are
   not clickable. Files over 2 MiB and binary files are not previewed.
+- Some host terminals keep **Shift+PgUp/PgDn** for themselves, so the terminal
+  flavour never sees them: scroll with the wheel instead, or open the search bar
+  (Alt+Shift+S) and use **PgUp/PgDn** there.
 - Push and pull use the credentials you already have (ssh agent, git credential
   helper). sidetty never asks for a password.
 - The terminal flavour does not display images inside panes (sixel or kitty
