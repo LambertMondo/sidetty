@@ -93,7 +93,7 @@ class Terminal(Vte.Terminal):
             ("paste", lambda *_: self.paste_clipboard()),
             ("select-all", lambda *_: self.select_all()),
             ("open-link", lambda *_: self._open_uri(self._menu_link)),
-            ("copy-link", lambda *_: self.get_clipboard().set(self._menu_link or "")),
+            ("copy-link", self._copy_link),
         ):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", callback)
@@ -265,6 +265,14 @@ class Terminal(Vte.Terminal):
         if "://" not in uri:
             uri = "https://" + uri
         Gtk.UriLauncher.new(uri).launch(self.get_root(), None, None, None)
+
+    def _copy_link(self, *_args):
+        if not self._menu_link:
+            return
+        self.get_clipboard().set(self._menu_link)
+        root = self.get_root()
+        if root is not None and hasattr(root, "toast"):
+            root.toast(tr("Lien copié"))
 
     def _show_menu(self, x, y):
         self._menu_link = self._link_at(x, y)
