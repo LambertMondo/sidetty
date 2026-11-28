@@ -32,6 +32,10 @@ same files in `tests/fixtures/`:
 - `tests/fixtures/config/`: `config.toml` targeted update cases (`cases.toml`,
   `NN-name.input.toml` / `NN-name.expected.toml`) used to verify identical
   behaviour of `set_config_values` on both sides.
+- `tests/fixtures/links/`: terminal lines and expected clickable spans
+  (`cases.toml`, URLs, file paths with optional `:line:col`, and commit hashes)
+  checked against both `find_links` implementations and the desktop app's VTE
+  expressions.
 
 To add a Markdown case, write `<case>.md`, produce `<case>.json` from the Rust
 parser, **read it by hand** to make sure it is right, then run both test suites:
@@ -119,6 +123,10 @@ sont vérifiées sur les mêmes fichiers, dans `tests/fixtures/` :
 - `tests/fixtures/config/` : cas de mise à jour ciblée de `config.toml`
   (`cases.toml`, `NN-nom.input.toml` / `NN-nom.expected.toml`) utilisés pour
   vérifier le comportement identique de `set_config_values` des deux côtés.
+- `tests/fixtures/links/` : lignes de terminal et liens attendus (`cases.toml`,
+  URL, chemins de fichiers avec `:ligne:colonne` facultatif et identifiants de
+  commit) vérifiés sur les deux implémentations de `find_links` ainsi que sur
+  les expressions VTE de l'application de bureau.
 
 Pour ajouter un cas Markdown, écris `<cas>.md`, produis `<cas>.json` avec
 l'analyseur Rust, **relis-le à la main** pour t'assurer qu'il est juste, puis lance

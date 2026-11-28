@@ -1,0 +1,228 @@
+# Cas partagés de détection de liens (URL, chemins de fichiers, commits).
+# Vérifiés à l'identique par tui/src/links.rs et gtk/tests/test_links.py.
+# Les bornes `start`/`end` sont des indices de caractères Unicode (`end` exclu).
+
+[[case]]
+name = "chemin avec ligne et colonne"
+line = "error: src/app.rs:2797:5 mismatched types"
+links = [{ kind = "path", start = 7, end = 24, text = "src/app.rs", line = 2797, col = 5 }]
+
+[[case]]
+name = "url suivie d un chemin"
+line = "voir https://example.com/doc et src/main.rs:12"
+links = [
+  { kind = "url", start = 5, end = 28, text = "https://example.com/doc" },
+  { kind = "path", start = 32, end = 46, text = "src/main.rs", line = 12 },
+]
+
+[[case]]
+name = "chemin relatif avec point slash"
+line = "./tui/src/main.rs"
+links = [{ kind = "path", start = 0, end = 17, text = "./tui/src/main.rs" }]
+
+[[case]]
+name = "chemin absolu avec ligne"
+line = "/home/x/y.py:10"
+links = [{ kind = "path", start = 0, end = 15, text = "/home/x/y.py", line = 10 }]
+
+[[case]]
+name = "chemin tilde"
+line = "ouvre ~/notes.md maintenant"
+links = [{ kind = "path", start = 6, end = 16, text = "~/notes.md" }]
+
+[[case]]
+name = "sortie git diff a et b"
+line = "diff --git a/src/x.rs b/src/x.rs"
+links = [
+  { kind = "path", start = 11, end = 21, text = "a/src/x.rs" },
+  { kind = "path", start = 22, end = 32, text = "b/src/x.rs" },
+]
+
+[[case]]
+name = "fichier en fin de phrase"
+line = "Lis README.md."
+links = [{ kind = "path", start = 4, end = 13, text = "README.md" }]
+
+[[case]]
+name = "chemin entre parentheses"
+line = "(voir docs/agents.md)"
+links = [{ kind = "path", start = 6, end = 20, text = "docs/agents.md" }]
+
+[[case]]
+name = "chemin entre guillemets"
+line = 'dans "src/x.rs" ici'
+links = [{ kind = "path", start = 6, end = 14, text = "src/x.rs" }]
+
+[[case]]
+name = "traceback python"
+line = '  File "app/main.py", line 42, in run'
+links = [{ kind = "path", start = 8, end = 19, text = "app/main.py" }]
+
+[[case]]
+name = "option longue avec extension rejetee"
+line = "sidetty --config.toml -v -src/app.rs"
+links = []
+
+[[case]]
+name = "nombres versions et date rejetes"
+line = "version 1.2.3 pi 3.14 date 2026/11/28"
+links = []
+
+[[case]]
+name = "dossiers et speciaux rejetes"
+line = "src/ ./ ../ . .. ~ / a/b/ a/b/."
+links = []
+
+[[case]]
+name = "and slash or accepte syntaxiquement"
+line = "choose and/or keep"
+links = [{ kind = "path", start = 7, end = 13, text = "and/or" }]
+
+[[case]]
+name = "adresse courriel acceptee syntaxiquement"
+line = "contact user@example.com merci"
+links = [{ kind = "path", start = 8, end = 24, text = "user@example.com" }]
+
+[[case]]
+name = "commit seul"
+line = "5a3f9c2"
+links = [{ kind = "commit", start = 0, end = 7, text = "5a3f9c2" }]
+
+[[case]]
+name = "commit dans une phrase avec point"
+line = "fixed in 5a3f9c2."
+links = [{ kind = "commit", start = 9, end = 16, text = "5a3f9c2" }]
+
+[[case]]
+name = "commit majuscule ou mixte rejete"
+line = "5A3F9C2 et 5a3f9c2A et ABCDEF1"
+links = []
+
+[[case]]
+name = "uuid rejete"
+line = "id=550e8400-e29b-41d4-a716-44665544000a"
+links = []
+
+[[case]]
+name = "sha 64 caracteres rejete"
+line = "sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+links = []
+
+[[case]]
+name = "caracteres accentues avant un lien"
+line = "été déjà : src/app.rs:9 et 5a3f9c2"
+links = [
+  { kind = "path", start = 11, end = 23, text = "src/app.rs", line = 9 },
+  { kind = "commit", start = 27, end = 34, text = "5a3f9c2" },
+]
+
+[[case]]
+name = "caracteres larges cjk et emoji avant un lien"
+line = "漢字 🚀 https://ok.test src/a.rs 9f8e7d6"
+links = [
+  { kind = "url", start = 5, end = 20, text = "https://ok.test" },
+  { kind = "path", start = 21, end = 29, text = "src/a.rs" },
+  { kind = "commit", start = 30, end = 37, text = "9f8e7d6" },
+]
+
+[[case]]
+name = "chemin colle a deux-points sans chiffres"
+line = "src/x.rs: avertissement"
+links = [{ kind = "path", start = 0, end = 8, text = "src/x.rs" }]
+
+[[case]]
+name = "ligne vide et texte simple"
+line = "bonjour tout le monde sans aucun lien"
+links = []
+
+[[case]]
+name = "url avec chemin et commit priorite url"
+line = "voir https://github.com/org/repo/commit/5a3f9c2."
+links = [{ kind = "url", start = 5, end = 47, text = "https://github.com/org/repo/commit/5a3f9c2" }]
+
+[[case]]
+name = "url file priorite sur chemin"
+line = "<file:///tmp/rapport.txt>"
+links = [{ kind = "url", start = 1, end = 24, text = "file:///tmp/rapport.txt" }]
+
+[[case]]
+name = "ligne ou colonne zero ignoree mais dans la portee"
+line = "src/a.rs:0 src/b.rs:12:0 src/c.rs:0:4"
+links = [
+  { kind = "path", start = 0, end = 10, text = "src/a.rs" },
+  { kind = "path", start = 11, end = 24, text = "src/b.rs", line = 12 },
+  { kind = "path", start = 25, end = 37, text = "src/c.rs", col = 4 },
+]
+
+[[case]]
+name = "sortie ripgrep avec deux-points apres ligne"
+line = "tui/src/app.rs:42: fn main()"
+links = [{ kind = "path", start = 0, end = 17, text = "tui/src/app.rs", line = 42 }]
+
+[[case]]
+name = "tirets et points finaux retires avant deux-points"
+line = "foo/bar-- et foo.rs.:10"
+links = [
+  { kind = "path", start = 0, end = 7, text = "foo/bar" },
+  { kind = "path", start = 13, end = 19, text = "foo.rs" },
+]
+
+[[case]]
+name = "extension limite dix et onze caracteres et fichiers caches"
+line = "a.1234567890 b.12345678901 .gitignore .env.local"
+links = [
+  { kind = "path", start = 0, end = 12, text = "a.1234567890" },
+  { kind = "path", start = 38, end = 48, text = ".env.local" },
+]
+
+[[case]]
+name = "dernier composant sans lettre ascii rejete"
+line = "src/123 docs/99-00 a/b/42"
+links = []
+
+[[case]]
+name = "commit 40 caracteres accepte et 6 ou 41 rejetes"
+line = "a1b2c3 45e11c7ab23d775506f632935cdde2781e11f3ee 45e11c7ab23d775506f632935cdde2781e11f3ee0"
+links = [{ kind = "commit", start = 7, end = 47, text = "45e11c7ab23d775506f632935cdde2781e11f3ee" }]
+
+[[case]]
+name = "commit lettres seules ou chiffres seuls rejetes"
+line = "deadbeef 1234567 abcdefa 0000000"
+links = []
+
+[[case]]
+name = "commit colle a mot tiret ou soulignement rejete"
+line = "g5a3f9c2 _5a3f9c2 5a3f9c2_ -5a3f9c2 5a3f9c2-x é5a3f9c2"
+links = []
+
+[[case]]
+name = "priorite chemin sur commit"
+line = "commits/5a3f9c2 et 5a3f9c2.patch"
+links = [
+  { kind = "path", start = 0, end = 15, text = "commits/5a3f9c2" },
+  { kind = "path", start = 19, end = 32, text = "5a3f9c2.patch" },
+]
+
+[[case]]
+name = "caracteres unicode dans un chemin"
+line = "docs/café.md et 漢字.md et docs/漢字"
+links = [
+  { kind = "path", start = 0, end = 12, text = "docs/café.md" },
+  { kind = "path", start = 16, end = 21, text = "漢字.md" },
+]
+
+[[case]]
+name = "chemin sans extension avec slash et plus"
+line = "ouvrir ../Makefile et src/c++/main.cc:1:2"
+links = [
+  { kind = "path", start = 7, end = 18, text = "../Makefile" },
+  { kind = "path", start = 22, end = 41, text = "src/c++/main.cc", line = 1, col = 2 },
+]
+
+[[case]]
+name = "commit entre parentheses ou crochets"
+line = "merge (a1b2c3d) [0f9e8d7]: ok"
+links = [
+  { kind = "commit", start = 7, end = 14, text = "a1b2c3d" },
+  { kind = "commit", start = 17, end = 24, text = "0f9e8d7" },
+]
