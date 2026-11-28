@@ -11,6 +11,7 @@ mod graph;
 mod i18n;
 mod keys;
 mod layout;
+mod links;
 mod logo;
 mod markdown;
 mod pane;
@@ -26,6 +27,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste, EnableFocusChange,
     EnableMouseCapture,
@@ -69,7 +71,13 @@ fn main() -> std::io::Result<()> {
     execute!(stdout(), EnableMouseCapture, EnableBracketedPaste, EnableFocusChange)?;
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste, DisableFocusChange);
+        let _ = execute!(
+            stdout(),
+            SetCursorStyle::DefaultUserShape,
+            DisableMouseCapture,
+            DisableBracketedPaste,
+            DisableFocusChange
+        );
         previous_hook(info);
     }));
 
@@ -86,6 +94,7 @@ fn main() -> std::io::Result<()> {
     }
 
     let mut app = App::new(tx, dirs, settings, config_warning);
+    let mut applied_cursor = SetCursorStyle::DefaultUserShape;
     let mut last_draw = Instant::now() - FRAME;
     let result = loop {
         // Attente : jusqu'à la prochaine image si l'écran doit être redessiné,
@@ -107,13 +116,26 @@ fn main() -> std::io::Result<()> {
             if let Err(e) = terminal.draw(|f| app.render(f)) {
                 break Err(e);
             }
+            let wanted_cursor = app.cursor_style();
+            if wanted_cursor != applied_cursor {
+                if let Err(e) = execute!(stdout(), wanted_cursor) {
+                    break Err(e);
+                }
+                applied_cursor = wanted_cursor;
+            }
             app.dirty = false;
             last_draw = Instant::now();
         }
     };
 
     app.shutdown();
-    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste, DisableFocusChange);
+    let _ = execute!(
+        stdout(),
+        SetCursorStyle::DefaultUserShape,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        DisableFocusChange
+    );
     ratatui::restore();
     result
 }

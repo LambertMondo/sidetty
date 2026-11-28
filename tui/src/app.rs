@@ -9,8 +9,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use alacritty_terminal::event::{Event as TermEvent, WindowSize};
+use alacritty_terminal::index::Point;
+use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
-use alacritty_terminal::vte::ansi::Rgb;
+use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
@@ -43,6 +46,8 @@ const FILES_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const VIEWER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Cadence de redessin pendant qu'un agent tourne (indicateur animé, durées) : pas 60 images/s.
 const AGENTS_ANIM: Duration = Duration::from_millis(250);
+/// Délai maximal entre deux clics gauches pour un double ou triple clic.
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
 pub enum AppEvent {
     Input(Event),
@@ -486,6 +491,25 @@ pub enum Pending {
     StopAgent { agent: Agent, force: bool },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ContextAction {
+    Copy,
+    Paste,
+    SelectAll,
+    OpenLink,
+    CopyLink,
+    SplitRight,
+    SplitDown,
+    NewTab,
+    ClosePane,
+}
+
+#[derive(Clone, Debug)]
+pub enum ContextEntry {
+    Item { label: &'static str, action: ContextAction, enabled: bool },
+    Separator,
+}
+
 pub enum Modal {
     None,
     Message { input: TextInput, amend: bool },
@@ -496,6 +520,7 @@ pub enum Modal {
     Help,
     Instructions { targets: Vec<InstructionTarget>, selected: usize },
     Palette { filter: TextInput, selected: usize, kind: PaletteKind },
+    ContextMenu { pane: PaneId, x: u16, y: u16, link: Option<String>, items: Vec<ContextEntry>, selected: usize },
     Setup(Box<SetupState>),
 }
 
@@ -679,6 +704,8 @@ pub struct HitMap {
     pub split_area: Rect,
     pub buttons: Vec<(Action, Rect)>,
     pub palette_items: Vec<(usize, Rect)>,
+    pub context_menu_rect: Option<Rect>,
+    pub context_menu_items: Vec<(usize, Rect)>,
     pub setup_items: Vec<(usize, Rect)>,
     pub setup_actions: Vec<(SetupAction, Rect)>,
 }
@@ -722,7 +749,13 @@ pub struct App {
     pub graph_height: Option<u16>,
     drag: Option<Drag>,
     clipboard: Option<arboard::Clipboard>,
+    last_selection: Option<String>,
     selecting: Option<PaneId>,
+    last_click: Option<(PaneId, u16, u16, Instant, u8)>,
+    hover_cell: Option<(PaneId, u16, u16)>,
+    pub hover_link: Option<(PaneId, Point, Point)>,
+    reported_focus: Option<PaneId>,
+    pub wanted_cursor_style: SetCursorStyle,
     /// Panneau (et bouton) qui reçoit le glisser en cours, quand son programme suit la souris.
     mouse_target: Option<(PaneId, u8)>,
     settings: Settings,
@@ -794,7 +827,13 @@ impl App {
             graph_height: state.graph_height,
             drag: None,
             clipboard: None,
+            last_selection: None,
             selecting: None,
+            last_click: None,
+            hover_cell: None,
+            hover_link: None,
+            reported_focus: None,
+            wanted_cursor_style: SetCursorStyle::DefaultUserShape,
             mouse_target: None,
             settings,
             state: state.clone(),
@@ -853,6 +892,7 @@ impl App {
         if setup::should_run_setup_from_env(app.state.setup_done) {
             app.open_setup(true);
         }
+        app.reported_focus = app.focused_pane();
         app
     }
 
@@ -938,6 +978,7 @@ impl App {
         for id in ids {
             self.pane_project.remove(&id);
             self.panes.remove(&id);
+            self.forget_pane_ui(id);
         }
         self.projects.remove(index);
         if self.projects.is_empty() {
@@ -1071,6 +1112,60 @@ impl App {
         }
     }
 
+    /// Panneau qui a effectivement le focus clavier (fenêtre active, sans modale,
+    /// focus sur la zone principale et onglet terminal actif).
+    pub fn focused_pane(&self) -> Option<PaneId> {
+        if !self.focused_window || !matches!(self.modal, Modal::None) || self.focus != Focus::Main {
+            return None;
+        }
+        self.active_pane()
+    }
+
+    /// Envoie CSI O / CSI I aux panneaux qui ont activé le suivi du focus (`FOCUS_IN_OUT`).
+    pub fn sync_pane_focus(&mut self) {
+        let current = self.focused_pane();
+        if current == self.reported_focus {
+            return;
+        }
+        if let Some(old_id) = self.reported_focus {
+            if let Some(pane) = self.panes.get(&old_id) {
+                if pane.mode().contains(TermMode::FOCUS_IN_OUT) {
+                    pane.write(&b"\x1b[O"[..]);
+                }
+            }
+        }
+        if let Some(new_id) = current {
+            if let Some(pane) = self.panes.get(&new_id) {
+                if pane.mode().contains(TermMode::FOCUS_IN_OUT) {
+                    pane.write(&b"\x1b[I"[..]);
+                }
+            }
+        }
+        self.reported_focus = current;
+    }
+
+    pub fn cursor_style(&self) -> SetCursorStyle {
+        self.wanted_cursor_style
+    }
+
+    fn forget_pane_ui(&mut self, id: PaneId) {
+        if self.selecting == Some(id) {
+            self.selecting = None;
+        }
+        if self.mouse_target.is_some_and(|(pid, _)| pid == id) {
+            self.mouse_target = None;
+        }
+        if self.last_click.is_some_and(|(pid, ..)| pid == id) {
+            self.last_click = None;
+        }
+        if self.hover_cell.is_some_and(|(pid, _, _)| pid == id) {
+            self.hover_cell = None;
+        }
+        if self.hover_link.is_some_and(|(pid, _, _)| pid == id) {
+            self.hover_link = None;
+        }
+    }
+
     fn split(&mut self, dir: Dir) {
         let Some(index) = self.active else { return };
         let Some(target) = self.active_pane() else {
@@ -1111,9 +1206,7 @@ impl App {
         }
         let Some(path) = self.pane_project.remove(&id) else { return };
         self.panes.remove(&id);
-        if self.selecting == Some(id) {
-            self.selecting = None;
-        }
+        self.forget_pane_ui(id);
         let Some(index) = self.project_index(&path) else { return };
         let project = &mut self.projects[index];
         let mut empty_tab = None;
@@ -1182,6 +1275,7 @@ impl App {
                 for id in &ids {
                     self.pane_project.remove(id);
                     self.panes.remove(id);
+                    self.forget_pane_ui(*id);
                 }
                 if let Some(project) = self.project_mut() {
                     project.tabs.remove(index);
@@ -1419,6 +1513,126 @@ impl App {
     pub fn toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), false, Instant::now()));
         self.dirty = true;
+    }
+
+    pub fn toast_error(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), true, Instant::now()));
+        self.dirty = true;
+    }
+
+    fn open_uri(&mut self, uri: &str) {
+        if let Err(err) = util::open_uri(uri) {
+            self.toast_error(i18n::trf("Impossible d'ouvrir le lien : {err}", &[("err", &err)]));
+        }
+    }
+
+    fn copy_selection(&mut self, text: String) {
+        let count = text.chars().count().to_string();
+        util::copy_to_clipboard(&text, &mut self.clipboard);
+        util::set_primary(&text, &mut self.clipboard);
+        self.last_selection = Some(text);
+        self.toast(i18n::trf("Copié ({n} caractères)", &[("n", &count)]));
+    }
+
+    fn clear_hover_link(&mut self) {
+        self.hover_cell = None;
+        if self.hover_link.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn update_hover_link(&mut self, id: PaneId, col: u16, row: u16) {
+        if self.hover_cell == Some((id, col, row)) {
+            return;
+        }
+        self.hover_cell = Some((id, col, row));
+        let next = self.panes.get(&id).and_then(|p| p.link_range_at(col, row)).map(|(s, e)| (id, s, e));
+        if self.hover_link != next {
+            self.hover_link = next;
+            self.dirty = true;
+        }
+    }
+
+    fn open_context_menu(&mut self, pane: PaneId, col: u16, row: u16, x: u16, y: u16) {
+        let (has_selection, link) = match self.panes.get(&pane) {
+            Some(p) => (p.has_selection(), p.link_at(col, row)),
+            None => return,
+        };
+        let mut items = vec![
+            ContextEntry::Item { label: i18n::tr("Copier"), action: ContextAction::Copy, enabled: has_selection },
+            ContextEntry::Item { label: i18n::tr("Coller"), action: ContextAction::Paste, enabled: true },
+            ContextEntry::Item { label: i18n::tr("Tout sélectionner"), action: ContextAction::SelectAll, enabled: true },
+        ];
+        if link.is_some() {
+            items.push(ContextEntry::Separator);
+            items.push(ContextEntry::Item { label: i18n::tr("Ouvrir le lien"), action: ContextAction::OpenLink, enabled: true });
+            items.push(ContextEntry::Item { label: i18n::tr("Copier le lien"), action: ContextAction::CopyLink, enabled: true });
+        }
+        items.push(ContextEntry::Separator);
+        items.push(ContextEntry::Item { label: i18n::tr("Diviser à droite"), action: ContextAction::SplitRight, enabled: true });
+        items.push(ContextEntry::Item { label: i18n::tr("Diviser en bas"), action: ContextAction::SplitDown, enabled: true });
+        items.push(ContextEntry::Item { label: i18n::tr("Nouvel onglet"), action: ContextAction::NewTab, enabled: true });
+        items.push(ContextEntry::Separator);
+        items.push(ContextEntry::Item { label: i18n::tr("Fermer ce terminal"), action: ContextAction::ClosePane, enabled: true });
+        let selected = items
+            .iter()
+            .position(|it| matches!(it, ContextEntry::Item { enabled: true, .. }))
+            .unwrap_or(0);
+        self.clear_hover_link();
+        self.modal = Modal::ContextMenu { pane, x, y, link, items, selected };
+        self.dirty = true;
+    }
+
+    fn run_context_action(&mut self, pane_id: PaneId, link: Option<String>, action: ContextAction) {
+        match action {
+            ContextAction::Copy => {
+                if let Some(text) = self.panes.get(&pane_id).and_then(|p| p.selected_text()) {
+                    self.copy_selection(text);
+                }
+            }
+            ContextAction::Paste => match util::read_clipboard(&mut self.clipboard) {
+                Some(text) => {
+                    if !text.is_empty() {
+                        if let Some(pane) = self.panes.get(&pane_id) {
+                            pane.paste(&text);
+                        }
+                    }
+                }
+                None => self.toast_error(i18n::tr("Presse-papiers illisible : colle avec le raccourci de ton terminal")),
+            },
+            ContextAction::SelectAll => {
+                if let Some(text) = self.panes.get_mut(&pane_id).and_then(|p| p.select_all()) {
+                    self.copy_selection(text);
+                }
+            }
+            ContextAction::OpenLink => {
+                if let Some(uri) = link {
+                    self.open_uri(&uri);
+                }
+            }
+            ContextAction::CopyLink => {
+                if let Some(uri) = link {
+                    util::copy_to_clipboard(&uri, &mut self.clipboard);
+                    self.toast(i18n::tr("Lien copié"));
+                }
+            }
+            ContextAction::SplitRight => {
+                self.set_active_pane(pane_id);
+                self.run_action(Action::SplitRight);
+            }
+            ContextAction::SplitDown => {
+                self.set_active_pane(pane_id);
+                self.run_action(Action::SplitDown);
+            }
+            ContextAction::NewTab => {
+                self.set_active_pane(pane_id);
+                self.run_action(Action::NewTab);
+            }
+            ContextAction::ClosePane => {
+                self.set_active_pane(pane_id);
+                self.run_action(Action::ClosePane);
+            }
+        }
     }
 
     pub fn error(&mut self, title: &str, body: &str) {
@@ -2359,6 +2573,7 @@ impl App {
             AppEvent::Agents(msg) => self.handle_agents(msg),
             AppEvent::Files(msg) => self.handle_files(msg),
         }
+        self.sync_pane_focus();
     }
 
     fn handle_term(&mut self, id: PaneId, event: TermEvent) {
@@ -2381,6 +2596,11 @@ impl App {
                             self.request_refresh(index, Duration::from_secs(2), true);
                         }
                     }
+                }
+                // Le texte a pu défiler sous la souris : le lien souligné est recalculé.
+                if let Some((hover_id, col, row)) = self.hover_cell.filter(|(pid, _, _)| *pid == id) {
+                    self.hover_cell = None;
+                    self.update_hover_link(hover_id, col, row);
                 }
             }
             TermEvent::Title(title) => {
@@ -2716,6 +2936,7 @@ impl App {
                 }
             }
         }
+        self.sync_pane_focus();
     }
 
     // ------------------------------------------------------------------ //
@@ -3690,6 +3911,25 @@ impl App {
                 }
                 self.modal = Modal::Branches { filter, list, selected, loading };
             }
+            Modal::ContextMenu { pane, x, y, link, items, mut selected } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up => {
+                    selected = context_menu_step(&items, selected, -1);
+                    self.modal = Modal::ContextMenu { pane, x, y, link, items, selected };
+                }
+                KeyCode::Down => {
+                    selected = context_menu_step(&items, selected, 1);
+                    self.modal = Modal::ContextMenu { pane, x, y, link, items, selected };
+                }
+                KeyCode::Enter => {
+                    if let Some(ContextEntry::Item { action, enabled: true, .. }) = items.get(selected) {
+                        self.run_context_action(pane, link, *action);
+                    }
+                }
+                _ => {
+                    self.modal = Modal::ContextMenu { pane, x, y, link, items, selected };
+                }
+            },
             Modal::Setup(mut setup) => {
                 if matches!(shortcut_action(&key), Some(Action::Quit)) {
                     let cancel = setup.cancel();
@@ -3811,6 +4051,44 @@ impl App {
         let (x, y) = (mouse.column, mouse.row);
         let inside = |r: &Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         if !matches!(self.modal, Modal::None) {
+            if matches!(self.modal, Modal::ContextMenu { .. }) {
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some((idx, _)) = self.hit.context_menu_items.iter().find(|(_, r)| inside(r)).copied() {
+                            if let Modal::ContextMenu { pane, x: mx, y: my, link, items, selected } =
+                                std::mem::replace(&mut self.modal, Modal::None)
+                            {
+                                if let Some(ContextEntry::Item { action, enabled: true, .. }) = items.get(idx) {
+                                    self.run_context_action(pane, link, *action);
+                                } else {
+                                    // Entrée grisée : ignorée, le menu reste ouvert.
+                                    self.modal = Modal::ContextMenu { pane, x: mx, y: my, link, items, selected };
+                                }
+                            }
+                        } else if !self.hit.context_menu_rect.is_some_and(|r| inside(&r)) {
+                            self.modal = Modal::None;
+                        }
+                    }
+                    MouseEventKind::Down(_) => {
+                        if !self.hit.context_menu_rect.is_some_and(|r| inside(&r)) {
+                            self.modal = Modal::None;
+                        }
+                    }
+                    MouseEventKind::Moved => {
+                        if let Some((idx, _)) = self.hit.context_menu_items.iter().find(|(_, r)| inside(r)).copied() {
+                            if let Modal::ContextMenu { items, selected, .. } = &mut self.modal {
+                                if matches!(items.get(idx), Some(ContextEntry::Item { enabled: true, .. })) && *selected != idx {
+                                    *selected = idx;
+                                    self.dirty = true;
+                                }
+                            }
+                        }
+                    }
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {}
+                    _ => {}
+                }
+                return;
+            }
             if matches!(self.modal, Modal::Setup(_)) {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -4082,23 +4360,67 @@ impl App {
                     }
                 }
                 if let Some((id, rect)) = pane_at {
+                    let col = x - rect.x;
+                    let row = y - rect.y;
+                    if mouse.modifiers.contains(KeyModifiers::CONTROL) {
+                        if let Some(uri) = self.panes.get(&id).and_then(|p| p.link_at(col, row)) {
+                            self.set_active_pane(id);
+                            self.last_click = None;
+                            self.open_uri(&uri);
+                            return;
+                        }
+                    }
                     self.set_active_pane(id);
                     let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
                     if !shift && self.forward_mouse(id, rect, 0, false, true, x, y, mouse.modifiers) {
                         // Le programme (ex. Claude Code) gère lui-même sélection et copie.
+                        self.last_click = None;
                         self.mouse_target = Some((id, 0));
                     } else if let Some(pane) = self.panes.get_mut(&id) {
-                        pane.selection_start(x - rect.x, y - rect.y);
-                        self.selecting = Some(id);
+                        if shift && pane.selection_extend(col, row) {
+                            self.last_click = None;
+                            self.selecting = Some(id);
+                        } else {
+                            let now = Instant::now();
+                            let count = click_count(self.last_click, id, col, row, now);
+                            self.last_click = Some((id, col, row, now, count));
+                            let kind = match count {
+                                2 => SelectionType::Semantic,
+                                3 => SelectionType::Lines,
+                                _ => SelectionType::Simple,
+                            };
+                            pane.selection_start(col, row, kind);
+                            self.selecting = Some(id);
+                        }
                     }
                 }
             }
-            MouseEventKind::Down(button) => {
+            MouseEventKind::Down(MouseButton::Right) => {
                 if let Some((id, rect)) = pane_at {
                     self.set_active_pane(id);
-                    let code = if button == MouseButton::Right { 2 } else { 1 };
-                    if !mouse.modifiers.contains(KeyModifiers::SHIFT) && self.forward_mouse(id, rect, code, false, true, x, y, mouse.modifiers) {
-                        self.mouse_target = Some((id, code));
+                    let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                    if !shift && self.forward_mouse(id, rect, 2, false, true, x, y, mouse.modifiers) {
+                        self.mouse_target = Some((id, 2));
+                    } else {
+                        self.open_context_menu(id, x - rect.x, y - rect.y, x, y);
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                if let Some((id, rect)) = pane_at {
+                    self.set_active_pane(id);
+                    let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+                    if !shift && self.forward_mouse(id, rect, 1, false, true, x, y, mouse.modifiers) {
+                        self.mouse_target = Some((id, 1));
+                    } else {
+                        let text = util::read_primary(&mut self.clipboard)
+                            .filter(|t| !t.is_empty())
+                            .or_else(|| self.last_selection.clone().filter(|t| !t.is_empty()));
+                        if let Some(text) = text {
+                            if let Some(pane) = self.panes.get(&id) {
+                                pane.paste(&text);
+                            }
+                        }
                     }
                 }
             }
@@ -4111,6 +4433,9 @@ impl App {
                     if let Some(rect) = self.hit.panes.iter().find(|(pid, _)| *pid == id).map(|(_, r)| *r) {
                         let col = x.clamp(rect.x, rect.x + rect.width.saturating_sub(1)) - rect.x;
                         let row = y.clamp(rect.y, rect.y + rect.height.saturating_sub(1)) - rect.y;
+                        if self.last_click.is_some_and(|(pid, c, r, ..)| pid != id || c != col || r != row) {
+                            self.last_click = None;
+                        }
                         if let Some(pane) = self.panes.get_mut(&id) {
                             pane.selection_update(col, row);
                         }
@@ -4124,8 +4449,7 @@ impl App {
                     }
                 } else if let (MouseButton::Left, Some(id)) = (button, self.selecting.take()) {
                     if let Some(text) = self.panes.get_mut(&id).and_then(|p| p.selection_end()) {
-                        util::copy_to_clipboard(&text, &mut self.clipboard);
-                        self.toast(i18n::trf("Copié ({n} caractères)", &[("n", &text.chars().count().to_string())]));
+                        self.copy_selection(text);
                     }
                 }
             }
@@ -4133,7 +4457,12 @@ impl App {
                 if let Some((id, rect)) = pane_at {
                     if self.panes.get(&id).is_some_and(|p| p.mode().contains(TermMode::MOUSE_MOTION)) {
                         self.forward_mouse(id, rect, 3, true, true, x, y, mouse.modifiers);
+                        self.clear_hover_link();
+                    } else {
+                        self.update_hover_link(id, x - rect.x, y - rect.y);
                     }
+                } else {
+                    self.clear_hover_link();
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
@@ -4153,6 +4482,8 @@ impl App {
                             pane.write(seq.repeat(3));
                         } else {
                             pane.scroll(if up { 3 } else { -3 });
+                            self.hover_cell = None;
+                            self.update_hover_link(id, x - rect.x, y - rect.y);
                         }
                     }
                 } else if self.hit.viewer_area.is_some_and(|r| inside(&r)) {
@@ -4273,6 +4604,50 @@ impl App {
     }
 }
 
+/// Déplace la sélection du menu contextuel en sautant séparateurs et entrées grisées.
+fn context_menu_step(items: &[ContextEntry], selected: usize, dir: isize) -> usize {
+    let mut idx = selected as isize + dir;
+    while idx >= 0 && (idx as usize) < items.len() {
+        if matches!(items[idx as usize], ContextEntry::Item { enabled: true, .. }) {
+            return idx as usize;
+        }
+        idx += dir;
+    }
+    selected
+}
+
+/// Compte les clics gauches successifs sur un panneau (1 = simple, 2 = mot, 3 = ligne ;
+/// le 4ᵉ repart à 1) si même panneau, même cellule (ou à 1 cellule près) et < 400 ms.
+pub(crate) fn click_count(
+    prev: Option<(PaneId, u16, u16, Instant, u8)>,
+    pane: PaneId,
+    col: u16,
+    row: u16,
+    now: Instant,
+) -> u8 {
+    if let Some((p_id, p_col, p_row, p_at, p_count)) = prev {
+        let close = p_id == pane && p_col.abs_diff(col) <= 1 && p_row.abs_diff(row) <= 1;
+        if close && now.saturating_duration_since(p_at) < MULTI_CLICK_WINDOW {
+            return (p_count % 3) + 1;
+        }
+    }
+    1
+}
+
+/// Traduit la forme de curseur d'Alacritty en séquence crossterm pour le terminal hôte.
+pub fn host_cursor_style(style: Option<(CursorShape, bool)>) -> SetCursorStyle {
+    match style {
+        Some((CursorShape::Block, true)) => SetCursorStyle::BlinkingBlock,
+        Some((CursorShape::Block, false)) => SetCursorStyle::SteadyBlock,
+        Some((CursorShape::Underline, true)) => SetCursorStyle::BlinkingUnderScore,
+        Some((CursorShape::Underline, false)) => SetCursorStyle::SteadyUnderScore,
+        Some((CursorShape::Beam, true)) => SetCursorStyle::BlinkingBar,
+        Some((CursorShape::Beam, false)) => SetCursorStyle::SteadyBar,
+        // Bloc creux = style par défaut du terminal intégré : le programme n'a rien demandé.
+        Some((CursorShape::HollowBlock | CursorShape::Hidden, _)) | None => SetCursorStyle::DefaultUserShape,
+    }
+}
+
 pub fn filter_branches<'a>(list: &'a [Branch], filter: &str) -> Vec<&'a Branch> {
     let f = filter.trim().to_lowercase();
     list.iter().filter(|b| f.is_empty() || b.name.to_lowercase().contains(&f)).collect()
@@ -4385,7 +4760,13 @@ pub(crate) mod tests {
             graph_height: None,
             drag: None,
             clipboard: None,
+            last_selection: None,
             selecting: None,
+            last_click: None,
+            hover_cell: None,
+            hover_link: None,
+            reported_focus: None,
+            wanted_cursor_style: SetCursorStyle::DefaultUserShape,
             mouse_target: None,
             settings: Settings::default(),
             state: State::default(),
@@ -4515,7 +4896,13 @@ pub(crate) mod tests {
             graph_height: None,
             drag: None,
             clipboard: None,
+            last_selection: None,
             selecting: None,
+            last_click: None,
+            hover_cell: None,
+            hover_link: None,
+            reported_focus: None,
+            wanted_cursor_style: SetCursorStyle::DefaultUserShape,
             mouse_target: None,
             settings: Settings::default(),
             state: State::default(),
@@ -4683,5 +5070,111 @@ pub(crate) mod tests {
         assert!(!app.collapsed_cards.contains(&Card::Git));
         assert_eq!(app.focus, Focus::Sidebar);
         assert_eq!(app.section, Section::Changes);
+    }
+
+    #[test]
+    fn click_count_tracks_double_triple_reset_and_boundaries() {
+        let t0 = Instant::now();
+        let c1 = click_count(None, 1, 10, 5, t0);
+        assert_eq!(c1, 1);
+
+        // 2ᵉ clic rapide sur la même cellule ou une cellule voisine → mot (2).
+        let t1 = t0 + Duration::from_millis(150);
+        let c2 = click_count(Some((1, 10, 5, t0, c1)), 1, 11, 5, t1);
+        assert_eq!(c2, 2);
+
+        // 3ᵉ clic rapide → ligne (3).
+        let t2 = t1 + Duration::from_millis(200);
+        let c3 = click_count(Some((1, 11, 5, t1, c2)), 1, 10, 6, t2);
+        assert_eq!(c3, 3);
+
+        // 4ᵉ clic rapide → repart à 1.
+        let t3 = t2 + Duration::from_millis(100);
+        assert_eq!(click_count(Some((1, 10, 6, t2, c3)), 1, 10, 6, t3), 1);
+
+        // Délai dépassé (≥ 400 ms) → repart à 1.
+        let late = t0 + Duration::from_millis(400);
+        assert_eq!(click_count(Some((1, 10, 5, t0, 1)), 1, 10, 5, late), 1);
+
+        // Autre cellule (> 1 cellule d'écart) → repart à 1.
+        assert_eq!(click_count(Some((1, 10, 5, t0, 1)), 1, 12, 5, t1), 1);
+        assert_eq!(click_count(Some((1, 10, 5, t0, 1)), 1, 10, 7, t1), 1);
+
+        // Autre panneau → repart à 1.
+        assert_eq!(click_count(Some((1, 10, 5, t0, 1)), 2, 10, 5, t1), 1);
+    }
+
+    #[test]
+    fn focused_pane_loses_and_regains_focus_around_palette_and_window() {
+        let mut app = test_app_with_projects();
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(7), active: 7, zoomed: false });
+        app.projects[0].active_tab = 0;
+        app.sync_pane_focus();
+        assert_eq!(app.focused_pane(), Some(7));
+        assert_eq!(app.reported_focus, Some(7));
+
+        // Ouvrir la palette retire le focus au panneau.
+        app.handle(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL))));
+        assert!(matches!(app.modal, Modal::Palette { .. }));
+        assert_eq!(app.focused_pane(), None);
+        assert_eq!(app.reported_focus, None);
+
+        // Refermer la palette avec Échap lui rend le focus.
+        app.handle(AppEvent::Input(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.focused_pane(), Some(7));
+        assert_eq!(app.reported_focus, Some(7));
+
+        // Perte puis reprise du focus de la fenêtre hôte.
+        app.handle(AppEvent::Input(Event::FocusLost));
+        assert_eq!(app.focused_pane(), None);
+        assert_eq!(app.reported_focus, None);
+        app.handle(AppEvent::Input(Event::FocusGained));
+        assert_eq!(app.focused_pane(), Some(7));
+        assert_eq!(app.reported_focus, Some(7));
+
+        // Focus sur la barre latérale ou sur un onglet document : aucun panneau focalisé.
+        app.focus = Focus::Sidebar;
+        assert_eq!(app.focused_pane(), None);
+        app.focus = Focus::Main;
+        app.projects[0].tabs.push(Tab::Doc {
+            key: "diff".into(),
+            title: "diff".into(),
+            subtitle: String::new(),
+            lines: Vec::new(),
+            scroll: 0,
+            loading: false,
+        });
+        app.projects[0].active_tab = 1;
+        assert_eq!(app.focused_pane(), None);
+    }
+
+    #[test]
+    fn context_menu_navigation_skips_disabled_and_separators() {
+        let items = vec![
+            ContextEntry::Item { label: "Copier", action: ContextAction::Copy, enabled: false },
+            ContextEntry::Item { label: "Coller", action: ContextAction::Paste, enabled: true },
+            ContextEntry::Separator,
+            ContextEntry::Item { label: "Fermer", action: ContextAction::ClosePane, enabled: true },
+        ];
+        // Bloqué en haut sur « Coller » car « Copier » est grisé.
+        assert_eq!(context_menu_step(&items, 1, -1), 1);
+        // Saute le séparateur pour descendre sur « Fermer ».
+        assert_eq!(context_menu_step(&items, 1, 1), 3);
+        // Remonte en sautant le séparateur.
+        assert_eq!(context_menu_step(&items, 3, -1), 1);
+    }
+
+    #[test]
+    fn host_cursor_style_maps_all_alacritty_shapes() {
+        assert_eq!(host_cursor_style(Some((CursorShape::Block, false))), SetCursorStyle::SteadyBlock);
+        assert_eq!(host_cursor_style(Some((CursorShape::Block, true))), SetCursorStyle::BlinkingBlock);
+        assert_eq!(host_cursor_style(Some((CursorShape::Underline, false))), SetCursorStyle::SteadyUnderScore);
+        assert_eq!(host_cursor_style(Some((CursorShape::Underline, true))), SetCursorStyle::BlinkingUnderScore);
+        assert_eq!(host_cursor_style(Some((CursorShape::Beam, false))), SetCursorStyle::SteadyBar);
+        assert_eq!(host_cursor_style(Some((CursorShape::Beam, true))), SetCursorStyle::BlinkingBar);
+        assert_eq!(host_cursor_style(Some((CursorShape::HollowBlock, true))), SetCursorStyle::DefaultUserShape);
+        assert_eq!(host_cursor_style(Some((CursorShape::Hidden, false))), SetCursorStyle::DefaultUserShape);
+        assert_eq!(host_cursor_style(None), SetCursorStyle::DefaultUserShape);
     }
 }

@@ -12,19 +12,20 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty;
-use alacritty_terminal::vte::ansi::{Color as AColor, CursorShape, NamedColor};
+use alacritty_terminal::vte::ansi::{Color as AColor, CursorShape, CursorStyle, NamedColor};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier};
 
 use crate::app::AppEvent;
+use crate::links;
 
 pub type PaneId = u64;
 
@@ -100,6 +101,7 @@ impl PaneState {
 /// Résultat du dessin d'un terminal.
 pub struct RenderInfo {
     pub cursor: Option<Position>,
+    pub cursor_style: Option<(CursorShape, bool)>,
     /// Nombre de lignes occupées depuis le haut (texte ou curseur).
     pub used_rows: u16,
     /// Shell au repos et bas de l'écran visible : la place libre peut accueillir le logo.
@@ -138,7 +140,14 @@ impl Pane {
     ) -> std::io::Result<Pane> {
         let pending = Arc::new(AtomicBool::new(false));
         let listener = Listener { id, tx, pending: pending.clone() };
-        let config = Config { scrolling_history: scrollback, ..Config::default() };
+        // Style par défaut « bloc creux » : aucun programme ne peut le demander (DECSCUSR ne
+        // connaît que bloc, souligné et barre), il signale donc « rien demandé » et l'hôte
+        // garde le curseur réglé par l'utilisateur (voir `host_cursor_style`).
+        let config = Config {
+            scrolling_history: scrollback,
+            default_cursor_style: CursorStyle { shape: CursorShape::HollowBlock, blinking: false },
+            ..Config::default()
+        };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
 
         let mut env = HashMap::new();
@@ -287,6 +296,20 @@ impl Pane {
         self.program_title = if self.foreground_cached().is_some() { Some(title) } else { None };
     }
 
+    // -- liens (OSC 8 et URL) ------------------------------------------------- //
+
+    /// Renvoie le lien (OSC 8 en priorité, sinon URL) sous `(col, row)`.
+    pub fn link_at(&self, col: u16, row: u16) -> Option<String> {
+        let term = self.term.lock();
+        link_info_in_term(&term, col, row).map(|(uri, _, _)| uri)
+    }
+
+    /// Renvoie l'empan (début et fin inclus dans la grille) du lien sous `(col, row)`.
+    pub fn link_range_at(&self, col: u16, row: u16) -> Option<(Point, Point)> {
+        let term = self.term.lock();
+        link_info_in_term(&term, col, row).map(|(_, start, end)| (start, end))
+    }
+
     // -- sélection à la souris ------------------------------------------------ //
 
     fn grid_point(&self, col: u16, row: u16) -> Point {
@@ -296,10 +319,50 @@ impl Pane {
         Point::new(Line(row as i32 - offset), Column(col))
     }
 
-    pub fn selection_start(&mut self, col: u16, row: u16) {
+    pub fn has_selection(&self) -> bool {
+        self.term.lock().selection_to_string().is_some_and(|t| !t.is_empty())
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.term.lock().selection_to_string().filter(|t| !t.is_empty())
+    }
+
+    /// Sélectionne tout l'historique et l'écran, et renvoie le texte sélectionné.
+    pub fn select_all(&mut self) -> Option<String> {
+        let mut term = self.term.lock();
+        let start = Point::new(term.topmost_line(), Column(0));
+        let end = Point::new(term.bottommost_line(), term.last_column());
+        let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+        sel.update(end, Side::Right);
+        term.selection = Some(sel);
+        let text = term.selection_to_string().filter(|t| !t.is_empty());
+        if text.is_none() {
+            term.selection = None;
+        }
+        text
+    }
+
+    pub fn selection_start(&mut self, col: u16, row: u16, kind: SelectionType) {
         let point = self.grid_point(col, row);
-        self.term.lock().selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
+        self.term.lock().selection = Some(Selection::new(kind, point, Side::Left));
         self.selecting = true;
+    }
+
+    /// Étend la sélection non vide existante jusqu'à `(col, row)` (Maj+clic).
+    /// Renvoie `false` s'il n'y a aucune sélection non vide dans ce panneau.
+    pub fn selection_extend(&mut self, col: u16, row: u16) -> bool {
+        let point = self.grid_point(col, row);
+        let mut term = self.term.lock();
+        if !term.selection_to_string().is_some_and(|t| !t.is_empty()) {
+            return false;
+        }
+        if let Some(sel) = term.selection.as_mut() {
+            sel.update(point, Side::Right);
+            sel.include_all();
+            self.selecting = true;
+            return true;
+        }
+        false
     }
 
     pub fn selection_update(&mut self, col: u16, row: u16) {
@@ -309,6 +372,7 @@ impl Pane {
         let point = self.grid_point(col, row);
         if let Some(sel) = self.term.lock().selection.as_mut() {
             sel.update(point, Side::Right);
+            sel.include_all();
         }
     }
 
@@ -329,7 +393,7 @@ impl Pane {
     // -- rendu ---------------------------------------------------------------- //
 
     /// Dessine le terminal dans `area` ; renvoie le curseur et l'occupation de l'écran.
-    pub fn render(&self, area: Rect, buf: &mut Buffer, focused: bool) -> RenderInfo {
+    pub fn render(&self, area: Rect, buf: &mut Buffer, focused: bool, hover_link: Option<(Point, Point)>) -> RenderInfo {
         let term = self.term.lock();
         let content = term.renderable_content();
         let mut last_row: Option<u16> = None;
@@ -369,7 +433,9 @@ impl Pane {
             if flags.contains(Flags::ITALIC) {
                 modifier |= Modifier::ITALIC;
             }
-            if flags.intersects(Flags::ALL_UNDERLINES) {
+            if flags.intersects(Flags::ALL_UNDERLINES)
+                || hover_link.is_some_and(|(start, end)| indexed.point >= start && indexed.point <= end)
+            {
                 modifier |= Modifier::UNDERLINED;
             }
             if flags.contains(Flags::DIM) {
@@ -390,10 +456,13 @@ impl Pane {
         let cursor = content.cursor;
         let cursor_row = cursor.point.line.0.max(0) as u16;
         let mut position = None;
+        let mut cursor_style = None;
         if focused && content.display_offset == 0 && cursor.shape != CursorShape::Hidden {
             let col = cursor.point.column.0 as u16;
             if cursor_row < area.height && col < area.width {
                 position = Some(Position::new(area.x + col, area.y + cursor_row));
+                let style = term.cursor_style();
+                cursor_style = Some((cursor.shape, style.blinking));
             }
         }
         let used = last_row.unwrap_or(0).max(cursor_row);
@@ -401,8 +470,135 @@ impl Pane {
         drop(term);
         // « Vide » : le shell est au repos (aucun programme lancé), on voit le bas de l'écran.
         let idle = at_bottom && self.foreground_cached().is_none();
-        RenderInfo { cursor: position, used_rows: used + 1, fresh: idle }
+        RenderInfo { cursor: position, cursor_style, used_rows: used + 1, fresh: idle }
     }
+}
+
+/// Recherche un lien (OSC 8 en priorité, sinon URL sur la ligne logique) au point `(col, row)`
+/// relatif à la vue visible du terminal. Renvoie `(uri, début_inclus, fin_incluse)`.
+fn link_info_in_term<T>(term: &Term<T>, col: u16, row: u16) -> Option<(String, Point, Point)> {
+    let grid = term.grid();
+    let cols = grid.columns();
+    if cols == 0 || col as usize >= cols || row as usize >= grid.screen_lines() {
+        return None;
+    }
+    let offset = grid.display_offset() as i32;
+    let line = Line(row as i32 - offset);
+    let topmost = grid.topmost_line();
+    let bottommost = grid.bottommost_line();
+    if line < topmost || line > bottommost {
+        return None;
+    }
+
+    let mut point = Point::new(line, Column(col as usize));
+    if grid[point].flags.contains(Flags::WIDE_CHAR_SPACER) && point.column.0 > 0 {
+        point.column -= 1;
+    }
+
+    let last_col = Column(cols - 1);
+    let mut first_line = point.line;
+    while first_line > topmost && grid[first_line - 1i32][last_col].flags.contains(Flags::WRAPLINE) {
+        first_line -= 1;
+    }
+    let mut last_line = point.line;
+    while last_line < bottommost && grid[last_line][last_col].flags.contains(Flags::WRAPLINE) {
+        last_line += 1;
+    }
+
+    // 1. Lien OSC 8 sur la cellule : il l'emporte sur une URL repérée dans le texte.
+    if let Some(hl) = grid[point].hyperlink().filter(|h| !h.uri().is_empty()) {
+        let mut start = point;
+        while let Some(prev) = prev_grid_point(start, first_line, last_col) {
+            if cell_matches_hyperlink(grid, prev, last_line, &hl) {
+                start = prev;
+            } else {
+                break;
+            }
+        }
+        let mut end = point;
+        while let Some(next) = next_grid_point(end, last_line, last_col) {
+            if cell_matches_hyperlink(grid, next, last_line, &hl) {
+                end = next;
+            } else {
+                break;
+            }
+        }
+        return Some((hl.uri().to_owned(), start, end));
+    }
+
+    // 2. Sinon, reconstitution de la ligne logique (lignes enchaînées par WRAPLINE).
+    let mut text = String::new();
+    let mut char_points: Vec<Point> = Vec::new();
+    let mut target_char: Option<usize> = None;
+
+    for line_idx in first_line.0..=last_line.0 {
+        let cur_line = Line(line_idx);
+        let grid_row = &grid[cur_line];
+        for col_idx in 0..cols {
+            let cur_col = Column(col_idx);
+            let cell = &grid_row[cur_col];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let p = Point::new(cur_line, cur_col);
+            if p == point {
+                target_char = Some(char_points.len());
+            }
+            let ch = if cell.c == '\0' { ' ' } else { cell.c };
+            text.push(ch);
+            char_points.push(p);
+            if let Some(extra) = cell.zerowidth() {
+                for &zw in extra {
+                    text.push(zw);
+                    char_points.push(p);
+                }
+            }
+        }
+    }
+
+    let target = target_char?;
+    for span in links::find_urls(&text) {
+        if target >= span.start && target < span.end {
+            let start = char_points[span.start];
+            let end = char_points[span.end - 1];
+            return Some((span.text, start, end));
+        }
+    }
+    None
+}
+
+fn prev_grid_point(p: Point, first_line: Line, last_col: Column) -> Option<Point> {
+    if p.column.0 > 0 {
+        Some(Point::new(p.line, Column(p.column.0 - 1)))
+    } else if p.line > first_line {
+        Some(Point::new(p.line - 1i32, last_col))
+    } else {
+        None
+    }
+}
+
+fn next_grid_point(p: Point, last_line: Line, last_col: Column) -> Option<Point> {
+    if p.column < last_col {
+        Some(Point::new(p.line, Column(p.column.0 + 1)))
+    } else if p.line < last_line {
+        Some(Point::new(p.line + 1i32, Column(0)))
+    } else {
+        None
+    }
+}
+
+fn cell_matches_hyperlink(grid: &Grid<Cell>, point: Point, last_line: Line, hl: &Hyperlink) -> bool {
+    let cell = &grid[point];
+    if cell.hyperlink().as_ref() == Some(hl) {
+        return true;
+    }
+    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) && point.column.0 > 0 {
+        return grid[Point::new(point.line, Column(point.column.0 - 1))].hyperlink().as_ref() == Some(hl);
+    }
+    if cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && point.line < last_line {
+        return grid[Point::new(point.line + 1i32, Column(0))].hyperlink().as_ref() == Some(hl);
+    }
+    false
 }
 
 impl Drop for Pane {
@@ -436,5 +632,115 @@ fn map_color(color: AColor) -> Color {
             NamedColor::BrightWhite => Color::Indexed(15),
             _ => Color::Reset,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::vte::ansi::Processor;
+    use ratatui::crossterm::cursor::SetCursorStyle;
+
+    fn term_from_bytes(cols: usize, lines: usize, data: &[u8]) -> Term<VoidListener> {
+        let size = Size { cols, lines };
+        let config = Config { scrolling_history: 100, ..Config::default() };
+        let mut term = Term::new(config, &size, VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, data);
+        term
+    }
+
+    #[test]
+    fn link_info_detects_wrapped_url_and_scroll_offset() {
+        // Largeur 20 : l'URL dépasse sur la ligne suivante (WRAPLINE).
+        let mut term = term_from_bytes(20, 4, b"L0\r\nL1\r\nL2\r\nvoir https://example.com/long/path ici\r\nL5");
+        // Après L5, l'URL est sur les lignes 1 et 2 de l'écran visible (L0 est dans l'historique).
+        let (uri, start, end) = link_info_in_term(&term, 10, 1).expect("URL attendue ligne 1");
+        assert_eq!(uri, "https://example.com/long/path");
+        assert_eq!(start, Point::new(Line(1), Column(5)));
+        assert_eq!(end, Point::new(Line(2), Column(13)));
+
+        // Sur la suite repliée (ligne 2), même URL et même empan.
+        assert_eq!(link_info_in_term(&term, 3, 2), Some((uri.clone(), start, end)));
+        // Avant ou après l'URL : aucun lien.
+        assert!(link_info_in_term(&term, 1, 1).is_none());
+        assert!(link_info_in_term(&term, 15, 2).is_none());
+
+        // Défilement vers le haut d'une ligne : l'URL descend à la ligne visible 2/3.
+        term.scroll_display(Scroll::Delta(1));
+        assert_eq!(link_info_in_term(&term, 10, 2), Some((uri, start, end)));
+    }
+
+    #[test]
+    fn cursor_style_falls_back_to_host_until_a_program_asks() {
+        let size = Size { cols: 20, lines: 2 };
+        let config = Config {
+            default_cursor_style: CursorStyle { shape: CursorShape::HollowBlock, blinking: false },
+            ..Config::default()
+        };
+        let mut term = Term::new(config, &size, VoidListener);
+        let mut parser: Processor = Processor::new();
+        let host = |term: &Term<VoidListener>| {
+            let style = term.cursor_style();
+            crate::app::host_cursor_style(Some((style.shape, style.blinking)))
+        };
+        // Rien demandé : le curseur réglé dans le terminal hôte.
+        assert_eq!(host(&term), SetCursorStyle::DefaultUserShape);
+        // vim en insertion : barre fixe (DECSCUSR 6).
+        parser.advance(&mut term, b"\x1b[6 q");
+        assert_eq!(host(&term), SetCursorStyle::SteadyBar);
+        // Retour au style par défaut (DECSCUSR 0) : de nouveau celui de l'hôte.
+        parser.advance(&mut term, b"\x1b[0 q");
+        assert_eq!(host(&term), SetCursorStyle::DefaultUserShape);
+    }
+
+    #[test]
+    fn link_info_prefers_osc8_over_plain_url() {
+        let seq = b"\x1b]8;;https://cible.example/reel\x07http://texte.example\x1b]8;;\x07";
+        let term = term_from_bytes(40, 4, seq);
+        let (uri, start, end) = link_info_in_term(&term, 4, 0).expect("lien OSC 8 attendu");
+        assert_eq!(uri, "https://cible.example/reel");
+        assert_eq!(start, Point::new(Line(0), Column(0)));
+        assert_eq!(end, Point::new(Line(0), Column(19)));
+        assert!(link_info_in_term(&term, 20, 0).is_none());
+    }
+
+    #[test]
+    fn link_info_handles_wide_chars_before_url() {
+        let term = term_from_bytes(40, 2, "漢字 https://ok.test".as_bytes());
+        // « 漢 » = cols 0-1, « 字 » = cols 2-3, espace = col 4, URL = cols 5..20.
+        let (uri, start, end) = link_info_in_term(&term, 7, 0).expect("URL après CJK attendue");
+        assert_eq!(uri, "https://ok.test");
+        assert_eq!(start, Point::new(Line(0), Column(5)));
+        assert_eq!(end, Point::new(Line(0), Column(19)));
+    }
+
+    #[test]
+    fn selection_semantic_lines_and_extend_both_directions() {
+        let mut term = term_from_bytes(30, 3, b"un deux trois\r\nquatre");
+        // Double-clic sur « deux » (col 4).
+        term.selection = Some(Selection::new(SelectionType::Semantic, Point::new(Line(0), Column(4)), Side::Left));
+        assert_eq!(term.selection_to_string().as_deref(), Some("deux"));
+
+        // Double-clic sur une cellule vide en fin de ligne : rien à copier.
+        term.selection = Some(Selection::new(SelectionType::Semantic, Point::new(Line(0), Column(25)), Side::Left));
+        assert!(term.selection_to_string().filter(|t| !t.is_empty()).is_none());
+
+        // Triple-clic sur la ligne 0 : ligne entière.
+        term.selection = Some(Selection::new(SelectionType::Lines, Point::new(Line(0), Column(4)), Side::Left));
+        assert_eq!(term.selection_to_string().as_deref(), Some("un deux trois\n"));
+
+        // Maj+clic : étendre vers la droite puis vers la gauche.
+        let mut sel = Selection::new(SelectionType::Simple, Point::new(Line(0), Column(3)), Side::Left);
+        sel.update(Point::new(Line(0), Column(6)), Side::Right);
+        sel.include_all();
+        term.selection = Some(sel);
+        assert_eq!(term.selection_to_string().as_deref(), Some("deux"));
+
+        let sel = term.selection.as_mut().unwrap();
+        sel.update(Point::new(Line(0), Column(0)), Side::Right);
+        sel.include_all();
+        assert_eq!(term.selection_to_string().as_deref(), Some("un d"));
     }
 }

@@ -13,8 +13,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agents::{self, AgentState, EntryKind, LogEntry};
 use crate::app::{
-    filter_branches, filter_entries, Action, Activity, App, Card, Focus, GitTab, HitMap, Modal, PaletteKind, RailHit, Section, Tab,
-    TextInput, TreeRowKind,
+    filter_branches, filter_entries, host_cursor_style, Action, Activity, App, Card, ContextEntry, Focus, GitTab, HitMap, Modal,
+    PaletteKind, RailHit, Section, Tab, TextInput, TreeRowKind,
 };
 use crate::files::{self, PreviewData};
 use crate::git::{Group, RefKind};
@@ -34,7 +34,7 @@ const PALETTE_SIZE: (u16, u16) = (78, 24);
 const MESSAGE_SIZE: (u16, u16) = (76, 14);
 const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
-const HELP_SIZE: (u16, u16) = (94, 40);
+const HELP_SIZE: (u16, u16) = (94, 45);
 const INSTRUCTIONS_SIZE: (u16, u16) = (92, 24);
 
 /// Symbole d'état d'un agent (indicateur animé quand actif, comme les onglets).
@@ -893,6 +893,7 @@ impl App {
     pub fn render(&mut self, f: &mut Frame) {
         let area = f.area();
         self.hit = HitMap::default();
+        self.wanted_cursor_style = host_cursor_style(None);
         let [body, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
         let workspace = match sidebar_layout(body.width, self.sidebar_collapsed, self.sidebar_width) {
             SidebarMode::Expanded(width) => {
@@ -1122,6 +1123,7 @@ impl App {
                 let multiple = panes.len() > 1;
                 let focused_main = self.focus == Focus::Main && matches!(self.modal, Modal::None);
                 let mut cursor = None;
+                let mut cursor_style = None;
                 for (id, rect) in panes {
                     let mut pane_area = rect;
                     if multiple && rect.height > 2 {
@@ -1139,9 +1141,11 @@ impl App {
                     }
                     if let Some(pane) = self.panes.get_mut(&id) {
                         pane.resize(pane_area.width, pane_area.height);
-                        let info = pane.render(pane_area, f.buffer_mut(), focused_main && id == active);
+                        let hover = self.hover_link.and_then(|(pid, s, e)| (pid == id).then_some((s, e)));
+                        let info = pane.render(pane_area, f.buffer_mut(), focused_main && id == active, hover);
                         if info.cursor.is_some() {
                             cursor = info.cursor;
+                            cursor_style = info.cursor_style;
                         }
                         // Terminal fraîchement ouvert : le logo en fond, tant que le texte ne l'atteint pas.
                         if info.fresh {
@@ -1169,6 +1173,7 @@ impl App {
                 if let Some(pos) = cursor {
                     f.set_cursor_position(pos);
                 }
+                self.wanted_cursor_style = host_cursor_style(cursor_style);
             }
         }
     }
@@ -2126,6 +2131,55 @@ impl App {
                 }
                 f.render_widget(Paragraph::new(tlines), targets_area);
             }
+            Modal::ContextMenu { x, y, items, selected, .. } => {
+                let max_label = items
+                    .iter()
+                    .filter_map(|it| match it {
+                        ContextEntry::Item { label, .. } => Some(label.width()),
+                        ContextEntry::Separator => None,
+                    })
+                    .max()
+                    .unwrap_or(10);
+                let w = ((max_label + 4) as u16).min(area.width);
+                let h = ((items.len() + 2) as u16).min(area.height);
+                if w < 3 || h < 3 {
+                    return;
+                }
+                let rx = (*x).min(area.right().saturating_sub(w)).max(area.x);
+                let ry = (*y).min(area.bottom().saturating_sub(h)).max(area.y);
+                let rect = Rect::new(rx, ry, w, h);
+                self.hit.context_menu_rect = Some(rect);
+                f.render_widget(Clear, rect);
+                let b = Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::new().fg(ACCENT));
+                let inner = b.inner(rect);
+                f.render_widget(b, rect);
+                let inner_w = inner.width as usize;
+                let buf = f.buffer_mut();
+                for (i, item) in items.iter().enumerate().take(inner.height as usize) {
+                    let row_y = inner.y + i as u16;
+                    match item {
+                        ContextEntry::Separator => {
+                            buf.set_string(inner.x, row_y, "─".repeat(inner_w), dim());
+                        }
+                        ContextEntry::Item { label, enabled, .. } => {
+                            let row_rect = Rect::new(inner.x, row_y, inner.width, 1);
+                            self.hit.context_menu_items.push((i, row_rect));
+                            let text = fit(&format!(" {label}"), inner_w);
+                            let padded = format!("{text}{}", " ".repeat(inner_w.saturating_sub(text.width())));
+                            let style = if !*enabled {
+                                dim()
+                            } else if i == *selected {
+                                Style::new().add_modifier(Modifier::REVERSED)
+                            } else {
+                                Style::new()
+                            };
+                            buf.set_string(inner.x, row_y, padded, style);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2814,6 +2868,11 @@ fn help_lines() -> Vec<Line<'static>> {
         key(i18n::tr("clic"), i18n::tr("projet, fichier (diff), commit, onglet, panneau, boutons ◫ ⊟ ☰")),
         key(i18n::tr("glisser une bordure"), i18n::tr("redimensionner : barre latérale, graphe, panneaux, aperçu")),
         key(i18n::tr("glisser (terminal)"), i18n::tr("sélectionner et copier · Maj+glisser : sélection native")),
+        key(i18n::tr("Ctrl+clic"), i18n::tr("ouvrir un lien")),
+        key(i18n::tr("double-clic · triple-clic"), i18n::tr("sélectionner un mot · une ligne")),
+        key(i18n::tr("Maj+clic"), i18n::tr("étendre la sélection")),
+        key(i18n::tr("clic droit"), i18n::tr("menu du terminal")),
+        key(i18n::tr("clic milieu"), i18n::tr("coller la sélection")),
     ];
     // Colonne des touches assez large pour la langue active (« Shift » est plus long que
     // « Maj ») ; 26 colonnes au minimum, comme avant.
@@ -3526,5 +3585,37 @@ mod tests {
         assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Expand));
         assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Project(0)));
         assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Project(1)));
+    }
+
+    #[test]
+    fn context_menu_renders_within_bounds_near_screen_edge() {
+        use crate::app::ContextAction;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = crate::app::tests::test_app_with_projects();
+        app.modal = Modal::ContextMenu {
+            pane: 1,
+            x: 78,
+            y: 23,
+            link: Some("https://example.com".into()),
+            items: vec![
+                ContextEntry::Item { label: "Copier", action: ContextAction::Copy, enabled: false },
+                ContextEntry::Item { label: "Coller", action: ContextAction::Paste, enabled: true },
+                ContextEntry::Separator,
+                ContextEntry::Item { label: "Fermer ce terminal", action: ContextAction::ClosePane, enabled: true },
+            ],
+            selected: 1,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        let rect = app.hit.context_menu_rect.expect("boîte du menu attendue");
+        assert!(rect.right() <= 80 && rect.bottom() <= 24);
+        assert_eq!(app.hit.context_menu_items.len(), 3);
+        for (_, r) in &app.hit.context_menu_items {
+            assert!(r.x >= rect.x && r.right() <= rect.right());
+            assert!(r.y >= rect.y && r.bottom() <= rect.bottom());
+        }
     }
 }

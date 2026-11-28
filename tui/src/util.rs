@@ -109,6 +109,67 @@ pub fn copy_to_clipboard(text: &str, holder: &mut Option<arboard::Clipboard>) {
     let _ = out.flush();
 }
 
+/// Lit le texte du presse-papiers du bureau (X11/XWayland).
+pub fn read_clipboard(holder: &mut Option<arboard::Clipboard>) -> Option<String> {
+    if holder.is_none() {
+        *holder = arboard::Clipboard::new().ok();
+    }
+    holder.as_mut()?.get_text().ok()
+}
+
+/// Met du texte dans la sélection primaire Linux (X11/XWayland), sans repli OSC 52.
+pub fn set_primary(text: &str, holder: &mut Option<arboard::Clipboard>) {
+    #[cfg(target_os = "linux")]
+    {
+        use arboard::{LinuxClipboardKind, SetExtLinux};
+        if holder.is_none() {
+            *holder = arboard::Clipboard::new().ok();
+        }
+        if let Some(clipboard) = holder.as_mut() {
+            let _ = clipboard.set().clipboard(LinuxClipboardKind::Primary).text(text.to_owned());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (text, holder);
+}
+
+/// Lit le texte de la sélection primaire Linux (X11/XWayland).
+pub fn read_primary(holder: &mut Option<arboard::Clipboard>) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use arboard::{GetExtLinux, LinuxClipboardKind};
+        if holder.is_none() {
+            *holder = arboard::Clipboard::new().ok();
+        }
+        holder.as_mut()?.get().clipboard(LinuxClipboardKind::Primary).text().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = holder;
+        None
+    }
+}
+
+/// Ouvre un lien avec `xdg-open` sans bloquer l'interface ni laisser de processus zombie.
+pub fn open_uri(uri: &str) -> Result<(), String> {
+    let uri = uri.trim();
+    if uri.is_empty() {
+        return Ok(());
+    }
+    let full = if uri.contains("://") { uri.to_owned() } else { format!("https://{uri}") };
+    let mut child = std::process::Command::new("xdg-open")
+        .arg(&full)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn base64(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
