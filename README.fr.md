@@ -63,6 +63,11 @@ Il existe en deux versions qui ont les mêmes fonctions :
   sélection, le **clic droit** ouvre un menu (copier, coller, tout sélectionner,
   ouvrir ou copier le lien, diviser, fermer) et le **clic milieu** colle la
   dernière sélection — dans les deux versions.
+- Défilement dans l'historique avec **Maj+PgPréc/PgSuiv** et **Maj+Début/Fin** ;
+  quand tu es remonté, un repère cliquable **↑ n lignes** ramène en bas.
+  Recherche dans l'historique avec **Alt+Maj+S** (casse intelligente,
+  **Entrée**/**↑** et **↓** pour parcourir les résultats, **Échap** pour
+  fermer).
 - **Fin des commandes longues** : quand une commande ayant duré au moins 10 s se
   termine hors de vue (autre onglet, autre projet, panneau masqué par un plein
   écran ou fenêtre sans focus), sidetty affiche une coche **✓** sur l'onglet, un
@@ -210,6 +215,7 @@ sidetty agent --name "Relecture" -- <cmd>    # lance un agent suivi (ou sidetty-
 | Plein écran du panneau (bascule) | Alt+Maj+Z |
 | Panneau voisin | Alt+Maj+← ↑ ↓ → |
 | Onglet suivant / précédent | Alt+Maj+N / Alt+Maj+P |
+| Rechercher dans l'historique du terminal | Alt+Maj+S |
 | Projet suivant / précédent | Alt+Maj+PgSuiv / Alt+Maj+PgPréc |
 | Ajouter un projet | Alt+Maj+O |
 | Carré des agents (ou historique) | Alt+Maj+A |

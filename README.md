@@ -62,6 +62,10 @@ It comes in two flavours with the same features:
   selection, **right-click** opens a menu (copy, paste, select all, open or copy
   link, split, close), and **middle-click** pastes the latest selection — in
   both flavours.
+- Scroll the history with **Shift+PgUp/PgDn** and **Shift+Home/End**; when
+  scrolled up, a clickable **↑ n lines** badge jumps back to the bottom. Search
+  the history with **Alt+Shift+S** (smart case, **Enter**/**↑** and **↓** to
+  step through matches, **Esc** to close).
 - **Long-command notifications**: when a command that ran for at least 10 s
   finishes out of view (another tab, another project, hidden behind a zoomed
   pane, or unfocused window), sidetty marks the tab with **✓**, shows a message
@@ -204,6 +208,7 @@ sidetty agent --name "Review" -- <cmd>       # wrap a background agent (or sidet
 | Full-screen pane (toggle) | Alt+Shift+Z |
 | Neighbouring pane | Alt+Shift+← ↑ ↓ → |
 | Next / previous tab | Alt+Shift+N / Alt+Shift+P |
+| Search the terminal history | Alt+Shift+S |
 | Next / previous project | Alt+Shift+PgDn / Alt+Shift+PgUp |
 | Add a project | Alt+Shift+O |
 | Agents panel (or history) | Alt+Shift+A |
