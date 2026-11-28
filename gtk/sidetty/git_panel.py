@@ -312,6 +312,10 @@ class GitPanel(Gtk.Box):
         self._busy = 0
         self._active_tab = "changes"
         self._updating_tabs = False
+        self._git_collapsed = False
+        self._graph_collapsed = False
+        self._layout_mode = None
+        self._graph_split = int(self.window.state.get("graph_split", 230))
 
         self._install_actions()
 
@@ -380,12 +384,27 @@ class GitPanel(Gtk.Box):
         return box
 
     def _build_active(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
+        self._active_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
+        self._git_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
 
         header = Gtk.Box(spacing=2)
         header.add_css_class("section-header")
-        title = Gtk.Label(label=tr("CONTRÔLE DE SOURCE"), xalign=0, hexpand=True)
-        title.add_css_class("section-title")
+        self.toggle_btn = Gtk.Button(hexpand=True)
+        self.toggle_btn.add_css_class("flat")
+        self.toggle_btn.add_css_class("card-header-toggle")
+        toggle_box = Gtk.Box(spacing=4)
+        self.chevron = Gtk.Label(label="▾")
+        self.chevron.add_css_class("card-chevron")
+        self.title_label = Gtk.Label(label=tr("CONTRÔLE DE SOURCE"), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.title_label.add_css_class("section-title")
+        self.collapsed_count = Gtk.Label(valign=Gtk.Align.CENTER, visible=False)
+        self.collapsed_count.add_css_class("count-badge")
+        toggle_box.append(self.chevron)
+        toggle_box.append(self.title_label)
+        toggle_box.append(self.collapsed_count)
+        self.toggle_btn.set_child(toggle_box)
+        self.toggle_btn.connect("clicked", lambda *_: self.window.toggle_card("git"))
+
         self.spinner = Gtk.Spinner()
         refresh = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=tr("Actualiser (Ctrl+Maj+R)"), action_name="git.refresh")
         refresh.add_css_class("flat")
@@ -407,11 +426,12 @@ class GitPanel(Gtk.Box):
         more = Gtk.MenuButton(icon_name="view-more-symbolic", menu_model=menu, tooltip_text=tr("Plus d'actions git"))
         more.add_css_class("flat")
         more.add_css_class("mini-button")
-        for widget in (title, self.spinner, refresh, more):
+        for widget in (self.toggle_btn, self.spinner, refresh, more):
             header.append(widget)
-        box.append(header)
+        self._git_card.append(header)
 
         # Rangée d'onglets : Modifications · Fichiers · Markdown (largeurs égales, toujours visible).
+        self._git_body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
         tab_bar = Gtk.Box(homogeneous=True)
         tab_bar.add_css_class("linked")
         tab_bar.add_css_class("git-tabs")
@@ -431,7 +451,7 @@ class GitPanel(Gtk.Box):
             btn.connect("toggled", self._on_tab_toggled, key)
             tab_bar.append(btn)
             self.tab_buttons[key] = btn
-        box.append(tab_bar)
+        self._git_body.append(tab_bar)
 
         # Contenu de l'onglet Modifications (lecture / pas de dépôt / dépôt).
         self.stack = Gtk.Stack(vexpand=True)
@@ -446,17 +466,98 @@ class GitPanel(Gtk.Box):
         self.tab_stack.add_named(self.stack, "changes")
         self.tab_stack.add_named(self.files_view, "files")
         self.tab_stack.add_named(self.md_view, "markdown")
+        self._git_body.append(self.tab_stack)
+        self._git_card.append(self._git_body)
 
-        # Onglet actif | graphe des commits en bas (reste affiché quel que soit l'onglet).
+        # Carte Git | graphe des commits en bas (panneau redimensionnable si les deux sont dépliés).
         self.graph = GraphView(self.window)
         self.vpaned = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
-        self.vpaned.set_start_child(self.tab_stack)
-        self.vpaned.set_end_child(self.graph)
-        self.vpaned.set_shrink_start_child(False)
-        self.vpaned.set_shrink_end_child(False)
-        self.vpaned.set_position(int(self.window.state.get("graph_split", 230)))
-        box.append(self.vpaned)
-        return box
+        self._flat_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, visible=False)
+        self._flat_sep = Gtk.Separator()
+        self._active_box.append(self.vpaned)
+        self._active_box.append(self._flat_box)
+        self._sync_git_graph_layout()
+        return self._active_box
+
+    # -- repli des cartes Git et Graphe ------------------------------------ #
+
+    def set_cards_collapsed(self, git_collapsed, graph_collapsed):
+        self._git_collapsed = bool(git_collapsed)
+        self._graph_collapsed = bool(graph_collapsed)
+        self._sync_git_graph_layout()
+        self._refresh_header()
+
+    def graph_split_position(self):
+        if self._layout_mode == "paned":
+            pos = self.vpaned.get_position()
+            if pos > 0:
+                self._graph_split = pos
+        return self._graph_split
+
+    def _sync_git_graph_layout(self):
+        want_paned = not self._git_collapsed and not self._graph_collapsed
+        mode = "paned" if want_paned else "flat"
+        if mode != self._layout_mode:
+            if self._layout_mode == "paned":
+                pos = self.vpaned.get_position()
+                if pos > 0:
+                    self._graph_split = pos
+                self.vpaned.set_start_child(None)
+                self.vpaned.set_end_child(None)
+                self.vpaned.set_visible(False)
+            elif self._layout_mode == "flat":
+                for child in (self._git_card, self._flat_sep, self.graph):
+                    if child.get_parent() is self._flat_box:
+                        self._flat_box.remove(child)
+                self._flat_box.set_visible(False)
+
+            self._layout_mode = mode
+            if mode == "paned":
+                self.vpaned.set_start_child(self._git_card)
+                self.vpaned.set_end_child(self.graph)
+                self.vpaned.set_shrink_start_child(False)
+                self.vpaned.set_shrink_end_child(False)
+                self.vpaned.set_position(self._graph_split)
+                self.vpaned.set_visible(True)
+            else:
+                self._flat_box.append(self._git_card)
+                self._flat_box.append(self._flat_sep)
+                self._flat_box.append(self.graph)
+                self._flat_box.set_visible(True)
+
+        self._git_body.set_visible(not self._git_collapsed)
+        self.graph.set_collapsed(self._graph_collapsed)
+        both_collapsed = self._git_collapsed and self._graph_collapsed
+        self._git_card.set_vexpand(not self._git_collapsed)
+        self.graph.set_vexpand(not self._graph_collapsed)
+        self._flat_box.set_vexpand(not both_collapsed)
+        self._active_box.set_vexpand(not both_collapsed)
+        self._sync_root_expand()
+
+    def _sync_root_expand(self):
+        both_collapsed = self._git_collapsed and self._graph_collapsed
+        expand = self.project is None or not both_collapsed
+        self.root_stack.set_vexpand(expand)
+        self.set_vexpand(expand)
+
+    def _refresh_header(self):
+        self.chevron.set_label("▸" if self._git_collapsed else "▾")
+        if not self._git_collapsed:
+            self.title_label.set_label(tr("CONTRÔLE DE SOURCE"))
+            self.collapsed_count.set_visible(False)
+            return
+        project = self.project
+        st = project.status if project else None
+        if project is not None and project.repo.is_repo and st is not None:
+            branch = tr("détachée") if st.detached else safe_text(st.branch)
+            self.title_label.set_label(f"Git · {branch}")
+            total = st.total
+            self.collapsed_count.set_visible(total > 0)
+            if total > 0:
+                self.collapsed_count.set_label(str(total))
+        else:
+            self.title_label.set_label("Git")
+            self.collapsed_count.set_visible(False)
 
     def _build_repo(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True)
@@ -591,11 +692,14 @@ class GitPanel(Gtk.Box):
             self.files_view.set_project(None)
             self.md_view.set_project(None)
             self.graph.set_project(None)
+            self._sync_root_expand()
+            self._refresh_header()
             return
         self.root_stack.set_visible_child_name("active")
         self.files_view.set_project(project)
         self.md_view.set_project(project)
         self.graph.set_project(project)
+        self._sync_root_expand()
         self.update_status()
 
     def update_status(self):
@@ -604,9 +708,11 @@ class GitPanel(Gtk.Box):
             return
         if not project.repo.discovered:
             self.stack.set_visible_child_name("loading")
+            self._refresh_header()
             return
         if not project.repo.is_repo:
             self.stack.set_visible_child_name("norepo")
+            self._refresh_header()
             return
         if self.stack.get_visible_child_name() != "repo":
             self.stack.set_visible_child_name("repo")
@@ -614,6 +720,7 @@ class GitPanel(Gtk.Box):
                 self.graph.set_project(project)
         st = project.status
         if st is None:
+            self._refresh_header()
             return
 
         if st.detached:
@@ -662,6 +769,7 @@ class GitPanel(Gtk.Box):
             self._rebuild_changes(st)
         self.files_view.update_git_status()
         self.graph.reload()
+        self._refresh_header()
 
     def _rebuild_changes(self, st):
         box = self.changes_box
@@ -740,8 +848,16 @@ class GitPanel(Gtk.Box):
 
     def adjust_graph(self, delta):
         """Agrandit (delta > 0) ou réduit le graphe."""
+        if self._layout_mode != "paned":
+            return
+        height = self.vpaned.get_height()
         position = self.vpaned.get_position() - delta
-        self.vpaned.set_position(max(60, min(position, self.vpaned.get_height() - 60)))
+        if height > 120:
+            position = max(60, min(position, height - 60))
+        else:
+            position = max(60, position)
+        self.vpaned.set_position(position)
+        self._graph_split = position
 
     # -- opérations ---------------------------------------------------------- #
 

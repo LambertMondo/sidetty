@@ -114,11 +114,23 @@ class GraphView(Gtk.Box):
         self.lanes = 1
         self._token = None
         self._shas = []
+        self._collapsed = False
 
         header = Gtk.Box(spacing=2)
         header.add_css_class("section-header")
-        title = Gtk.Label(label=tr("GRAPHE"), xalign=0, hexpand=True)
-        title.add_css_class("section-title")
+        self.toggle_btn = Gtk.Button(hexpand=True)
+        self.toggle_btn.add_css_class("flat")
+        self.toggle_btn.add_css_class("card-header-toggle")
+        toggle_box = Gtk.Box(spacing=4)
+        self.chevron = Gtk.Label(label="▾")
+        self.chevron.add_css_class("card-chevron")
+        self.title_label = Gtk.Label(label=tr("GRAPHE"), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.title_label.add_css_class("section-title")
+        toggle_box.append(self.chevron)
+        toggle_box.append(self.title_label)
+        self.toggle_btn.set_child(toggle_box)
+        self.toggle_btn.connect("clicked", lambda *_: window.toggle_card("graph"))
+
         self.all_toggle = Gtk.ToggleButton(icon_name="sidetty-branch-symbolic", tooltip_text=tr("Afficher toutes les branches"))
         self.all_toggle.add_css_class("flat")
         self.all_toggle.add_css_class("mini-button")
@@ -128,7 +140,7 @@ class GraphView(Gtk.Box):
         refresh.add_css_class("flat")
         refresh.add_css_class("mini-button")
         refresh.connect("clicked", lambda *_: self.reload(force=True))
-        header.append(title)
+        header.append(self.toggle_btn)
         header.append(self.all_toggle)
         header.append(refresh)
 
@@ -156,6 +168,12 @@ class GraphView(Gtk.Box):
 
         self.append(header)
         self.append(self.stack)
+
+    def set_collapsed(self, collapsed):
+        self._collapsed = bool(collapsed)
+        self.stack.set_visible(not self._collapsed)
+        self.chevron.set_label("▸" if self._collapsed else "▾")
+        self.title_label.set_label(tr("Graphe") if self._collapsed else tr("GRAPHE"))
 
     @property
     def all_branches(self):

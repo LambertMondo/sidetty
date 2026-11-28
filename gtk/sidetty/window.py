@@ -3,7 +3,7 @@
 import os
 import time
 
-from gi.repository import Adw, Gio, GLib, GObject, Gtk
+from gi.repository import Adw, Gio, GLib, Gtk
 
 from . import agents as agent_mod
 from .agents_panel import AgentsPanel
@@ -16,6 +16,8 @@ from . import themes as theme_store
 from .logo import LogoArea
 from .palette import CommandPalette
 from .projects_panel import ProjectsPanel
+from .sidebar_logic import normalize_collapsed_cards, serialize_collapsed_cards
+from .sidebar_rail import SidebarRail
 from .util import run_async, shorten_home
 
 ZOOM_STEPS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0]
@@ -224,6 +226,11 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.theme_id = "system"
         self._closing = False
         self._agent_stop_requests = {}  # clé d'agent -> instant monotonic du dernier SIGTERM
+        self._sidebar_collapsed = bool(self.state.get("sidebar_collapsed", False))
+        self._expanded_sidebar_width = max(250, int(self.state.get("sidebar_width", 340)))
+        self._collapsed_cards = normalize_collapsed_cards(self.state.get("collapsed_cards", []))
+        self._syncing_sidebar = False
+        self._syncing_paned = False
 
         width, height = self.state.get("window_size", [1300, 820])
         self.set_default_size(width, height)
@@ -255,14 +262,18 @@ class SidettyWindow(Adw.ApplicationWindow):
         else:
             self.main_stack.set_visible_child_name("__welcome__")
             self.git_panel.set_project(None)
+            self.sidebar_rail.refresh()
 
     # -- interface ----------------------------------------------------------- #
 
     def _build_ui(self):
         header = Adw.HeaderBar()
         self.sidebar_button = Gtk.ToggleButton(
-            icon_name="sidebar-show-symbolic", active=True, tooltip_text=tr("Barre latérale (Alt+Maj+B)")
+            icon_name="sidebar-show-symbolic",
+            active=not self._sidebar_collapsed,
+            tooltip_text=tr("Barre latérale (Alt+Maj+B)"),
         )
+        self.sidebar_button.connect("toggled", self._on_sidebar_button_toggled)
         header.pack_start(self.sidebar_button)
         self.title_widget = Adw.WindowTitle(title="Sidetty", subtitle="")
         header.set_title_widget(self.title_widget)
@@ -307,7 +318,6 @@ class SidettyWindow(Adw.ApplicationWindow):
 
         self.sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.sidebar.set_size_request(250, -1)
-        self.sidebar.add_css_class("sidetty-sidebar")
         self.projects_panel = ProjectsPanel(self)
         self.agents_panel = AgentsPanel(self)
         self.git_panel = GitPanel(self)
@@ -318,9 +328,12 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.agents_panel.bind_separator(agents_sep)
         self.sidebar.append(Gtk.Separator())
         self.sidebar.append(self.git_panel)
-        self.sidebar_button.bind_property(
-            "active", self.sidebar, "visible", GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE
-        )
+
+        self.sidebar_rail = SidebarRail(self)
+        self.sidebar_stack = Gtk.Stack(hhomogeneous=False, vhomogeneous=False)
+        self.sidebar_stack.add_css_class("sidetty-sidebar")
+        self.sidebar_stack.add_named(self.sidebar, "full")
+        self.sidebar_stack.add_named(self.sidebar_rail, "rail")
 
         welcome = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER)
         welcome.append(LogoArea(size=84))
@@ -348,12 +361,14 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.workspace_paned.set_shrink_end_child(False)
 
         self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        self.paned.set_start_child(self.sidebar)
+        self.paned.set_start_child(self.sidebar_stack)
         self.paned.set_end_child(self.workspace_paned)
         self.paned.set_resize_start_child(False)
         self.paned.set_shrink_start_child(False)
         self.paned.set_shrink_end_child(False)
-        self.paned.set_position(int(self.state.get("sidebar_width", 340)))
+        self.paned.connect("notify::position", self._on_paned_position)
+        self._apply_sidebar_mode(save=False)
+        self._apply_collapsed_cards()
 
         self.toast_overlay = Adw.ToastOverlay()
         self.toast_overlay.set_child(self.paned)
@@ -371,7 +386,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("close-pane", lambda: self._with_view(lambda v: v.close_current_pane())),
             ("add-project", self.choose_project),
             ("open-folder", self._open_folder),
-            ("toggle-sidebar", lambda: self.sidebar_button.set_active(not self.sidebar_button.get_active())),
+            ("toggle-sidebar", lambda: self.set_sidebar_collapsed(not self._sidebar_collapsed)),
             ("focus-commit", self._focus_commit),
             ("refresh-git", self._refresh_all),
             ("zoom-in", lambda: self._zoom(1)),
@@ -400,8 +415,8 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("close-viewer", self._close_preview),
             ("sidebar-wider", lambda: self._adjust_sidebar(40)),
             ("sidebar-narrower", lambda: self._adjust_sidebar(-40)),
-            ("graph-bigger", lambda: self.git_panel.adjust_graph(60)),
-            ("graph-smaller", lambda: self.git_panel.adjust_graph(-60)),
+            ("graph-bigger", lambda: self._adjust_graph(60)),
+            ("graph-smaller", lambda: self._adjust_graph(-60)),
         ):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", lambda _a, _p, cb=callback: cb())
@@ -420,6 +435,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.projects.append(project)
             self.projects_panel.add(project)
             self.git_ctl.request(project, 50)
+            self.sidebar_rail.refresh()
         if activate:
             self.activate_project(project)
         if save:
@@ -450,6 +466,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.agents_panel.update(project)
         self.git_panel.set_project(project)
         self.preview_panel.set_project(project)
+        self.sidebar_rail.refresh()
         self._update_title()
         self.git_ctl.watch(project)
         self.git_ctl.request(project, 0)
@@ -479,6 +496,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                     self.git_panel.set_project(None)
                     self.preview_panel.set_project(None)
                     self._update_title()
+            self.sidebar_rail.refresh()
             self.save_state()
 
         if running:
@@ -522,12 +540,14 @@ class SidettyWindow(Adw.ApplicationWindow):
         if project is self.active:
             self.git_panel.update_status()
             self._update_title()
+        self.sidebar_rail.refresh()
 
     def on_terminal_activity(self, project, kind):
         if kind == "bell":
             if not self.is_project_visible(project):
                 project.activity = "bell"
                 self.projects_panel.update(project)
+                self.sidebar_rail.refresh()
                 self._notify(project)
         else:
             project.last_output = time.monotonic()
@@ -535,15 +555,20 @@ class SidettyWindow(Adw.ApplicationWindow):
                 if project.activity != "running":
                     project.activity = "running"
                     self.projects_panel.update(project)
+                    self.sidebar_rail.refresh()
         # Un terminal qui écrit, c'est souvent un fichier qui change : on rafraîchit (au plus 1 fois / 2 s).
         self.git_ctl.request(project, 2000, auto=True)
 
     def _tick_activity(self):
         now = time.monotonic()
+        changed = False
         for project in self.projects:
             if project.activity == "running" and now - project.last_output > ACTIVITY_QUIET_SECONDS:
                 project.activity = "done"
                 self.projects_panel.update(project)
+                changed = True
+        if changed:
+            self.sidebar_rail.refresh()
         return True
 
     def _notify(self, project):
@@ -559,6 +584,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             if self.active.activity:
                 self.active.activity = None
                 self.projects_panel.update(self.active)
+                self.sidebar_rail.refresh()
             self.app.withdraw_notification(f"bell-{self.active.path}")
             self.git_ctl.request(self.active, 0)
 
@@ -654,16 +680,28 @@ class SidettyWindow(Adw.ApplicationWindow):
                 view.refresh_agents(items)
         if self.active is not None:
             self.agents_panel.update(self.active)
+        self.sidebar_rail.refresh()
 
     def _focus_agents(self):
         if not self.settings.get("agents", True):
             return
         if self.agents_panel.get_visible() and self.agents_panel.visible_agents:
-            if not self.sidebar_button.get_active():
-                self.sidebar_button.set_active(True)
+            self.set_sidebar_collapsed(False)
+            self.expand_card("agents")
             self.agents_panel.focus_list()
         else:
             self.show_agent_history()
+
+    def expand_and_focus_agents(self):
+        self.set_sidebar_collapsed(False)
+        self.expand_card("agents")
+        if self.agents_panel.get_visible() and self.agents_panel.visible_agents:
+            self.agents_panel.focus_list()
+
+    def expand_and_focus_git(self):
+        self.set_sidebar_collapsed(False)
+        self.expand_card("git")
+        self.git_panel.focus_changes()
 
     def _update_title(self):
         project = self.active
@@ -681,8 +719,8 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.set_title(f"{project.name} — Sidetty")
 
     def _focus_commit(self):
-        if not self.sidebar_button.get_active():
-            self.sidebar_button.set_active(True)
+        self.set_sidebar_collapsed(False)
+        self.expand_card("git")
         self.git_panel.focus_message()
 
     def _focus_direction(self, dx, dy):
@@ -731,8 +769,8 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.git_panel.refresh_active_tab()
 
     def _focus_git_tab(self, tab_name):
-        if not self.sidebar_button.get_active():
-            self.sidebar_button.set_active(True)
+        self.set_sidebar_collapsed(False)
+        self.expand_card("git")
         self.git_panel.set_tab(tab_name, focus=True)
 
     def _open_folder(self):
@@ -788,6 +826,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 project.last_active_agent = None
                 self.projects_panel.update(project)
             self.agents_panel.update(self.active)
+            self.sidebar_rail.refresh()
 
     def show_setup_assistant(self):
         from .setup_window import SetupWindow
@@ -824,15 +863,106 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.git_panel.graph.list.queue_draw()
         self.preview_panel.apply_theme(dark)
 
+    # -- barre latérale : rail fin (partie A) et repli des cartes (partie B) -- #
+
+    def _on_sidebar_button_toggled(self, button):
+        if self._syncing_sidebar:
+            return
+        self.set_sidebar_collapsed(not button.get_active())
+
+    def _on_paned_position(self, *_args):
+        if self._syncing_paned:
+            return
+        pos = self.paned.get_position()
+        if self._sidebar_collapsed:
+            if pos != 44:
+                self._syncing_paned = True
+                self.paned.set_position(44)
+                self._syncing_paned = False
+        elif pos >= 200:
+            self._expanded_sidebar_width = pos
+
+    def _apply_sidebar_mode(self, save=True):
+        self._syncing_sidebar = True
+        self.sidebar_button.set_active(not self._sidebar_collapsed)
+        self._syncing_sidebar = False
+
+        self._syncing_paned = True
+        if self._sidebar_collapsed:
+            self.sidebar_stack.set_visible_child_name("rail")
+            self.sidebar_stack.set_size_request(44, -1)
+            self.paned.set_position(44)
+            self.sidebar_rail.refresh()
+        else:
+            self.sidebar_stack.set_visible_child_name("full")
+            self.sidebar_stack.set_size_request(250, -1)
+            self.paned.set_position(int(self._expanded_sidebar_width))
+        self._syncing_paned = False
+        if save:
+            self.save_state()
+
+    def set_sidebar_collapsed(self, collapsed):
+        collapsed = bool(collapsed)
+        if collapsed == self._sidebar_collapsed:
+            return
+        if collapsed:
+            pos = self.paned.get_position()
+            if pos >= 200:
+                self._expanded_sidebar_width = pos
+        self._sidebar_collapsed = collapsed
+        self._apply_sidebar_mode(save=True)
+        if collapsed:
+            # Le focus clavier ne va jamais dans le rail.
+            view = self.current_view()
+            if view is not None:
+                GLib.idle_add(view.focus_current)
+
+    def _apply_collapsed_cards(self):
+        self.projects_panel.set_collapsed("projects" in self._collapsed_cards)
+        self.agents_panel.set_collapsed("agents" in self._collapsed_cards)
+        self.git_panel.set_cards_collapsed("git" in self._collapsed_cards, "graph" in self._collapsed_cards)
+
+    def toggle_card(self, card, expand_sidebar=False):
+        if expand_sidebar and self._sidebar_collapsed:
+            self.set_sidebar_collapsed(False)
+        if card in self._collapsed_cards:
+            self._collapsed_cards.remove(card)
+        else:
+            self._collapsed_cards.add(card)
+        self._apply_collapsed_cards()
+        self.save_state()
+
+    def expand_card(self, card):
+        if card in self._collapsed_cards:
+            self._collapsed_cards.remove(card)
+            self._apply_collapsed_cards()
+            self.save_state()
+
+    def _open_branches(self):
+        self.set_sidebar_collapsed(False)
+        self.expand_card("git")
+        self.git_panel.open_branches()
+
+    def _open_project_from_palette(self, project):
+        self.set_sidebar_collapsed(False)
+        self.activate_project(project)
+
     def _focus_git_panel(self):
-        if not self.sidebar_button.get_active():
-            self.sidebar_button.set_active(True)
+        self.set_sidebar_collapsed(False)
+        self.expand_card("git")
         self.git_panel.focus_changes()
 
     def _adjust_sidebar(self, delta):
-        if not self.sidebar_button.get_active():
-            self.sidebar_button.set_active(True)
-        self.paned.set_position(max(250, min(self.paned.get_position() + delta, self.get_width() - 300)))
+        self.set_sidebar_collapsed(False)
+        pos = max(250, min(self.paned.get_position() + delta, self.get_width() - 300))
+        self._expanded_sidebar_width = pos
+        self.paned.set_position(pos)
+
+    def _adjust_graph(self, delta):
+        self.set_sidebar_collapsed(False)
+        self.expand_card("git")
+        self.expand_card("graph")
+        self.git_panel.adjust_graph(delta)
 
     # -- palette de commandes ------------------------------------------------- #
 
@@ -855,7 +985,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Projet : précédent"), tr("Alt+Maj+PgPréc"), act("win.prev-project")),
         ]
         for project in self.projects:
-            entries.append((tr("Projet : ouvrir « {name} »", name=project.name), "", lambda p=project: self.activate_project(p)))
+            entries.append((tr("Projet : ouvrir « {name} »", name=project.name), "", lambda p=project: self._open_project_from_palette(p)))
         if self.settings.get("agents", True):
             for agent in self.agents_panel.visible_agents:
                 entries.append((tr("Agents : {name}", name=agent.name), "", lambda a=agent: self.open_agent(a)))
@@ -887,7 +1017,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Git : pull"), "", git("pull")),
             (tr("Git : push"), "", git("push")),
             (tr("Git : fetch"), "", git("fetch")),
-            (tr("Git : branches…"), "", self.git_panel.open_branches),
+            (tr("Git : branches…"), "", self._open_branches),
             (tr("Git : tout indexer"), "", git("stage-all")),
             (tr("Git : tout retirer de l'index"), "", git("unstage-all")),
             (tr("Git : remiser les modifications (stash)"), "", git("stash")),
@@ -899,6 +1029,10 @@ class SidettyWindow(Adw.ApplicationWindow):
                 lambda: self.git_panel.graph.all_toggle.set_active(not self.git_panel.graph.all_branches),
             ),
             (tr("Affichage : barre latérale"), tr("Alt+Maj+B"), act("win.toggle-sidebar")),
+            (tr("Affichage : replier ou déplier la carte {name}", name=tr("Projets")), "", lambda: self.toggle_card("projects", expand_sidebar=True)),
+            (tr("Affichage : replier ou déplier la carte {name}", name=tr("Agents")), "", lambda: self.toggle_card("agents", expand_sidebar=True)),
+            (tr("Affichage : replier ou déplier la carte {name}", name="Git"), "", lambda: self.toggle_card("git", expand_sidebar=True)),
+            (tr("Affichage : replier ou déplier la carte {name}", name=tr("Graphe")), "", lambda: self.toggle_card("graph", expand_sidebar=True)),
             (tr("Affichage : élargir la barre latérale"), "", act("win.sidebar-wider")),
             (tr("Affichage : rétrécir la barre latérale"), "", act("win.sidebar-narrower")),
             (tr("Affichage : agrandir le graphe"), "", act("win.graph-bigger")),
@@ -1149,10 +1283,14 @@ class SidettyWindow(Adw.ApplicationWindow):
                 st.set("window_size", [width, height])
         st.set("maximized", self.is_maximized())
         st.set("terminal_theme", self.theme_id)
-        if self.sidebar.get_visible():
-            st.set("sidebar_width", self.paned.get_position())
-        if self.git_panel.vpaned.get_position() > 0:
-            st.set("graph_split", self.git_panel.vpaned.get_position())
+        st.set("sidebar_collapsed", self._sidebar_collapsed)
+        if not self._sidebar_collapsed and self.paned.get_position() >= 200:
+            self._expanded_sidebar_width = self.paned.get_position()
+        st.set("sidebar_width", int(self._expanded_sidebar_width))
+        st.set("collapsed_cards", serialize_collapsed_cards(self._collapsed_cards))
+        graph_split = self.git_panel.graph_split_position()
+        if graph_split > 0:
+            st.set("graph_split", int(graph_split))
         if self.preview_panel.get_visible():
             total = self.workspace_paned.get_width()
             pos = self.workspace_paned.get_position()

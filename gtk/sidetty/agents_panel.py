@@ -84,14 +84,27 @@ class AgentsPanel(Gtk.Box):
 
         self._rows = []
         self._row_sig = []
+        self._collapsed = False
+        self._active_n = 0
 
         header = Gtk.Box(spacing=4)
         header.add_css_class("section-header")
-        self.title = Gtk.Label(label=tr("AGENTS"), xalign=0, hexpand=True)
+        self.toggle_btn = Gtk.Button(hexpand=True)
+        self.toggle_btn.add_css_class("flat")
+        self.toggle_btn.add_css_class("card-header-toggle")
+        toggle_box = Gtk.Box(spacing=4)
+        self.chevron = Gtk.Label(label="▾")
+        self.chevron.add_css_class("card-chevron")
+        self.title = Gtk.Label(label=tr("AGENTS"), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self.title.add_css_class("section-title")
+        toggle_box.append(self.chevron)
+        toggle_box.append(self.title)
+        self.toggle_btn.set_child(toggle_box)
+        self.toggle_btn.connect("clicked", lambda *_: window.toggle_card("agents"))
+
         self.count = Gtk.Label(valign=Gtk.Align.CENTER, visible=False, margin_end=4)
         self.count.add_css_class("count-badge")
-        header.append(self.title)
+        header.append(self.toggle_btn)
         header.append(self.count)
 
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
@@ -100,15 +113,31 @@ class AgentsPanel(Gtk.Box):
         self.list.add_css_class("agents-list")
         self.list.connect("row-activated", self._on_row_activated)
 
-        scroller = Gtk.ScrolledWindow(
+        self.scroller = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER,
             propagate_natural_height=True,
             max_content_height=165,
         )
-        scroller.set_child(self.list)
+        self.scroller.set_child(self.list)
 
         self.append(header)
-        self.append(scroller)
+        self.append(self.scroller)
+
+    def _refresh_header(self):
+        self.chevron.set_label("▸" if self._collapsed else "▾")
+        if self._collapsed:
+            self.title.set_label(tr("Agents ({n})", n=len(self.visible_agents)))
+            self.count.set_visible(False)
+        else:
+            self.title.set_label(tr("AGENTS"))
+            self.count.set_visible(self._active_n > 0)
+            if self._active_n > 0:
+                self.count.set_label(str(self._active_n))
+
+    def set_collapsed(self, collapsed):
+        self._collapsed = bool(collapsed)
+        self.scroller.set_visible(not self._collapsed)
+        self._refresh_header()
 
     def bind_separator(self, separator):
         self._separator = separator
@@ -137,10 +166,8 @@ class AgentsPanel(Gtk.Box):
             self.set_panel_visible(False)
             return
 
-        active_n = agent_mod.active_count(project.agents)
-        self.count.set_visible(active_n > 0)
-        if active_n > 0:
-            self.count.set_label(str(active_n))
+        self._active_n = agent_mod.active_count(project.agents)
+        self._refresh_header()
 
         sig = [(a.key, a.state, a.name, a.tool) for a in items]
         if sig == self._row_sig and len(self._rows) == len(items):

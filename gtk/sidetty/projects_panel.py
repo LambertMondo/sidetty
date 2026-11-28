@@ -97,16 +97,28 @@ class ProjectsPanel(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.window = window
         self.rows = {}
+        self._collapsed = False
 
         header = Gtk.Box(spacing=4)
         header.add_css_class("section-header")
-        title = Gtk.Label(label=tr("PROJETS"), xalign=0, hexpand=True)
-        title.add_css_class("section-title")
+        self.toggle_btn = Gtk.Button(hexpand=True)
+        self.toggle_btn.add_css_class("flat")
+        self.toggle_btn.add_css_class("card-header-toggle")
+        toggle_box = Gtk.Box(spacing=4)
+        self.chevron = Gtk.Label(label="▾")
+        self.chevron.add_css_class("card-chevron")
+        self.title_label = Gtk.Label(label=tr("PROJETS"), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.title_label.add_css_class("section-title")
+        toggle_box.append(self.chevron)
+        toggle_box.append(self.title_label)
+        self.toggle_btn.set_child(toggle_box)
+        self.toggle_btn.connect("clicked", lambda *_: window.toggle_card("projects"))
+
         add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text=tr("Ajouter un dossier (Ctrl+Maj+O)"))
         add.set_action_name("win.add-project")
         add.add_css_class("flat")
         add.add_css_class("mini-button")
-        header.append(title)
+        header.append(self.toggle_btn)
         header.append(add)
 
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
@@ -114,24 +126,38 @@ class ProjectsPanel(Gtk.Box):
         self.list.add_css_class("project-list")
         self.list.connect("row-activated", lambda _l, row: window.activate_project(row.project))
 
-        scroller = Gtk.ScrolledWindow(
+        self.scroller = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER,
             propagate_natural_height=True,
             max_content_height=230,
         )
-        scroller.set_child(self.list)
+        self.scroller.set_child(self.list)
         self.append(header)
-        self.append(scroller)
+        self.append(self.scroller)
+
+    def _refresh_header(self):
+        self.chevron.set_label("▸" if self._collapsed else "▾")
+        if self._collapsed:
+            self.title_label.set_label(tr("Projets ({n})", n=len(self.rows)))
+        else:
+            self.title_label.set_label(tr("PROJETS"))
+
+    def set_collapsed(self, collapsed):
+        self._collapsed = bool(collapsed)
+        self.scroller.set_visible(not self._collapsed)
+        self._refresh_header()
 
     def add(self, project):
         row = ProjectRow(project, self)
         self.rows[project.path] = row
         self.list.append(row)
+        self._refresh_header()
 
     def remove(self, project):
         row = self.rows.pop(project.path, None)
         if row is not None:
             self.list.remove(row)
+        self._refresh_header()
 
     def update(self, project):
         row = self.rows.get(project.path)
