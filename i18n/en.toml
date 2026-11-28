@@ -644,3 +644,17 @@
 "{h} h {m} min" = "{h} h {m} min"
 "{name} terminé ({duration})" = "{name} finished ({duration})"
 "{name} terminé dans {project} ({duration})" = "{name} finished in {project} ({duration})"
+
+# --- Défilement dans l'historique (repère et aide) ---
+"↑ {n} ligne · Maj+Fin pour revenir" = "↑ {n} line · Shift+End to return"
+"↑ {n} lignes · Maj+Fin pour revenir" = "↑ {n} lines · Shift+End to return"
+"Maj+PgPréc/Suiv · Début/Fin" = "Shift+PgUp/PgDn · Home/End"
+"remonter / redescendre dans l'historique" = "scroll up / down in history"
+
+# --- Recherche dans l'historique ---
+"Terminal : rechercher dans l'historique" = "Terminal: search history"
+"Alt+Maj+S" = "Alt+Shift+S"
+"Rechercher :" = "Search:"
+"Entrée/↑ précédent · ↓ suivant · Échap fermer" = "Enter/↑ previous · ↓ next · Esc close"
+"Aucun résultat" = "No results"
+"rechercher dans l'historique" = "search history"

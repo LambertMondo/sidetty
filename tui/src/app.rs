@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use alacritty_terminal::event::{Event as TermEvent, WindowSize};
+use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Point;
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
@@ -524,6 +525,7 @@ pub enum Modal {
     Palette { filter: TextInput, selected: usize, kind: PaletteKind },
     ContextMenu { pane: PaneId, x: u16, y: u16, link: Option<String>, items: Vec<ContextEntry>, selected: usize },
     Setup(Box<SetupState>),
+    Search { pane: PaneId, input: TextInput, not_found: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -588,6 +590,7 @@ pub enum Action {
     Help,
     OpenPalette,
     Quit,
+    SearchTerminal,
 }
 
 pub struct Entry {
@@ -622,6 +625,7 @@ fn shortcut_action(key: &KeyEvent) -> Option<Action> {
                 'R' => Action::Refresh,
                 'H' => Action::Help,
                 'Q' => Action::Quit,
+                'S' => Action::SearchTerminal,
                 _ => return None,
             })
         }
@@ -631,6 +635,20 @@ fn shortcut_action(key: &KeyEvent) -> Option<Action> {
         KeyCode::Down if shift => Some(Action::Focus(0, 1)),
         KeyCode::PageDown if shift => Some(Action::NextProject),
         KeyCode::PageUp if shift => Some(Action::PrevProject),
+        _ => None,
+    }
+}
+
+/// Touches de défilement dans l'historique d'un terminal (hors écran alternatif).
+fn terminal_scroll_key(key: &KeyEvent, mode: TermMode) -> Option<Scroll> {
+    if mode.contains(TermMode::ALT_SCREEN) || key.modifiers != KeyModifiers::SHIFT {
+        return None;
+    }
+    match key.code {
+        KeyCode::PageUp => Some(Scroll::PageUp),
+        KeyCode::PageDown => Some(Scroll::PageDown),
+        KeyCode::Home => Some(Scroll::Top),
+        KeyCode::End => Some(Scroll::Bottom),
         _ => None,
     }
 }
@@ -710,6 +728,8 @@ pub struct HitMap {
     pub context_menu_items: Vec<(usize, Rect)>,
     pub setup_items: Vec<(usize, Rect)>,
     pub setup_actions: Vec<(SetupAction, Rect)>,
+    pub scroll_badges: Vec<(PaneId, Rect)>,
+    pub search_bar: Option<Rect>,
 }
 
 pub struct App {
@@ -981,6 +1001,9 @@ impl App {
         let Some(index) = self.project_index(path) else { return };
         let ids: Vec<PaneId> = self.pane_project.iter().filter(|(_, p)| p.as_path() == path).map(|(id, _)| *id).collect();
         for id in ids {
+            if matches!(self.modal, Modal::Search { pane, .. } if pane == id) {
+                self.modal = Modal::None;
+            }
             self.pane_project.remove(&id);
             self.panes.remove(&id);
             self.forget_pane_ui(id);
@@ -1210,6 +1233,9 @@ impl App {
             }
         }
         let Some(path) = self.pane_project.remove(&id) else { return };
+        if matches!(self.modal, Modal::Search { pane, .. } if pane == id) {
+            self.modal = Modal::None;
+        }
         self.panes.remove(&id);
         self.forget_pane_ui(id);
         let Some(index) = self.project_index(&path) else { return };
@@ -1281,6 +1307,9 @@ impl App {
                     }
                 }
                 for id in &ids {
+                    if matches!(self.modal, Modal::Search { pane, .. } if pane == *id) {
+                        self.modal = Modal::None;
+                    }
                     self.pane_project.remove(id);
                     self.panes.remove(id);
                     self.forget_pane_ui(*id);
@@ -3066,6 +3095,16 @@ impl App {
             Modal::Message { input, .. } => input.insert_str(text),
             Modal::AddProject { input } => input.insert_str(text.trim()),
             Modal::Branches { filter, .. } => filter.insert_str(text.trim()),
+            Modal::Search { pane, input, not_found } => {
+                let cleaned = text.replace(['\r', '\n'], "");
+                if !cleaned.is_empty() {
+                    input.insert_str(&cleaned);
+                    let id = *pane;
+                    let query = input.text.clone();
+                    let found = self.panes.get_mut(&id).is_some_and(|p| p.search_incremental(&query));
+                    *not_found = !found;
+                }
+            }
             Modal::None => {
                 if self.focus == Focus::Main {
                     if let Some(pane) = self.active_pane().and_then(|id| self.panes.get(&id)) {
@@ -3110,9 +3149,14 @@ impl App {
             Some(Tab::Term { active, .. }) => {
                 let id = *active;
                 if let Some(pane) = self.panes.get(&id) {
+                    let mode = pane.mode();
+                    if let Some(scroll) = terminal_scroll_key(&key, mode) {
+                        pane.scroll_to(scroll);
+                        return;
+                    }
                     if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT {
                         pane.send_input(keys::shift_enter_bytes(pane.foreground_process().is_some()).to_vec());
-                    } else if let Some(bytes) = keys::encode(key, pane.mode()) {
+                    } else if let Some(bytes) = keys::encode(key, mode) {
                         pane.send_input(bytes);
                     }
                 }
@@ -3172,6 +3216,7 @@ impl App {
         v.push(e(i18n::tr("Terminal : égaliser les panneaux"), "", Action::Equalize));
         v.push(e(i18n::tr("Terminal : onglet suivant"), i18n::tr("Alt+Maj+N"), Action::NextTab));
         v.push(e(i18n::tr("Terminal : onglet précédent"), i18n::tr("Alt+Maj+P"), Action::PrevTab));
+        v.push(e(i18n::tr("Terminal : rechercher dans l'historique"), i18n::tr("Alt+Maj+S"), Action::SearchTerminal));
         v.push(e(i18n::tr("Projet : ajouter un dossier…"), i18n::tr("Alt+Maj+O"), Action::AddProject));
         v.push(e(i18n::tr("Projet : suivant"), i18n::tr("Alt+Maj+PgSuiv"), Action::NextProject));
         v.push(e(i18n::tr("Projet : précédent"), i18n::tr("Alt+Maj+PgPréc"), Action::PrevProject));
@@ -3432,6 +3477,30 @@ impl App {
             Action::Help => self.modal = Modal::Help,
             Action::OpenPalette => self.open_palette(PaletteKind::Commands),
             Action::Quit => self.request_quit(),
+            Action::SearchTerminal => self.open_search(),
+        }
+    }
+
+    fn open_search(&mut self) {
+        let Some(id) = self.active_pane() else { return };
+        self.focus = Focus::Main;
+        if matches!(self.modal, Modal::Search { pane, .. } if pane == id) {
+            return;
+        }
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.clear_search();
+        }
+        self.modal = Modal::Search { pane: id, input: TextInput::default(), not_found: false };
+        self.dirty = true;
+    }
+
+    fn close_search(&mut self) {
+        if let Modal::Search { pane, .. } = std::mem::replace(&mut self.modal, Modal::None) {
+            if let Some(p) = self.panes.get_mut(&pane) {
+                p.clear_search();
+            }
+            self.focus = Focus::Main;
+            self.dirty = true;
         }
     }
 
@@ -4064,6 +4133,58 @@ impl App {
                 }
                 self.modal = Modal::Setup(setup);
             }
+            Modal::Search { pane, mut input, mut not_found } => {
+                if matches!(shortcut_action(&key), Some(Action::SearchTerminal)) {
+                    self.modal = Modal::Search { pane, input, not_found };
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        if let Some(p) = self.panes.get_mut(&pane) {
+                            p.clear_search();
+                        }
+                        self.focus = Focus::Main;
+                        return;
+                    }
+                    KeyCode::Enter | KeyCode::Up => {
+                        if !input.text.is_empty() {
+                            let found = self.panes.get_mut(&pane).is_some_and(|p| p.search_step(&input.text, true));
+                            not_found = !found;
+                        }
+                    }
+                    KeyCode::Down => {
+                        if !input.text.is_empty() {
+                            let found = self.panes.get_mut(&pane).is_some_and(|p| p.search_step(&input.text, false));
+                            not_found = !found;
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        if let Some(p) = self.panes.get(&pane) {
+                            p.scroll_to(Scroll::PageUp);
+                        }
+                    }
+                    KeyCode::PageDown => {
+                        if let Some(p) = self.panes.get(&pane) {
+                            p.scroll_to(Scroll::PageDown);
+                        }
+                    }
+                    _ => {
+                        let prev = input.text.clone();
+                        if input.edit(&key) && input.text != prev {
+                            if input.text.is_empty() {
+                                if let Some(p) = self.panes.get_mut(&pane) {
+                                    p.clear_search();
+                                }
+                                not_found = false;
+                            } else {
+                                let found = self.panes.get_mut(&pane).is_some_and(|p| p.search_incremental(&input.text));
+                                not_found = !found;
+                            }
+                        }
+                    }
+                }
+                self.modal = Modal::Search { pane, input, not_found };
+            }
         }
     }
 
@@ -4182,6 +4303,25 @@ impl App {
                         }
                     }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {}
+                    _ => {}
+                }
+                return;
+            }
+            if let Modal::Search { pane, .. } = self.modal {
+                match mouse.kind {
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
+                        if self.pane_rect(pane).is_some_and(|r| inside(&r)) {
+                            if let Some(p) = self.panes.get(&pane) {
+                                p.scroll(if up { 3 } else { -3 });
+                            }
+                        }
+                    }
+                    MouseEventKind::Down(_) => {
+                        if !self.hit.search_bar.is_some_and(|r| inside(&r)) {
+                            self.close_search();
+                        }
+                    }
                     _ => {}
                 }
                 return;
@@ -4455,6 +4595,13 @@ impl App {
                         self.section = section;
                         return;
                     }
+                }
+                if let Some((id, _)) = self.hit.scroll_badges.iter().find(|(_, r)| inside(r)).copied() {
+                    self.set_active_pane(id);
+                    if let Some(pane) = self.panes.get(&id) {
+                        pane.scroll_to(Scroll::Bottom);
+                    }
+                    return;
                 }
                 if let Some((id, rect)) = pane_at {
                     let col = x - rect.x;
@@ -5360,5 +5507,91 @@ pub(crate) mod tests {
             shortcut_action(&key(KeyCode::PageDown, KeyModifiers::ALT | KeyModifiers::SHIFT)),
             Some(Action::NextProject)
         ));
+    }
+
+
+    #[test]
+    fn terminal_scroll_keys_respect_shift_and_alt_screen() {
+        let normal = TermMode::empty();
+        let alt = TermMode::ALT_SCREEN;
+        let ev = |code, mods| KeyEvent::new(code, mods);
+
+        assert!(matches!(terminal_scroll_key(&ev(KeyCode::PageUp, KeyModifiers::SHIFT), normal), Some(Scroll::PageUp)));
+        assert!(matches!(terminal_scroll_key(&ev(KeyCode::PageDown, KeyModifiers::SHIFT), normal), Some(Scroll::PageDown)));
+        assert!(matches!(terminal_scroll_key(&ev(KeyCode::Home, KeyModifiers::SHIFT), normal), Some(Scroll::Top)));
+        assert!(matches!(terminal_scroll_key(&ev(KeyCode::End, KeyModifiers::SHIFT), normal), Some(Scroll::Bottom)));
+
+        // Écran alternatif : la touche repart au programme.
+        assert!(terminal_scroll_key(&ev(KeyCode::PageUp, KeyModifiers::SHIFT), alt).is_none());
+        assert!(terminal_scroll_key(&ev(KeyCode::End, KeyModifiers::SHIFT), alt).is_none());
+
+        // Autres modificateurs : rien ne change.
+        assert!(terminal_scroll_key(&ev(KeyCode::PageUp, KeyModifiers::NONE), normal).is_none());
+        assert!(terminal_scroll_key(&ev(KeyCode::PageUp, KeyModifiers::CONTROL | KeyModifiers::SHIFT), normal).is_none());
+        assert!(terminal_scroll_key(&ev(KeyCode::PageUp, KeyModifiers::ALT | KeyModifiers::SHIFT), normal).is_none());
+
+        // Alt+Maj+PgUp/PgDn restent projet précédent/suivant ; Alt+Maj+S ouvre la recherche.
+        assert!(matches!(shortcut_action(&ev(KeyCode::PageUp, KeyModifiers::ALT | KeyModifiers::SHIFT)), Some(Action::PrevProject)));
+        assert!(matches!(shortcut_action(&ev(KeyCode::PageDown, KeyModifiers::ALT | KeyModifiers::SHIFT)), Some(Action::NextProject)));
+        assert!(matches!(shortcut_action(&ev(KeyCode::Char('S'), KeyModifiers::ALT | KeyModifiers::SHIFT)), Some(Action::SearchTerminal)));
+        assert!(matches!(shortcut_action(&ev(KeyCode::Char('s'), KeyModifiers::ALT | KeyModifiers::SHIFT)), Some(Action::SearchTerminal)));
+    }
+
+    #[test]
+    fn search_modal_lifecycle_palette_and_mouse_close() {
+        let mut app = test_app_with_projects();
+
+        // Entrée présente dans la palette de commandes.
+        let entries = app.palette_entries(PaletteKind::Commands);
+        assert!(entries.iter().any(|e| matches!(e.action, Action::SearchTerminal) && e.keys == i18n::tr("Alt+Maj+S")));
+
+        // Sans onglet terminal actif, Alt+Maj+S ne fait rien.
+        app.run_action(Action::SearchTerminal);
+        assert!(matches!(app.modal, Modal::None));
+
+        // Avec un onglet Doc actif, Alt+Maj+S ne fait rien non plus.
+        app.projects[0].tabs.push(Tab::Doc {
+            key: "doc".into(),
+            title: "Diff".into(),
+            subtitle: String::new(),
+            lines: Vec::new(),
+            scroll: 0,
+            loading: false,
+        });
+        app.run_action(Action::SearchTerminal);
+        assert!(matches!(app.modal, Modal::None));
+
+        // Ouverture sur un onglet terminal (sans PTY : état modal uniquement).
+        app.projects[0].tabs.clear();
+        app.projects[0].tabs.push(Tab::Term { root: Node::Leaf(42), active: 42, zoomed: false, done: false });
+        app.run_action(Action::SearchTerminal);
+        assert!(matches!(app.modal, Modal::Search { pane: 42, .. }));
+
+        // Saisie dans le champ puis Alt+Maj+S : garde le texte sans insérer « S ».
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::ALT | KeyModifiers::SHIFT));
+        if let Modal::Search { ref input, .. } = app.modal {
+            assert_eq!(input.text, "a");
+        } else {
+            panic!("Modal::Search attendue");
+        }
+
+        // Clic dans la barre : reste ouverte ; clic ailleurs : ferme la barre.
+        app.hit.search_bar = Some(Rect::new(10, 20, 40, 1));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 15,
+            row: 20,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.modal, Modal::Search { pane: 42, .. }));
+
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 15,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.modal, Modal::None));
     }
 }

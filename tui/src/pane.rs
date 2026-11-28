@@ -13,10 +13,11 @@ use std::time::{Duration, Instant};
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
-use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::{Cell, Flags, Hyperlink};
+use alacritty_terminal::term::search::{Match, RegexSearch};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{Color as AColor, CursorShape, CursorStyle, NamedColor};
@@ -148,6 +149,8 @@ pub struct RenderInfo {
     pub used_rows: u16,
     /// Shell au repos et bas de l'écran visible : la place libre peut accueillir le logo.
     pub fresh: bool,
+    /// Nombre de lignes remontées dans l'historique (0 en bas).
+    pub display_offset: usize,
 }
 
 pub struct Pane {
@@ -168,6 +171,8 @@ pub struct Pane {
     master_fd: i32,
     pub exited: bool,
     selecting: bool,
+    /// Occurrence courante de la recherche dans l'historique.
+    pub search_match: Option<Match>,
 }
 
 impl Pane {
@@ -230,6 +235,7 @@ impl Pane {
             master_fd,
             exited: false,
             selecting: false,
+            search_match: None,
         })
     }
 
@@ -268,12 +274,46 @@ impl Pane {
             return;
         }
         self.size = size;
+        self.search_match = None;
         self.term.lock().resize(size);
         let _ = self.sender.send(Msg::Resize(window_size(size)));
     }
 
     pub fn scroll(&self, lines: i32) {
         self.term.lock().scroll_display(Scroll::Delta(lines));
+    }
+
+    /// Fait défiler l'historique sans rien envoyer au programme ni effacer la sélection.
+    pub fn scroll_to(&self, scroll: Scroll) {
+        self.term.lock().scroll_display(scroll);
+    }
+
+    // -- recherche dans l'historique ------------------------------------------ //
+
+    /// Recherche incrémentale depuis le bas de la zone visible ; renvoie true si trouvé (ou vide).
+    pub fn search_incremental(&mut self, query: &str) -> bool {
+        if query.is_empty() {
+            self.search_match = None;
+            return true;
+        }
+        let found = search_term_incremental(&mut self.term.lock(), query);
+        self.search_match = found;
+        self.search_match.is_some()
+    }
+
+    /// Occurrence précédente (`previous == true`) ou suivante (`false`) ; renvoie true si trouvé.
+    pub fn search_step(&mut self, query: &str, previous: bool) -> bool {
+        if query.is_empty() {
+            self.search_match = None;
+            return true;
+        }
+        let found = search_term_step(&mut self.term.lock(), query, self.search_match.as_ref(), previous);
+        self.search_match = found;
+        self.search_match.is_some()
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search_match = None;
     }
 
     pub fn shutdown(&self) {
@@ -443,6 +483,9 @@ impl Pane {
         let mut last_row: Option<u16> = None;
         let offset = content.display_offset as i32;
         let selection = content.selection;
+        let search_match = self.search_match.as_ref().filter(|m| {
+            match_in_bounds(m, term.topmost_line(), term.bottommost_line(), term.last_column())
+        });
         let mut symbol = String::with_capacity(4);
         for indexed in content.display_iter {
             let row = indexed.point.line.0 + offset;
@@ -467,8 +510,14 @@ impl Pane {
                 symbol.extend(extra);
             }
             target.set_symbol(&symbol);
-            target.set_fg(map_color(cell.fg));
-            target.set_bg(map_color(cell.bg));
+            let matched = search_match.is_some_and(|m| m.contains(&indexed.point));
+            if matched {
+                target.set_fg(Color::Black);
+                target.set_bg(Color::Yellow);
+            } else {
+                target.set_fg(map_color(cell.fg));
+                target.set_bg(map_color(cell.bg));
+            }
             let mut modifier = Modifier::empty();
             let flags = cell.flags;
             if flags.contains(Flags::BOLD) {
@@ -492,7 +541,7 @@ impl Pane {
                 modifier |= Modifier::CROSSED_OUT;
             }
             let selected = selection.is_some_and(|s| s.contains(indexed.point));
-            if flags.contains(Flags::INVERSE) != selected {
+            if !matched && (flags.contains(Flags::INVERSE) != selected) {
                 modifier |= Modifier::REVERSED;
             }
             target.modifier = modifier;
@@ -510,11 +559,12 @@ impl Pane {
             }
         }
         let used = last_row.unwrap_or(0).max(cursor_row);
-        let at_bottom = content.display_offset == 0;
+        let display_offset = content.display_offset;
+        let at_bottom = display_offset == 0;
         drop(term);
         // « Vide » : le shell est au repos (aucun programme lancé), on voit le bas de l'écran.
         let idle = at_bottom && self.foreground_cached().is_none();
-        RenderInfo { cursor: position, cursor_style, used_rows: used + 1, fresh: idle }
+        RenderInfo { cursor: position, cursor_style, used_rows: used + 1, fresh: idle, display_offset }
     }
 }
 
@@ -679,6 +729,105 @@ fn map_color(color: AColor) -> Color {
     }
 }
 
+/// Échappe les métacaractères regex pour une recherche littérale.
+pub fn escape_regex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Motif regex avec casse intelligente : insensible à la casse sans majuscule.
+pub fn search_pattern(text: &str) -> String {
+    let escaped = escape_regex(text);
+    if text.chars().any(char::is_uppercase) {
+        escaped
+    } else {
+        format!("(?i){escaped}")
+    }
+}
+
+fn match_in_bounds(m: &Match, top: Line, bottom: Line, last_col: Column) -> bool {
+    let (start, end) = (m.start(), m.end());
+    start <= end
+        && start.line >= top
+        && end.line <= bottom
+        && start.column <= last_col
+        && end.column <= last_col
+}
+
+fn visible_bottom_origin<T>(term: &Term<T>) -> Point {
+    let line = Line(term.screen_lines() as i32 - 1 - term.grid().display_offset() as i32);
+    Point::new(line, term.last_column()).grid_clamp(term, Boundary::Grid)
+}
+
+fn visible_top_origin<T>(term: &Term<T>) -> Point {
+    let line = Line(-(term.grid().display_offset() as i32));
+    Point::new(line, Column(0)).grid_clamp(term, Boundary::Grid)
+}
+
+/// La barre de recherche couvre la dernière ligne du panneau : si l'occurrence y tombe, on
+/// redescend d'autant (quand l'historique le permet) pour qu'elle reste visible au-dessus.
+fn keep_above_search_bar<T: EventListener>(term: &mut Term<T>, found: &Match) {
+    let offset = term.grid().display_offset() as i32;
+    let bar_line = term.screen_lines() as i32 - 1 - offset;
+    let overlap = found.end().line.0 - bar_line + 1;
+    if overlap > 0 && offset > 0 {
+        term.scroll_display(Scroll::Delta(-overlap.min(offset)));
+    }
+}
+
+/// Recherche incrémentale : première occurrence en remontant depuis le bas de la zone visible.
+pub fn search_term_incremental<T: EventListener>(term: &mut Term<T>, query: &str) -> Option<Match> {
+    if query.is_empty() {
+        return None;
+    }
+    let mut regex = RegexSearch::new(&search_pattern(query)).ok()?;
+    let origin = visible_bottom_origin(term);
+    let found = term.search_next(&mut regex, origin, Direction::Left, Side::Left, None)?;
+    term.scroll_to_point(*found.start());
+    keep_above_search_bar(term, &found);
+    Some(found)
+}
+
+/// Occurrence précédente (`previous == true`, vers le haut) ou suivante (`false`, vers le bas).
+pub fn search_term_step<T: EventListener>(
+    term: &mut Term<T>,
+    query: &str,
+    current: Option<&Match>,
+    previous: bool,
+) -> Option<Match> {
+    if query.is_empty() {
+        return None;
+    }
+    let mut regex = RegexSearch::new(&search_pattern(query)).ok()?;
+    let valid = current.filter(|m| match_in_bounds(m, term.topmost_line(), term.bottommost_line(), term.last_column()));
+    let (origin, direction) = if previous {
+        let origin = match valid {
+            Some(m) => term.expand_wide(*m.start(), Direction::Left).sub(term, Boundary::None, 1),
+            None => visible_bottom_origin(term),
+        };
+        (origin, Direction::Left)
+    } else {
+        let origin = match valid {
+            Some(m) => term.expand_wide(*m.end(), Direction::Right).add(term, Boundary::None, 1),
+            None => visible_top_origin(term),
+        };
+        (origin, Direction::Right)
+    };
+    let found = term.search_next(&mut regex, origin, direction, Side::Left, None)?;
+    term.scroll_to_point(*found.start());
+    keep_above_search_bar(term, &found);
+    Some(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,5 +972,118 @@ mod tests {
         assert_eq!(format_duration(3599), "59 min 59 s");
         assert_eq!(format_duration(3600), "1 h 0 min");
         assert_eq!(format_duration(3725), "1 h 2 min");
+    }
+
+
+    struct DummyListener;
+    impl EventListener for DummyListener {}
+
+    fn term_with_lines(cols: usize, lines: usize, content: &str) -> Term<DummyListener> {
+        let size = Size { cols, lines };
+        let config = Config { scrolling_history: 200, ..Config::default() };
+        let mut term = Term::new(config, &size, DummyListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, content.as_bytes());
+        term
+    }
+
+    #[test]
+    fn escape_regex_escapes_all_special_chars() {
+        let specials = r"\.+*?()|[]{}^$#&-~";
+        let escaped = escape_regex(specials);
+        assert_eq!(escaped, r"\\\.\+\*\?\(\)\|\[\]\{\}\^\$\#\&\-\~");
+        assert_eq!(escape_regex("bonjour été 123"), "bonjour été 123");
+        assert_eq!(escape_regex("a.b[0]+?"), r"a\.b\[0\]\+\?");
+    }
+
+    #[test]
+    fn search_pattern_smart_case() {
+        assert_eq!(search_pattern("hello"), "(?i)hello");
+        assert_eq!(search_pattern("été"), "(?i)été");
+        assert_eq!(search_pattern("a.b[0]"), r"(?i)a\.b\[0\]");
+        assert_eq!(search_pattern("Hello"), "Hello");
+        assert_eq!(search_pattern("Été"), "Été");
+        assert_eq!(search_pattern("Err(x)"), r"Err\(x\)");
+    }
+
+    #[test]
+    fn search_term_incremental_step_wrap_smart_case_and_scroll() {
+        // 10 lignes dans une fenêtre de 4 lignes → 6 lignes dans l'historique (-6..-1).
+        let text = [
+            "alpha top",
+            "line 1 a.b[0]+?",
+            "line 2 axb0",
+            "ALPHA mid",
+            "line 4",
+            "line 5",
+            "line 6",
+            "Alpha near",
+            "line 8",
+            "alpha bottom",
+        ]
+        .join("\r\n");
+        let mut term = term_with_lines(30, 4, &text);
+        assert_eq!(term.grid().display_offset(), 0);
+
+        // Texte vide : rien trouvé, pas de défilement.
+        assert_eq!(search_term_incremental(&mut term, ""), None);
+        assert_eq!(term.grid().display_offset(), 0);
+
+        // Texte absent : rien trouvé, pas de défilement.
+        assert_eq!(search_term_incremental(&mut term, "introuvable"), None);
+        assert_eq!(term.grid().display_offset(), 0);
+
+        // Caractères spéciaux échappés : trouve la ligne 1 littérale (pas « axb0 ») et fait défiler.
+        let lit = search_term_incremental(&mut term, "a.b[0]+?").expect("motif littéral attendu");
+        assert_eq!(lit.start().line, Line(-5));
+        assert!(term.grid().display_offset() > 0);
+
+        // Retour en bas puis casse intelligente (sans majuscule → trouve alpha / Alpha / ALPHA).
+        term.scroll_display(Scroll::Bottom);
+        let m1 = search_term_incremental(&mut term, "alpha").expect("occurrence bas");
+        assert_eq!(m1.start().line, Line(3)); // « alpha bottom »
+        let m2 = search_term_step(&mut term, "alpha", Some(&m1), true).expect("occurrence 2");
+        assert_eq!(m2.start().line, Line(1)); // « Alpha near »
+        let m3 = search_term_step(&mut term, "alpha", Some(&m2), true).expect("occurrence 3");
+        assert_eq!(m3.start().line, Line(-3)); // « ALPHA mid »
+        assert!(term.grid().display_offset() > 0);
+        let m4 = search_term_step(&mut term, "alpha", Some(&m3), true).expect("occurrence 4");
+        assert_eq!(m4.start().line, Line(-6)); // « alpha top » (tout en haut, colonne 0)
+        assert_eq!(m4.start().column, Column(0));
+
+        // Bouclage vers le haut : après la plus ancienne, repart de la plus récente.
+        let wrapped_up = search_term_step(&mut term, "alpha", Some(&m4), true).expect("boucle haut");
+        assert_eq!(wrapped_up, m1);
+
+        // Descente (suivant) avec bouclage depuis la plus récente vers la plus ancienne.
+        let wrapped_down = search_term_step(&mut term, "alpha", Some(&m1), false).expect("boucle bas");
+        assert_eq!(wrapped_down, m4);
+        let next = search_term_step(&mut term, "alpha", Some(&wrapped_down), false).expect("suivant");
+        assert_eq!(next, m3);
+
+        // Casse sensible dès qu'il y a une majuscule : « Alpha » ne trouve que « Alpha near ».
+        term.scroll_display(Scroll::Bottom);
+        let exact = search_term_incremental(&mut term, "Alpha").expect("casse sensible");
+        assert_eq!(exact.start().line, Line(1));
+        let same = search_term_step(&mut term, "Alpha", Some(&exact), true).expect("unique occurrence");
+        assert_eq!(same, exact);
+
+        // Occurrence trouvée en descendant : jamais sous la barre (dernière ligne du panneau).
+        term.scroll_display(Scroll::Top);
+        let down = search_term_step(&mut term, "line", None, false).expect("première ligne « line »");
+        let mut below = down;
+        for _ in 0..6 {
+            below = search_term_step(&mut term, "line", Some(&below), false).expect("ligne suivante");
+            let offset = term.grid().display_offset() as i32;
+            let bar_line = term.screen_lines() as i32 - 1 - offset;
+            assert!(below.end().line.0 < bar_line || offset == 0, "occurrence sous la barre : {below:?}");
+        }
+
+        // Bornes de sécurité pour un match obsolète.
+        let oob = Point::new(Line(-999), Column(0))..=Point::new(Line(-999), Column(3));
+        assert!(!match_in_bounds(&oob, term.topmost_line(), term.bottommost_line(), term.last_column()));
+        // search_term_step avec un match hors bornes ne panique pas et retombe sur l'origine visible.
+        let fallback = search_term_step(&mut term, "alpha", Some(&oob), true);
+        assert!(fallback.is_some());
     }
 }

@@ -34,7 +34,7 @@ const PALETTE_SIZE: (u16, u16) = (78, 24);
 const MESSAGE_SIZE: (u16, u16) = (76, 14);
 const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
-const HELP_SIZE: (u16, u16) = (94, 45);
+const HELP_SIZE: (u16, u16) = (96, 47);
 const INSTRUCTIONS_SIZE: (u16, u16) = (92, 24);
 
 /// Symbole d'état d'un agent (indicateur animé quand actif, comme les onglets).
@@ -1163,6 +1163,15 @@ impl App {
                                 logo::draw(f.buffer_mut(), pane_area, Tone::Faded, true);
                             }
                         }
+                        // Repère « remonté dans l'historique », aligné à droite sur la première ligne.
+                        if info.display_offset > 0 && pane_area.height > 0 {
+                            if let Some(badge) = scroll_badge_text(info.display_offset, pane_area.width) {
+                                let w = badge.width() as u16;
+                                let x = pane_area.right() - w;
+                                f.buffer_mut().set_string(x, pane_area.y, &badge, Style::new().fg(Color::Black).bg(ACCENT));
+                                self.hit.scroll_badges.push((id, Rect::new(x, pane_area.y, w, 1)));
+                            }
+                        }
                     }
                     self.hit.panes.push((id, pane_area));
                 }
@@ -2186,6 +2195,15 @@ impl App {
                     }
                 }
             }
+            Modal::Search { pane, input, not_found } => {
+                if let Some((_, pane_rect)) = self.hit.panes.iter().find(|(id, _)| *id == *pane).copied() {
+                    if pane_rect.width > 0 && pane_rect.height > 0 {
+                        let bar = Rect::new(pane_rect.x, pane_rect.bottom() - 1, pane_rect.width, 1);
+                        self.hit.search_bar = Some(bar);
+                        render_search_bar(f, bar, input, *not_found);
+                    }
+                }
+            }
         }
     }
 }
@@ -2709,6 +2727,30 @@ fn render_setup_footer(f: &mut Frame, area: Rect, step: Step, hit: &mut HitMap) 
     }
 }
 
+/// Étiquette affichée en haut à droite d'un terminal remonté dans l'historique.
+fn scroll_badge_text(offset: usize, max_width: u16) -> Option<String> {
+    if offset == 0 || max_width == 0 {
+        return None;
+    }
+    let full = format!(
+        " {} ",
+        i18n::tr_n(
+            "↑ {n} ligne · Maj+Fin pour revenir",
+            "↑ {n} lignes · Maj+Fin pour revenir",
+            offset as u64,
+            &[],
+        )
+    );
+    if full.width() <= max_width as usize {
+        return Some(full);
+    }
+    let short = format!(" ↑ {offset} ");
+    if short.width() <= max_width as usize {
+        return Some(short);
+    }
+    None
+}
+
 fn render_input(f: &mut Frame, input: &TextInput, area: Rect, show_cursor: bool) {
     let before = &input.text[..input.cursor];
     let line_index = before.matches('\n').count();
@@ -2744,6 +2786,61 @@ fn render_input(f: &mut Frame, input: &TextInput, area: Rect, show_cursor: bool)
         if x < area.right() && y < area.bottom() {
             f.set_cursor_position(Position::new(x, y));
         }
+    }
+}
+
+/// Barre de recherche dans l'historique, dessinée sur la dernière ligne du panneau.
+fn render_search_bar(f: &mut Frame, bar: Rect, input: &TextInput, not_found: bool) {
+    if bar.width == 0 || bar.height == 0 {
+        return;
+    }
+    f.render_widget(Clear, bar);
+    let bg = Style::new().fg(Color::Reset).bg(Color::Indexed(236));
+    let w = bar.width as usize;
+    f.buffer_mut().set_string(bar.x, bar.y, " ".repeat(w), bg);
+
+    let label_full = format!(" {} ", i18n::tr("Rechercher :"));
+    let label_budget = w.saturating_sub(4);
+    let label = if label_budget == 0 {
+        String::new()
+    } else if label_full.width() <= label_budget {
+        label_full
+    } else {
+        fit(&label_full, label_budget)
+    };
+    let label_w = label.width();
+    if label_w > 0 {
+        f.buffer_mut().set_string(bar.x, bar.y, &label, bg.fg(ACCENT).add_modifier(Modifier::BOLD));
+    }
+
+    let rem = w.saturating_sub(label_w);
+    let (right_full, right_style, min_field, min_right) = if not_found {
+        (
+            format!(" {} ", i18n::tr("Aucun résultat")),
+            bg.fg(Color::Red).add_modifier(Modifier::BOLD),
+            8usize,
+            4usize,
+        )
+    } else {
+        (
+            format!(" {} ", i18n::tr("Entrée/↑ précédent · ↓ suivant · Échap fermer")),
+            bg.fg(Color::Gray),
+            12usize,
+            8usize,
+        )
+    };
+    let right_avail = rem.saturating_sub(min_field);
+    let right = if right_avail >= min_right { fit(&right_full, right_avail) } else { String::new() };
+    let right_w = right.width();
+    if right_w > 0 {
+        let rx = bar.right() - right_w as u16;
+        f.buffer_mut().set_string(rx, bar.y, &right, right_style);
+    }
+
+    let field_w = rem.saturating_sub(right_w);
+    if field_w > 0 {
+        let field = Rect::new(bar.x + label_w as u16, bar.y, field_w as u16, 1);
+        render_input(f, input, field, true);
     }
 }
 
@@ -2843,6 +2940,8 @@ fn help_lines() -> Vec<Line<'static>> {
         key(i18n::tr("Alt+Maj+Z"), i18n::tr("plein écran du panneau (et retour)")),
         key(i18n::tr("Alt+Maj+← ↑ ↓ →"), i18n::tr("aller au panneau voisin")),
         key(i18n::tr("Alt+Maj+N · Alt+Maj+P"), i18n::tr("onglet suivant · précédent")),
+        key(i18n::tr("Maj+PgPréc/Suiv · Début/Fin"), i18n::tr("remonter / redescendre dans l'historique")),
+        key(i18n::tr("Alt+Maj+S"), i18n::tr("rechercher dans l'historique")),
         key(i18n::tr("Alt+Maj+PgSuiv · PgPréc"), i18n::tr("projet suivant · précédent")),
         key(i18n::tr("Alt+Maj+O"), i18n::tr("ajouter un projet (dossier)")),
         key(i18n::tr("Alt+Maj+A"), i18n::tr("carré des agents (ou historique)")),
@@ -3622,6 +3721,50 @@ mod tests {
         for (_, r) in &app.hit.context_menu_items {
             assert!(r.x >= rect.x && r.right() <= rect.right());
             assert!(r.y >= rect.y && r.bottom() <= rect.bottom());
+        }
+    }
+
+
+    #[test]
+    fn scroll_badge_and_search_bar_fit_all_widths_in_both_languages() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        for lang in [i18n::Lang::Fr, i18n::Lang::En] {
+            i18n::with_lang(lang, || {
+                // Repère : absent en bas, complet si assez large, compact si étroit, absent si minuscule.
+                assert_eq!(scroll_badge_text(0, 80), None);
+                let one = scroll_badge_text(1, 80).unwrap();
+                let many = scroll_badge_text(42, 80).unwrap();
+                assert!(one.starts_with(" ↑ 1 ") && one.ends_with(' '));
+                assert!(many.starts_with(" ↑ 42 ") && many.ends_with(' '));
+                assert_ne!(one, many);
+                assert_eq!(scroll_badge_text(42, 10), Some(" ↑ 42 ".into()));
+                assert_eq!(scroll_badge_text(42, 5), None);
+
+                // Barre de recherche : rendue sans débordement de 1 à 120 colonnes.
+                let input = TextInput::new("erreur");
+                for &w in &[1u16, 5, 15, 25, 40, 80, 120] {
+                    for not_found in [false, true] {
+                        let mut term = Terminal::new(TestBackend::new(w, 1)).unwrap();
+                        term.draw(|f| render_search_bar(f, Rect::new(0, 0, w, 1), &input, not_found)).unwrap();
+                        let buf = term.backend().buffer();
+                        for x in 0..w {
+                            assert_eq!(buf[(x, 0)].bg, Color::Indexed(236));
+                        }
+                        if w >= 80 {
+                            let row: String = (0..w).map(|x| buf[(x, 0)].symbol()).collect();
+                            assert!(row.contains(i18n::tr("Rechercher :")));
+                            assert!(row.contains("erreur"));
+                            if not_found {
+                                assert!(row.contains(i18n::tr("Aucun résultat")));
+                            } else {
+                                assert!(row.contains(i18n::tr("Entrée/↑ précédent · ↓ suivant · Échap fermer")));
+                            }
+                        }
+                    }
+                }
+            });
         }
     }
 }
