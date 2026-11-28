@@ -8,6 +8,7 @@ import time
 
 from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango, Vte
 
+from . import session as session_mod
 from .command_watch import CommandWatch
 from .i18n import tr, tr_n
 from .logo import LogoArea
@@ -39,11 +40,12 @@ class Terminal(Vte.Terminal):
         "exited": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
-    def __init__(self, cwd, settings, colors, zoom=1.0, project_path=None):
+    def __init__(self, cwd, settings, colors, zoom=1.0, project_path=None, initial_input=None):
         super().__init__()
         self.start_cwd = cwd
         self.project_path = project_path or cwd
         self.settings = settings
+        self.initial_input = initial_input
         self.child_pid = -1
         self.has_exited = False
         self.title = ""
@@ -141,6 +143,9 @@ class Terminal(Vte.Terminal):
             self.feed(f"\r\n{msg}\r\n".encode())
             return
         self.child_pid = pid
+        if self.initial_input:
+            self.feed_child(self.initial_input.encode("utf-8"))
+            self.initial_input = None
 
     def _on_child_exited(self, _terminal, _status):
         self.has_exited = True
@@ -646,19 +651,67 @@ class TerminalTab(Gtk.Box):
         "title-updated": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "activity": (GObject.SignalFlags.RUN_FIRST, None, ()),
         "attention": (GObject.SignalFlags.RUN_FIRST, None, ()),
+        "layout-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
-    def __init__(self, factory, cwd):
+    def __init__(self, factory, cwd=None, custom_name=None, root_spec=None, project_dir=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
-        self.factory = factory  # callable(cwd) -> Terminal
+        self.factory = factory  # callable(cwd, initial_input=None) -> Terminal
         self.active = None
+        self.custom_name = (custom_name or "").strip() or None
         self.force_close = False
         self.closed = False  # onglet déjà fermé : ignorer la sortie tardive des shells
         self.zoomed = []  # widgets masqués par le plein écran d'un panneau
-        self.append(Pane(self._new_terminal(cwd)))
+        self._rebalance_id = None
+        self._applying_layout = False
+        self._resize_save_timer = None
+        if root_spec is not None:
+            base_dir = project_dir or cwd
 
-    def _new_terminal(self, cwd):
-        terminal = self.factory(cwd)
+            def make_leaf(leaf_cwd, program):
+                resolved = session_mod.resolve_cwd(leaf_cwd, base_dir)
+                cmd = session_mod.initial_command_for_program(program)
+                return Pane(self._new_terminal(resolved, initial_input=cmd))
+
+            def make_split(orientation, ratio, start, end):
+                orient = Gtk.Orientation.HORIZONTAL if orientation == "horizontal" else Gtk.Orientation.VERTICAL
+                paned = self._make_paned(orient, ratio=ratio)
+                paned.set_start_child(start)
+                paned.set_end_child(end)
+                return paned
+
+            built = session_mod.rebuild_tree(root_spec, make_leaf, make_split)
+            if built is not None:
+                self.append(built[0])
+            else:
+                self.append(Pane(self._new_terminal(base_dir)))
+        else:
+            self.append(Pane(self._new_terminal(cwd)))
+
+    @classmethod
+    def from_session(cls, factory, tab_data, project_dir):
+        """Reconstruit un onglet terminal complet (divisions, noms, panneau actif, plein écran)."""
+        tab = cls(
+            factory,
+            cwd=project_dir,
+            custom_name=tab_data.get("name"),
+            root_spec=tab_data.get("root"),
+            project_dir=project_dir,
+        )
+        leaves = tab.terminals()
+        if leaves:
+            active_idx = tab_data.get("active_pane", 0)
+            active_idx = max(0, min(len(leaves) - 1, active_idx))
+            tab.active = leaves[active_idx]
+            if len(leaves) > 1:
+                if tab_data.get("zoomed"):
+                    tab.toggle_zoom()
+                else:
+                    tab.queue_apply_ratios(focus=tab.active)
+        return tab
+
+    def _new_terminal(self, cwd, initial_input=None):
+        terminal = self.factory(cwd, initial_input=initial_input) if initial_input else self.factory(cwd)
         terminal.connect("exited", self._on_exited)
         terminal.connect("title-updated", self._on_title_updated)
         terminal.connect("activity", lambda *_: self.emit("activity"))
@@ -670,6 +723,14 @@ class TerminalTab(Gtk.Box):
         if self.active is None:
             self.active = terminal
         return terminal
+
+    def set_custom_name(self, name):
+        cleaned = (name or "").strip() or None
+        if cleaned != self.custom_name:
+            self.custom_name = cleaned
+            self.emit("title-updated")
+            return True
+        return False
 
     def _set_active(self, terminal):
         if self.active is not terminal:
@@ -701,7 +762,8 @@ class TerminalTab(Gtk.Box):
         if term is None:
             return tr("Terminal")
         symbol = "○" if term.state() == "idle" else "●"
-        title = f"{symbol} {term.label()}"
+        label = self.custom_name or term.label()
+        title = f"{symbol} {label}"
         count = len(self.terminals())
         if count > 1:
             title += f" ⊞{count}"
@@ -752,10 +814,12 @@ class TerminalTab(Gtk.Box):
             return
         if self.active is None or len(self.terminals()) < 2:
             return
+        self.cancel_rebalance()
         widget = self._pane_of(self.active)
         while widget is not None and widget is not self:
             parent = widget.get_parent()
             if isinstance(parent, Gtk.Paned):
+                self._capture_paned_ratio(parent)
                 other = parent.get_end_child() if parent.get_start_child() is widget else parent.get_start_child()
                 if other is not None and other.get_visible():
                     other.set_visible(False)
@@ -764,12 +828,62 @@ class TerminalTab(Gtk.Box):
         self.emit("title-updated")
         GLib.idle_add(self.focus_active)
 
-    def unzoom(self):
+    def unzoom(self, rebalance=True):
         for widget in self.zoomed:
             widget.set_visible(True)
         self.zoomed = []
-        self.queue_rebalance(focus=self.active)
+        if rebalance:
+            self.queue_apply_ratios(focus=self.active)
         self.emit("title-updated")
+
+    def _make_paned(self, orientation, ratio=None):
+        paned = Gtk.Paned(orientation=orientation, wide_handle=False, hexpand=True, vexpand=True)
+        paned.add_css_class("terminal-split")
+        paned.set_resize_start_child(True)
+        paned.set_resize_end_child(True)
+        paned.set_shrink_start_child(False)
+        paned.set_shrink_end_child(False)
+        if ratio is not None:
+            paned._saved_ratio = max(session_mod.MIN_RATIO, min(session_mod.MAX_RATIO, float(ratio)))
+        paned.connect("notify::position", self._on_paned_position)
+        return paned
+
+    def _capture_paned_ratio(self, paned):
+        start, end = paned.get_start_child(), paned.get_end_child()
+        if start is None or end is None or not start.get_visible() or not end.get_visible():
+            return getattr(paned, "_saved_ratio", 0.5)
+        total = paned.get_width() if paned.get_orientation() == Gtk.Orientation.HORIZONTAL else paned.get_height()
+        pos = paned.get_position()
+        if total > 1 and 0 < pos < total:
+            ratio = max(session_mod.MIN_RATIO, min(session_mod.MAX_RATIO, pos / total))
+            paned._saved_ratio = ratio
+            return ratio
+        return getattr(paned, "_saved_ratio", 0.5)
+
+    def _on_paned_position(self, paned, *_args):
+        if self._applying_layout or self._rebalance_id is not None or self.zoomed or self.closed:
+            return
+        start, end = paned.get_start_child(), paned.get_end_child()
+        if start is None or end is None or not start.get_visible() or not end.get_visible():
+            return
+        total = paned.get_width() if paned.get_orientation() == Gtk.Orientation.HORIZONTAL else paned.get_height()
+        pos = paned.get_position()
+        if total <= 1 or pos <= 0 or pos >= total:
+            return
+        ratio = max(session_mod.MIN_RATIO, min(session_mod.MAX_RATIO, pos / total))
+        prev = getattr(paned, "_saved_ratio", None)
+        paned._saved_ratio = ratio
+        if prev is not None and abs(ratio - prev) < 0.005:
+            return
+        if self._resize_save_timer is not None:
+            GLib.source_remove(self._resize_save_timer)
+        self._resize_save_timer = GLib.timeout_add(300, self._emit_delayed_layout_changed)
+
+    def _emit_delayed_layout_changed(self):
+        self._resize_save_timer = None
+        if not self.closed and self.get_root() is not None:
+            self.emit("layout-changed")
+        return False
 
     def split(self, orientation, terminal=None):
         if self.zoomed:
@@ -780,12 +894,7 @@ class TerminalTab(Gtk.Box):
         pane = self._pane_of(terminal)
         new_terminal = self._new_terminal(terminal.current_dir())
         new_pane = Pane(new_terminal)
-        paned = Gtk.Paned(orientation=orientation, wide_handle=False, hexpand=True, vexpand=True)
-        paned.add_css_class("terminal-split")
-        paned.set_resize_start_child(True)
-        paned.set_resize_end_child(True)
-        paned.set_shrink_start_child(False)
-        paned.set_shrink_end_child(False)
+        paned = self._make_paned(orientation)
         # Sans cela, GTK rend le focus à l'ancien terminal quand il est réinséré.
         root = self.get_root()
         if root is not None:
@@ -797,7 +906,12 @@ class TerminalTab(Gtk.Box):
         self.queue_rebalance(focus=new_terminal)
         return new_terminal
 
-    # -- tailles égales ------------------------------------------------------ #
+    # -- tailles égales et proportions mémorisées ---------------------------- #
+
+    def cancel_rebalance(self):
+        if self._rebalance_id is not None:
+            self.remove_tick_callback(self._rebalance_id)
+            self._rebalance_id = None
 
     @staticmethod
     def _units(widget, orientation):
@@ -808,6 +922,16 @@ class TerminalTab(Gtk.Box):
             )
         return 1
 
+    @staticmethod
+    def _min_size(widget, orientation):
+        """Taille minimale (en px) d'un sous-arbre le long de `orientation`."""
+        base = 80 if orientation == Gtk.Orientation.HORIZONTAL else 60
+        if isinstance(widget, Gtk.Paned):
+            a = TerminalTab._min_size(widget.get_start_child(), orientation)
+            b = TerminalTab._min_size(widget.get_end_child(), orientation)
+            return (a + b) if widget.get_orientation() == orientation else max(a, b)
+        return base
+
     def _apply_sizes(self, widget, width, height):
         if not isinstance(widget, Gtk.Paned):
             return
@@ -816,6 +940,7 @@ class TerminalTab(Gtk.Box):
         a, b = self._units(start, orientation), self._units(end, orientation)
         size = width if orientation == Gtk.Orientation.HORIZONTAL else height
         position = round(size * a / (a + b))
+        widget._saved_ratio = a / (a + b)
         widget.set_position(position)
         if orientation == Gtk.Orientation.HORIZONTAL:
             self._apply_sizes(start, position, height)
@@ -830,14 +955,40 @@ class TerminalTab(Gtk.Box):
         width, height = self.get_width(), self.get_height()
         if width <= 1 or height <= 1:
             return False
-        self._apply_sizes(self.get_first_child(), width, height)
+        self._applying_layout = True
+        try:
+            self._apply_sizes(self.get_first_child(), width, height)
+        finally:
+            self._applying_layout = False
         return True
+
+    def _apply_ratios(self, widget, width, height):
+        if not isinstance(widget, Gtk.Paned):
+            return
+        orientation = widget.get_orientation()
+        start, end = widget.get_start_child(), widget.get_end_child()
+        ratio = getattr(widget, "_saved_ratio", 0.5)
+        size = width if orientation == Gtk.Orientation.HORIZONTAL else height
+        min_start = self._min_size(start, orientation)
+        min_end = self._min_size(end, orientation)
+        if size > min_start + min_end:
+            position = max(min_start, min(size - min_end, round(size * ratio)))
+        else:
+            position = round(size * ratio)
+        widget.set_position(position)
+        if orientation == Gtk.Orientation.HORIZONTAL:
+            self._apply_ratios(start, position, height)
+            self._apply_ratios(end, max(0, width - position), height)
+        else:
+            self._apply_ratios(start, width, position)
+            self._apply_ratios(end, width, max(0, height - position))
 
     def queue_rebalance(self, focus=None, passes=6):
         # Un passage par frame : quand un panneau parent change de taille, GTK
         # redistribue proportionnellement la position de ses enfants ; chaque
         # passage fixe donc un niveau de plus, une fois le précédent alloué.
         # Les « tick callbacks » n'arrivent que quand l'onglet est affiché.
+        self.cancel_rebalance()
         remaining = passes
         if focus is not None:
             focus.grab_focus()
@@ -850,9 +1001,40 @@ class TerminalTab(Gtk.Box):
                 focus = None
             if self.rebalance():
                 remaining -= 1
-            return GLib.SOURCE_CONTINUE if remaining > 0 else GLib.SOURCE_REMOVE
+            if remaining > 0:
+                return GLib.SOURCE_CONTINUE
+            self._rebalance_id = None
+            return GLib.SOURCE_REMOVE
 
-        self.add_tick_callback(tick)
+        self._rebalance_id = self.add_tick_callback(tick)
+
+    def queue_apply_ratios(self, focus=None, passes=6):
+        """Applique les proportions mémorisées sur chaque Gtk.Paned une fois l'onglet alloué."""
+        self.cancel_rebalance()
+        remaining = passes
+        if focus is not None:
+            focus.grab_focus()
+
+        def tick(_widget, _clock):
+            nonlocal remaining, focus
+            if focus is not None and focus.get_mapped():
+                if focus is self.active:
+                    focus.grab_focus()
+                focus = None
+            width, height = self.get_width(), self.get_height()
+            if width > 1 and height > 1 and not self.zoomed:
+                self._applying_layout = True
+                try:
+                    self._apply_ratios(self.get_first_child(), width, height)
+                finally:
+                    self._applying_layout = False
+                remaining -= 1
+            if remaining > 0:
+                return GLib.SOURCE_CONTINUE
+            self._rebalance_id = None
+            return GLib.SOURCE_REMOVE
+
+        self._rebalance_id = self.add_tick_callback(tick)
 
     @staticmethod
     def _pane_of(terminal):
@@ -894,6 +1076,7 @@ class TerminalTab(Gtk.Box):
             self.active.grab_focus()
             self.queue_rebalance(focus=self.active)
             self.emit("title-updated")
+            self.emit("layout-changed")
 
     def _on_exited(self, terminal):
         if self._is_attached(terminal):
@@ -902,16 +1085,20 @@ class TerminalTab(Gtk.Box):
             self.close_terminal(terminal)
 
     def terminate_all(self):
+        self.cancel_rebalance()
+        if self._resize_save_timer is not None:
+            GLib.source_remove(self._resize_save_timer)
+            self._resize_save_timer = None
         for terminal in self.terminals():
             terminal.terminate()
 
-    def focus_direction(self, dx, dy):
+    def _neighbour_in_direction(self, dx, dy):
         current = self.active
         if current is None:
-            return False
+            return None
         ok, rect = current.compute_bounds(self)
         if not ok:
-            return False
+            return None
         cx = rect.get_x() + rect.get_width() / 2
         cy = rect.get_y() + rect.get_height() / 2
         best, best_score = None, None
@@ -929,7 +1116,135 @@ class TerminalTab(Gtk.Box):
             score = along + 2 * abs(vx * dy - vy * dx)
             if best_score is None or score < best_score:
                 best, best_score = terminal, score
+        return best
+
+    def focus_direction(self, dx, dy):
+        best = self._neighbour_in_direction(dx, dy)
         if best is not None:
             best.grab_focus()
             return True
         return False
+
+    def swap_direction(self, dx, dy):
+        """Échange le panneau actif avec son voisin dans la direction donnée sans relancer les shells."""
+        neighbour = self._neighbour_in_direction(dx, dy)
+        if neighbour is None:
+            return False
+        pane_a = self._pane_of(self.active)
+        pane_b = self._pane_of(neighbour)
+        if pane_a is None or pane_b is None or pane_a is pane_b:
+            return False
+        pa, pb = pane_a.get_parent(), pane_b.get_parent()
+        if not isinstance(pa, Gtk.Paned) or not isinstance(pb, Gtk.Paned):
+            return False
+        self.cancel_rebalance()
+        root = self.get_root()
+        if root is not None:
+            root.set_focus(None)
+        self._applying_layout = True
+        try:
+            if pa is pb:
+                pos = pa.get_position()
+                a_start = pa.get_start_child() is pane_a
+                pa.set_start_child(None)
+                pa.set_end_child(None)
+                if a_start:
+                    pa.set_start_child(pane_b)
+                    pa.set_end_child(pane_a)
+                else:
+                    pa.set_start_child(pane_a)
+                    pa.set_end_child(pane_b)
+                pa.set_position(pos)
+            else:
+                pos_a, pos_b = pa.get_position(), pb.get_position()
+                a_start = pa.get_start_child() is pane_a
+                b_start = pb.get_start_child() is pane_b
+                if a_start:
+                    pa.set_start_child(None)
+                else:
+                    pa.set_end_child(None)
+                if b_start:
+                    pb.set_start_child(None)
+                else:
+                    pb.set_end_child(None)
+                if a_start:
+                    pa.set_start_child(pane_b)
+                else:
+                    pa.set_end_child(pane_b)
+                if b_start:
+                    pb.set_start_child(pane_a)
+                else:
+                    pb.set_end_child(pane_a)
+                pa.set_position(pos_a)
+                pb.set_position(pos_b)
+        finally:
+            self._applying_layout = False
+        GLib.idle_add(self.focus_active)
+        self.emit("title-updated")
+        return True
+
+    def resize_active(self, orientation, grow):
+        """Redimensionne le panneau actif de 10 % dans la division la plus proche selon `orientation`."""
+        if self.active is None:
+            return False
+        self.cancel_rebalance()
+        child = self._pane_of(self.active)
+        while child is not None and child is not self:
+            parent = child.get_parent()
+            if isinstance(parent, Gtk.Paned) and parent.get_orientation() == orientation:
+                is_start = parent.get_start_child() is child
+                total = parent.get_width() if orientation == Gtk.Orientation.HORIZONTAL else parent.get_height()
+                min_start = self._min_size(parent.get_start_child(), orientation)
+                min_end = self._min_size(parent.get_end_child(), orientation)
+                new_pos = session_mod.compute_resize_position(
+                    parent.get_position(), total, is_start, grow, min_start, min_end
+                )
+                if new_pos is None:
+                    return False
+                self._applying_layout = True
+                try:
+                    parent.set_position(new_pos)
+                    if total > 1:
+                        parent._saved_ratio = max(session_mod.MIN_RATIO, min(session_mod.MAX_RATIO, new_pos / total))
+                finally:
+                    self._applying_layout = False
+                return True
+            child = parent
+        return False
+
+    def snapshot(self):
+        """Capture sérialisable de cet onglet (nom, arbre, proportions, dossiers, programmes)."""
+
+        def capture(widget):
+            if isinstance(widget, Pane):
+                return {
+                    "kind": "pane",
+                    "cwd": widget.terminal.current_dir(),
+                    "program": widget.terminal.foreground_process(),
+                }
+            if isinstance(widget, Gtk.Paned):
+                start = capture(widget.get_start_child())
+                end = capture(widget.get_end_child())
+                if start is None or end is None:
+                    return start or end
+                orientation = "horizontal" if widget.get_orientation() == Gtk.Orientation.HORIZONTAL else "vertical"
+                return {
+                    "kind": "split",
+                    "orientation": orientation,
+                    "ratio": round(self._capture_paned_ratio(widget), 4),
+                    "start": start,
+                    "end": end,
+                }
+            return None
+
+        root = capture(self.get_first_child())
+        if root is None:
+            return None
+        leaves = self.terminals()
+        active_pane = leaves.index(self.active) if self.active in leaves else 0
+        return {
+            "name": self.custom_name,
+            "active_pane": active_pane,
+            "zoomed": bool(self.zoomed) and len(leaves) > 1,
+            "root": root,
+        }

@@ -664,6 +664,8 @@
 # --- Onglets et panneaux (renommage, déplacement, redimensionnement) ---
 "Terminal : renommer l'onglet…" = "Terminal: rename tab…"
 "Renommer l'onglet" = "Rename tab"
+"Renommer" = "Rename"
+"Nom automatique" = "Automatic name"
 "Entrée : valider · Échap : annuler · vide : nom automatique" = "Enter: confirm · Esc: cancel · empty: automatic name"
 "Seuls les onglets de terminal se renomment" = "Only terminal tabs can be renamed"
 "Terminal : déplacer l'onglet à gauche" = "Terminal: move tab left"

@@ -5,6 +5,7 @@ import time
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
+from . import session as session_mod
 from .agent_view import AgentView
 from .diff_view import DiffView
 from .i18n import tr
@@ -37,16 +38,24 @@ class ProjectView(Gtk.Box):
         self.tab_view.connect("close-page", self._on_close_page)
         self.tab_view.connect("notify::selected-page", self._on_selected_page)
         self.tab_view.connect("notify::n-pages", self._on_n_pages)
+        self.tab_view.connect("page-reordered", lambda *_: self.window.save_state())
         self.tab_view.connect("create-window", lambda *_: None)
 
         self.tab_bar = Adw.TabBar(view=self.tab_view, autohide=False)
+        tab_click = Gtk.GestureClick(button=1)
+        tab_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        tab_click.connect("pressed", self._on_tab_bar_pressed)
+        self.tab_bar.add_controller(tab_click)
         new_button = Gtk.Button(icon_name="tab-new-symbolic", tooltip_text=tr("Nouveau terminal (Ctrl+Maj+T)"))
         new_button.add_css_class("flat")
         new_button.connect("clicked", lambda *_: self.new_tab())
         self.tab_bar.set_end_action_widget(new_button)
 
+        self.pane_mode_banner = Adw.Banner(revealed=False)
+
         tabs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         tabs.append(self.tab_bar)
+        tabs.append(self.pane_mode_banner)
         tabs.append(self.tab_view)
 
         empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER)
@@ -73,28 +82,154 @@ class ProjectView(Gtk.Box):
 
     # -- terminaux --------------------------------------------------------- #
 
-    def _make_terminal(self, cwd):
+    def _make_terminal(self, cwd, initial_input=None):
         return Terminal(
             cwd,
             self.window.settings,
             self.window.terminal_colors(),
             zoom=self.window.zoom,
             project_path=self.project.path,
+            initial_input=initial_input,
         )
 
-    def new_tab(self, cwd=None):
-        tab = TerminalTab(self._make_terminal, cwd or self.project.path)
+    def _attach_tab(self, tab, select=True):
         page = self.tab_view.append(tab)
         page.set_icon(Gio.ThemedIcon.new("utilities-terminal-symbolic"))
         page.set_title(tab.title())
         tab.connect("title-updated", lambda t: self._update_page_title(page, t))
         tab.connect("activity", lambda *_: self.window.on_terminal_activity(self.project, "output"))
         tab.connect("attention", lambda *_: self._on_attention(page))
+        tab.connect("layout-changed", self._on_tab_layout_changed)
         # Le dernier shell de l'onglet s'est terminé : on ferme l'onglet, sauf s'il l'est déjà.
         tab.connect("empty", lambda t: None if t.closed else self.tab_view.close_page(page))
+        if select:
+            self.tab_view.set_selected_page(page)
+            GLib.idle_add(tab.focus_active)
+        return page
+
+    def new_tab(self, cwd=None, save=True):
+        tab = TerminalTab(self._make_terminal, cwd or self.project.path)
+        self._attach_tab(tab, select=True)
+        if save:
+            self.window.save_state()
+        return tab
+
+    def show_pane_mode_banner(self, title):
+        self.pane_mode_banner.set_title(title)
+        self.pane_mode_banner.set_revealed(True)
+
+    def hide_pane_mode_banner(self):
+        self.pane_mode_banner.set_revealed(False)
+
+    def _on_tab_layout_changed(self, tab):
+        mode = self.window._pane_mode
+        if mode is not None and mode["tab"] is tab and len(tab.terminals()) < 2:
+            self.window._exit_pane_mode()
+        self.window.save_state()
+
+    def _on_tab_bar_pressed(self, gesture, n_press, x, y):
+        if n_press != 2:
+            return
+        picked = self.tab_bar.pick(x, y, Gtk.PickFlags.DEFAULT)
+        widget = picked
+        in_tab = False
+        while widget is not None and widget is not self.tab_bar:
+            if isinstance(widget, Gtk.Button):
+                return
+            if widget.get_css_name() == "tab":
+                in_tab = True
+            widget = widget.get_parent()
+        if not in_tab:
+            return
+        tab = self.current_tab()
+        if tab is not None:
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            self.rename_tab(tab)
+
+    def rename_current_tab(self):
+        tab = self.current_tab()
+        if tab is None:
+            self.window.toast(tr("Seuls les onglets de terminal se renomment"))
+            return
+        self.rename_tab(tab)
+
+    def rename_tab(self, tab):
+        dialog = Adw.AlertDialog(heading=tr("Renommer l'onglet"))
+        entry = Gtk.Entry(text=tab.custom_name or "", placeholder_text=tr("Nom automatique"))
+        dialog.set_extra_child(entry)
+        dialog.add_response("cancel", tr("Annuler"))
+        dialog.add_response("rename", tr("Renommer"))
+        dialog.set_response_appearance("rename", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("rename")
+        dialog.set_close_response("cancel")
+
+        submitted = [False]
+
+        def apply_name():
+            if submitted[0]:
+                return
+            submitted[0] = True
+            if tab.set_custom_name(entry.get_text()):
+                self.window.save_state()
+
+        def on_activate(_entry):
+            apply_name()
+            dialog.close()
+
+        def on_response(_dialog, response):
+            if response == "rename":
+                apply_name()
+            GLib.idle_add(self.focus_current)
+
+        entry.connect("activate", on_activate)
+        dialog.connect("response", on_response)
+        dialog.present(self.window)
+        GLib.idle_add(lambda: (entry.grab_focus(), False)[1])
+
+    def move_current_tab(self, delta):
+        page = self.tab_view.get_selected_page()
+        if page is None:
+            return
+        moved = self.tab_view.reorder_backward(page) if delta < 0 else self.tab_view.reorder_forward(page)
+        if moved:
+            self.window.save_state()
+
+    def snapshot_session(self):
+        """Capture les onglets terminaux ouverts (ordre, noms, divisions, dossiers, programmes)."""
+        selected = self.tab_view.get_selected_page()
+        tabs = []
+        active_term = 0
+        for i in range(self.tab_view.get_n_pages()):
+            page = self.tab_view.get_nth_page(i)
+            child = page.get_child()
+            if isinstance(child, TerminalTab) and not child.closed:
+                snap = child.snapshot()
+                if snap is None:
+                    continue
+                if page is selected:
+                    active_term = len(tabs)
+                tabs.append(snap)
+        if tabs:
+            active_term = min(active_term, len(tabs) - 1)
+        return {"tabs": tabs, "active_tab": active_term}
+
+    def restore_session(self, raw_session):
+        """Restaure les onglets terminaux depuis une session sauvegardée ; renvoie True si réussi."""
+        data = session_mod.normalize_session(raw_session)
+        if data is None:
+            return False
+        base_dir = self.project_dir()
+        pages = []
+        for tab_data in data["tabs"]:
+            tab = TerminalTab.from_session(self._make_terminal, tab_data, base_dir)
+            pages.append((self._attach_tab(tab, select=False), tab))
+        if not pages:
+            return False
+        active_idx = max(0, min(len(pages) - 1, data["active_tab"]))
+        page, tab = pages[active_idx]
         self.tab_view.set_selected_page(page)
         GLib.idle_add(tab.focus_active)
-        return tab
+        return True
 
     def _is_terminal_visible(self, page, tab, term):
         return (
@@ -177,6 +312,7 @@ class ProjectView(Gtk.Box):
             self.new_tab()
             return
         tab.split(orientation)
+        self.window.save_state()
 
     def toggle_zoom(self):
         tab = self.current_tab()
@@ -184,13 +320,15 @@ class ProjectView(Gtk.Box):
             tab.toggle_zoom()
             if not tab.zoomed and self.window.active is self.project:
                 self.clear_selected_done()
+            self.window.save_state()
 
     def equalize(self):
         tab = self.current_tab()
         if tab is not None:
             if tab.zoomed:
-                tab.unzoom()
+                tab.unzoom(rebalance=False)
             tab.queue_rebalance(focus=tab.active)
+            self.window.save_state()
 
     def open_search(self):
         tab = self.current_tab()
@@ -285,8 +423,10 @@ class ProjectView(Gtk.Box):
     # -- signaux ----------------------------------------------------------- #
 
     def _on_close_page(self, view, page):
+        self.window._exit_pane_mode()
         child = page.get_child()
-        if isinstance(child, TerminalTab) and not child.force_close:
+        was_term = isinstance(child, TerminalTab)
+        if was_term and not child.force_close:
             running = child.running_processes()
             if running:
                 names = ", ".join(sorted(set(running)))
@@ -296,6 +436,7 @@ class ProjectView(Gtk.Box):
                     child.closed = True
                     child.terminate_all()
                     view.close_page_finish(page, True)
+                    self.window.save_state()
 
                 self.window.confirm(
                     tr("Fermer cet onglet ?"),
@@ -307,7 +448,7 @@ class ProjectView(Gtk.Box):
                 return True
             child.closed = True
             child.terminate_all()
-        elif isinstance(child, TerminalTab):
+        elif was_term:
             child.closed = True
             child.terminate_all()
         elif isinstance(child, DiffView):
@@ -316,9 +457,12 @@ class ProjectView(Gtk.Box):
             child.stop()
             self.special_pages.pop(getattr(child, "page_key", None), None)
         view.close_page_finish(page, True)
+        if was_term:
+            self.window.save_state()
         return True
 
     def _on_selected_page(self, *_args):
+        self.window._exit_pane_mode()
         page = self.tab_view.get_selected_page()
         if page is None:
             return

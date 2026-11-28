@@ -3,7 +3,7 @@
 import os
 import time
 
-from gi.repository import Adw, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from . import agents as agent_mod
 from .agents_panel import AgentsPanel
@@ -232,6 +232,8 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._collapsed_cards = normalize_collapsed_cards(self.state.get("collapsed_cards", []))
         self._syncing_sidebar = False
         self._syncing_paned = False
+        self._pane_mode = None
+        self._restored_projects = set()
 
         width, height = self.state.get("window_size", [1300, 820])
         self.set_default_size(width, height)
@@ -419,6 +421,11 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("graph-bigger", lambda: self._adjust_graph(60)),
             ("graph-smaller", lambda: self._adjust_graph(-60)),
             ("search-terminal", lambda: self._with_view(lambda v: v.open_search())),
+            ("rename-tab", lambda: self._with_view(lambda v: v.rename_current_tab())),
+            ("move-tab-left", lambda: self._with_view(lambda v: v.move_current_tab(-1))),
+            ("move-tab-right", lambda: self._with_view(lambda v: v.move_current_tab(1))),
+            ("move-pane-mode", lambda: self._enter_pane_mode("move")),
+            ("resize-pane-mode", lambda: self._enter_pane_mode("resize")),
         ):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", lambda _a, _p, cb=callback: cb())
@@ -448,6 +455,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         if self.active is project:
             self.projects_panel.select(project)
             return
+        self._exit_pane_mode()
         if self.active is not None and self.active.path in self.views:
             self.views[self.active.path].set_active(False)
         previous = self.active
@@ -457,7 +465,15 @@ class SidettyWindow(Adw.ApplicationWindow):
             view = ProjectView(self, project)
             self.views[project.path] = view
             self.main_stack.add_named(view, project.path)
-            view.new_tab(view.project_dir())
+            restored = False
+            if project.path not in self._restored_projects:
+                self._restored_projects.add(project.path)
+                if self.settings.get("restore_session", True):
+                    sessions = self.state.get("sessions")
+                    if isinstance(sessions, dict):
+                        restored = view.restore_session(sessions.get(project.path))
+            if not restored:
+                view.new_tab(view.project_dir(), save=False)
         view.set_active(True)
         self.main_stack.set_visible_child(view)
         project.activity = None
@@ -483,10 +499,15 @@ class SidettyWindow(Adw.ApplicationWindow):
         running = view.running_processes() if view else []
 
         def do_remove():
+            self._exit_pane_mode()
             if view is not None:
                 view.terminate_all()
                 self.main_stack.remove(view)
                 del self.views[project.path]
+            self._restored_projects.discard(project.path)
+            sessions = self.state.get("sessions")
+            if isinstance(sessions, dict):
+                sessions.pop(project.path, None)
             index = self.projects.index(project)
             self.projects.remove(project)
             self.projects_panel.remove(project)
@@ -761,6 +782,108 @@ class SidettyWindow(Adw.ApplicationWindow):
         if not moved and dx > 0 and self.preview_panel.get_visible():
             self.preview_panel.focus_view()
 
+    # -- mode clavier de déplacement / redimensionnement de panneau (partie C) #
+
+    def _enter_pane_mode(self, kind):
+        self._exit_pane_mode()
+        view = self.current_view()
+        tab = view.current_tab() if view is not None else None
+        if tab is None or tab.active is None or len(tab.terminals()) < 2:
+            self.toast(tr("Il faut au moins deux panneaux"))
+            return
+        if tab.zoomed:
+            tab.unzoom(rebalance=False)
+        tab.cancel_rebalance()
+        pane = tab._pane_of(tab.active)
+        if pane is not None:
+            pane.add_css_class("terminal-pane-mode")
+        hint = (
+            tr("Flèches : déplacer le panneau · Entrée/Échap : terminer")
+            if kind == "move"
+            else tr("Flèches : redimensionner le panneau · Entrée/Échap : terminer")
+        )
+        view.show_pane_mode_banner(hint)
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_pane_mode_key)
+        self.add_controller(keys)
+
+        click = Gtk.GestureClick(button=0)
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self._on_pane_mode_click)
+        self.add_controller(click)
+
+        self._pane_mode = {
+            "kind": kind,
+            "view": view,
+            "tab": tab,
+            "pane": pane,
+            "changed": False,
+            "keys": keys,
+            "click": click,
+        }
+        GLib.idle_add(tab.focus_active)
+
+    def _exit_pane_mode(self):
+        mode = self._pane_mode
+        if mode is None:
+            return
+        self._pane_mode = None
+        self.remove_controller(mode["keys"])
+        self.remove_controller(mode["click"])
+        pane = mode.get("pane")
+        if pane is not None:
+            pane.remove_css_class("terminal-pane-mode")
+        mode["view"].hide_pane_mode_banner()
+        if mode["kind"] == "resize" and mode["changed"]:
+            self.save_state()
+        GLib.idle_add(mode["tab"].focus_active)
+
+    def _on_pane_mode_key(self, _controller, keyval, _keycode, _state):
+        mode = self._pane_mode
+        if mode is None:
+            return False
+        if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_Escape):
+            self._exit_pane_mode()
+            return True
+        tab = mode["tab"]
+        if len(tab.terminals()) < 2:
+            self._exit_pane_mode()
+            return True
+        kind = mode["kind"]
+        H, V = Gtk.Orientation.HORIZONTAL, Gtk.Orientation.VERTICAL
+        if keyval in (Gdk.KEY_Left, Gdk.KEY_KP_Left):
+            if kind == "move":
+                if tab.swap_direction(-1, 0):
+                    self.save_state()
+            elif tab.resize_active(H, False):
+                mode["changed"] = True
+        elif keyval in (Gdk.KEY_Right, Gdk.KEY_KP_Right):
+            if kind == "move":
+                if tab.swap_direction(1, 0):
+                    self.save_state()
+            elif tab.resize_active(H, True):
+                mode["changed"] = True
+        elif keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up):
+            if kind == "move":
+                if tab.swap_direction(0, -1):
+                    self.save_state()
+            elif tab.resize_active(V, False):
+                mode["changed"] = True
+        elif keyval in (Gdk.KEY_Down, Gdk.KEY_KP_Down):
+            if kind == "move":
+                if tab.swap_direction(0, 1):
+                    self.save_state()
+            elif tab.resize_active(V, True):
+                mode["changed"] = True
+        return True
+
+    def _on_pane_mode_click(self, gesture, _n_press, _x, _y):
+        if self._pane_mode is not None:
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            self._exit_pane_mode()
+
     def open_preview(self, rel_path):
         self.preview_panel.open_file(rel_path)
 
@@ -1006,6 +1129,11 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Terminal : onglet suivant"), tr("Alt+Maj+N"), act("win.next-tab")),
             (tr("Terminal : onglet précédent"), tr("Alt+Maj+P"), act("win.prev-tab")),
             (tr("Terminal : rechercher dans l'historique"), tr("Alt+Maj+S"), act("win.search-terminal")),
+            (tr("Terminal : renommer l'onglet…"), "", act("win.rename-tab")),
+            (tr("Terminal : déplacer l'onglet à gauche"), "", act("win.move-tab-left")),
+            (tr("Terminal : déplacer l'onglet à droite"), "", act("win.move-tab-right")),
+            (tr("Terminal : déplacer le panneau (flèches)"), "", act("win.move-pane-mode")),
+            (tr("Terminal : redimensionner le panneau (flèches)"), "", act("win.resize-pane-mode")),
             (tr("Projet : ajouter un dossier…"), tr("Alt+Maj+O"), act("win.add-project")),
             (tr("Projet : suivant"), tr("Alt+Maj+PgSuiv"), act("win.next-project")),
             (tr("Projet : précédent"), tr("Alt+Maj+PgPréc"), act("win.prev-project")),
@@ -1326,11 +1454,24 @@ class SidettyWindow(Adw.ApplicationWindow):
                 self._viewer_width = max(240, total - pos)
         if self._viewer_width:
             st.set("viewer_width", int(self._viewer_width))
+        raw_sessions = st.get("sessions")
+        sessions = dict(raw_sessions) if isinstance(raw_sessions, dict) else {}
+        for project in self.projects:
+            view = self.views.get(project.path)
+            if view is None:
+                continue
+            snap = view.snapshot_session()
+            if snap["tabs"]:
+                sessions[project.path] = snap
+            else:
+                sessions.pop(project.path, None)
+        st.set("sessions", sessions)
         st.save()
 
     def _on_close_request(self, *_args):
         if self._closing:
             return False
+        self._exit_pane_mode()
         running = []
         for project in self.projects:
             view = self.views.get(project.path)
@@ -1342,6 +1483,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             return False
 
         def accept():
+            self.save_state()
             self._shutdown()
             self._closing = True
             self.close()

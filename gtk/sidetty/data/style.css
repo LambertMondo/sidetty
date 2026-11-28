@@ -365,4 +365,9 @@ button.flat.scroll-badge:hover {
 
 .terminal-search-hint {
   font-size: 0.82em;
+
+/* Panneau actif en mode déplacement ou redimensionnement au clavier */
+.terminal-pane-mode {
+  border: 2px solid @accent_bg_color;
+  border: 2px solid var(--accent-bg-color);
 }
