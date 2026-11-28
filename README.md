@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
-    <img src="docs/logo-light.png" alt="sidetty" width="420">
-  </picture>
+  <img src="docs/logo-banner.png" alt="sidetty" width="547">
 </p>
 
 <p align="center"><b>The terminal in the middle. Git on the side.</b></p>
