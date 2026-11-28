@@ -80,11 +80,14 @@ Il existe en deux versions qui ont les mêmes fonctions :
 - Un clic sur un agent le montre au travail comme dans une discussion, dans un
   onglet `◆ <nom>` : sa consigne (repliée, **e** pour la déplier), ses
   réflexions, chaque appel d'outil sur une ligne avec les listes de tâches et
-  des résultats écourtés, et ses réponses rendues en Markdown. Le format du
-  journal est reconnu tout seul (sous-agents Claude Code, `claude -p` et `agy` en
-  mode stream-json, texte brut). **Alt+Maj+A** va au carré des agents (ou ouvre
-  l'historique du projet), et la palette permet de copier ou d'ajouter les
-  instructions pour les IA.
+  des résultats écourtés (**c** pour le mode compact qui masque les résultats
+  d'outils, **n** / **N** pour sauter entre consignes, réponses et erreurs), et
+  ses réponses rendues en Markdown. Un agent générique en cours peut être arrêté
+  depuis l'onglet (**x** ou bouton d'arrêt) ou la palette (avec confirmation).
+  Le format du journal est reconnu tout seul (sous-agents Claude Code,
+  `claude -p` et `agy` en mode stream-json, texte brut). **Alt+Maj+A** va au
+  carré des agents (ou ouvre l'historique du projet), et la palette permet de
+  copier ou d'ajouter les instructions pour les IA.
 - Spécification complète : [docs/agents.fr.md](docs/agents.fr.md).
 
 **Git** (le panneau « contrôle de source »)

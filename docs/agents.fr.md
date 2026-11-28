@@ -79,6 +79,16 @@ Principes :
     chasse fixe en GTK).
   - Les longues lignes reviennent à la ligne en conservant leur retrait ; une ligne vide sépare les
     entrées `prompt`, `thinking`, `text` et `end` de ce qui précède.
+- **Navigation et actions dans l'onglet** :
+  - **`e`** (bouton bascule en GTK) : déplie ou replie les consignes longues.
+  - **`c`** (bouton bascule dans la barre d'outils en GTK) : **mode compact** (par onglet, non
+    mémorisé). Masque les entrées `result` tout en conservant le reste (consigne, réflexions,
+    réponses, appels d'outils et entrées `error`). Ajoute « · compact » à l'en-tête de l'onglet et
+    conserve la position sur l'entrée en haut de la zone.
+  - **`n` / `N`** : saute au **repère** suivant / précédent (`prompt`, `text`, `error`) et le place
+    en haut de la zone. Remonter coupe le suivi automatique du bas ; atteindre le bas le rétablit.
+  - **`x`** (bouton `process-stop-symbolic` en GTK, affiché uniquement si l'agent est arrêtable) :
+    demande l'arrêt de l'agent (§2.5).
 - **Détection automatique et décodeurs** :
   - **Sous-agents Claude Code** (source A, `.jsonl`) : premier message `user` → `prompt` (les
     suivants → `text`) ; blocs `thinking` (contenu affiché), `text`, `tool_use` (`Bash` → commande,
@@ -111,6 +121,28 @@ Dans la liste « Projets », un projet **non actif** qui a des agents actifs aff
 
 Entrée de palette « Agents : historique du projet » : les 20 derniers agents du projet (tous
 états), pour rouvrir un journal même quand le carré est caché.
+
+### 2.5 Arrêter un agent
+
+Un agent peut être arrêté depuis sidetty (touche **`x`** dans son onglet, bouton d'arrêt en GTK, ou
+entrée de palette « Agents : arrêter « … » » pour chaque agent arrêtable du projet actif)
+**uniquement** lorsque toutes ces conditions sont réunies :
+
+- source **générique** (les sous-agents Claude Code n'exposent pas de PID exploitable) ;
+- état `running` ;
+- `pid` et `pid_start` présents dans `agent.json`, avec `2 <= pid <= 2^31 - 1` et différent du PID
+  de sidetty ;
+- le processus existe encore et son champ 22 (`starttime`) dans `/proc/<pid>/stat` vaut toujours
+  `pid_start` (vérifié juste avant l'envoi du signal pour écarter toute réutilisation de PID).
+
+Le signal est toujours envoyé à ce PID précis, jamais à un groupe de processus, et toujours après
+confirmation :
+
+1. Première demande : confirmation puis envoi de **`SIGTERM`**. Le lanceur `agent` relaie la fin du
+   processus et passe la fiche à l'état `cancelled` (« ■ Arrêté par l'utilisateur »).
+2. Nouvelle demande avant **5 s** : simple message indiquant que l'arrêt est déjà demandé.
+3. Nouvelle demande après **5 s** ou plus si l'agent tourne encore : confirmation pour forcer l'arrêt
+   par **`SIGKILL`**.
 
 ## 3. Source A — sous-agents de Claude Code (lecture seule, aucune coopération)
 

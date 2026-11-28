@@ -78,6 +78,15 @@ Principles:
     characters (monospace in GTK).
   - Long lines wrap while preserving indentation; a blank line precedes `prompt`, `thinking`,
     `text`, and `end` entries (except at the top).
+- **Tab navigation and actions**:
+  - **`e`** (toolbar toggle button in GTK): expands or collapses long prompts.
+  - **`c`** (toolbar toggle button in GTK): **compact mode** (per tab, not persisted). Hides
+    `result` entries while keeping everything else (prompt, thinking, responses, tool calls, and
+    `error` entries). Appends `· compact` to the tab header and anchors the top visible entry.
+  - **`n` / `N`**: jumps to the next / previous **landmark** (`prompt`, `text`, `error`) and places
+    it at the top of the viewport. Jumping upward pauses auto-follow; reaching the bottom resumes it.
+  - **`x`** (`process-stop-symbolic` button in GTK, shown only when the agent is stoppable):
+    requests stopping the agent (§2.5).
 - **Automatic detection and decoders**:
   - **Claude Code sub-agents** (source A, `.jsonl`): first `user` text message → `prompt`
     (subsequent ones → `text`); `thinking` blocks (content displayed), `text`, `tool_use` (`Bash` →
@@ -109,6 +118,28 @@ In the "Projects" list, an **inactive** project that has active agents displays 
 
 Command-palette entry **"Agents: project history"**: the last 20 agents for the active project
 (all states), letting you reopen a log even when the panel is hidden.
+
+### 2.5 Stopping an agent
+
+An agent can be stopped from sidetty (key **`x`** in its tab, stop button in GTK, or command-palette
+entry **"Agents: stop \"…\""** for each stoppable agent of the active project) **only** when all of
+the following hold:
+
+- **generic** source (Claude Code sub-agents do not expose a usable PID);
+- state is `running`;
+- both `pid` and `pid_start` are present in `agent.json`, with `2 <= pid <= 2^31 - 1` and different
+  from sidetty's own PID;
+- the process still exists and field 22 (`starttime`) of `/proc/<pid>/stat` still matches
+  `pid_start` (checked right before sending the signal to guard against PID reuse).
+
+The signal is always sent to that single PID, never to a process group, and always after
+confirmation:
+
+1. First request: confirmation then **`SIGTERM`**. The `agent` launcher observes the terminated
+   command and records `cancelled` ("■ Stopped by user").
+2. Repeat request within **5 s**: toast indicating that a stop was already requested.
+3. Repeat request after **5 s** or more while still alive: confirmation to force-stop with
+   **`SIGKILL`**.
 
 ## 3. Source A — Claude Code sub-agents (read-only, zero cooperation)
 

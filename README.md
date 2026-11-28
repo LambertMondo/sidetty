@@ -79,8 +79,11 @@ It comes in two flavours with the same features:
   file-based protocol.
 - Click an agent to watch it work like a conversation in a `◆ <name>` tab: its
   prompt (collapsed, **e** to expand), its thinking, each tool call on one line
-  with task lists and trimmed results, and its answers rendered as Markdown. The
-  log format is detected automatically (Claude Code sub-agents, `claude -p` and
+  with task lists and trimmed results (**c** toggles compact mode to hide tool
+  results, **n** / **N** jump between prompts, responses and errors), and its
+  answers rendered as Markdown. A running generic agent can be stopped from its
+  tab (**x** or stop button) or the command palette (with confirmation). The log
+  format is detected automatically (Claude Code sub-agents, `claude -p` and
   `agy` in stream-json mode, plain text). Use **Alt+Shift+A** to jump to the
   panel (or open the project's agent history when idle), and the command palette
   to copy or install the AI instructions snippet.
