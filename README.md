@@ -230,11 +230,13 @@ sidetty runs on **Linux**. The guides cover Ubuntu/Debian, Fedora and Arch:
 
 - **Terminal flavour**: [docs/build-tui.md](docs/build-tui.md). Download the
   binary from the [releases](https://github.com/LambertMondo/sidetty/releases), or
-  build it with Rust 1.85+:
+  build it with Rust 1.85+ (and `git` + a C linker `cc`):
 
   ```sh
-  cd sidetty/tui && cargo build --release
+  git clone https://github.com/LambertMondo/sidetty.git
+  cd sidetty/tui && cargo build --release --locked
   install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
+  sidetty-tui --version
   ```
 
 ## Usage

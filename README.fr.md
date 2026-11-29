@@ -250,11 +250,13 @@ sidetty fonctionne sous **Linux**. Les guides couvrent Ubuntu/Debian, Fedora et 
 
 - **Version terminal** : [docs/build-tui.fr.md](docs/build-tui.fr.md). Télécharge le
   binaire dans les [releases](https://github.com/LambertMondo/sidetty/releases), ou
-  compile-le avec Rust 1.85+ :
+  compile-le avec Rust 1.85+ (plus `git` et un éditeur de liens C `cc`) :
 
   ```sh
-  cd sidetty/tui && cargo build --release
+  git clone https://github.com/LambertMondo/sidetty.git
+  cd sidetty/tui && cargo build --release --locked
   install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
+  sidetty-tui --version
   ```
 
 ## Utilisation
