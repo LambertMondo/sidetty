@@ -1,7 +1,8 @@
 <div align="center">
-  <img src="docs/logo-dark.png" alt="sidetty logo" width="80" height="80">
+<img width="547" height="162" alt="Capture d’écran du 2026-11-28 00-53-44" src="https://github.com/user-attachments/assets/23e8427b-d240-4aaa-8a00-f484ce483987" />
+
   <h1>sidetty</h1>
-  <p>The terminal in the middle. Git on the side — a lightweight Linux workspace for coding agents and shell-first workflows.</p>
+  <p>The terminal in the middle. Git on the side - a lightweight Linux workspace for coding agents and shell-first workflows.</p>
 
   <!-- Badges -->
   <a href="https://github.com/LambertMondo/sidetty/actions/workflows/ci.yml"><img src="https://github.com/LambertMondo/sidetty/actions/workflows/ci.yml/badge.svg" alt="Build Status"></a>
@@ -14,7 +15,7 @@
 <br />
 
 <!-- Visual Demo: both flavours side by side -->
-| **sidetty** (Desktop app — GTK 4) | **sidetty-tui** (100% terminal — Rust) |
+| **sidetty** (Desktop app — GTK 4) | **sidetty-tui** (100% terminal - Rust) |
 | :---: | :---: |
 | ![sidetty desktop app](docs/screenshots/gui-dark.png) | ![sidetty-tui inside a terminal](docs/screenshots/tui-overview.png) |
 
@@ -60,7 +61,7 @@
 
 ### Installation
 
-**Terminal flavour (`sidetty-tui`)** — download from [Releases](https://github.com/LambertMondo/sidetty/releases) or build from source ([full guide](docs/build-tui.md) · [français](docs/build-tui.fr.md)):
+**Terminal flavour (`sidetty-tui`)** - download from [Releases](https://github.com/LambertMondo/sidetty/releases) or build from source ([full guide](docs/build-tui.md) · [français](docs/build-tui.fr.md)):
 ```sh
 # If your distro's rustc is older than 1.85 (e.g. Ubuntu 24.04 ships 1.75):
 # curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
@@ -72,7 +73,7 @@ install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
 sidetty-tui --version
 ```
 
-**Desktop app (`sidetty`)** — Ubuntu 24.04+ / Debian 13+ ([Fedora & Arch guide](docs/build-gtk.md) · [français](docs/build-gtk.fr.md)):
+**Desktop app (`sidetty`)** - Ubuntu 24.04+ / Debian 13+ ([Fedora & Arch guide](docs/build-gtk.md) · [français](docs/build-gtk.fr.md)):
 ```sh
 sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91
 git clone https://github.com/LambertMondo/sidetty.git
@@ -183,7 +184,7 @@ restore_session = true         # both flavours
 
 ## Contributing
 
-Contributions are welcome — including macOS/Windows ports for the TUI, new translations, and distro packaging. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a Pull Request.
+Contributions are welcome - including macOS/Windows ports for the TUI, new translations, and distro packaging. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a Pull Request.
 
 <details>
 <summary><strong>Repository layout</strong></summary>
