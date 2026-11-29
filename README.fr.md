@@ -1,7 +1,8 @@
 <div align="center">
-  <img src="docs/logo-dark.png" alt="Logo sidetty" width="80" height="80">
+  <img width="547" height="162" alt="Capture d’écran du 2026-11-28 00-53-44" src="https://github.com/user-attachments/assets/4e8c0241-da02-4aa2-8d93-1f63e1717074" />
+
   <h1>sidetty</h1>
-  <p>Le terminal au milieu. Git sur le côté — un espace de travail léger sous Linux pour les agents de code et les outils en ligne de commande.</p>
+  <p>Le terminal au milieu. Git sur le côté - un espace de travail léger sous Linux pour les agents de code et les outils en ligne de commande.</p>
 
   <!-- Badges -->
   <a href="https://github.com/LambertMondo/sidetty/actions/workflows/ci.yml"><img src="https://github.com/LambertMondo/sidetty/actions/workflows/ci.yml/badge.svg" alt="Statut du build"></a>
@@ -14,7 +15,7 @@
 <br />
 
 <!-- Aperçu visuel : les deux versions côte à côte -->
-| **sidetty** (application de bureau — GTK 4) | **sidetty-tui** (100 % terminal — Rust) |
+| **sidetty** (application de bureau - GTK 4) | **sidetty-tui** (100 % terminal - Rust) |
 | :---: | :---: |
 | ![sidetty, application de bureau](docs/screenshots/gui-dark.png) | ![sidetty-tui dans un terminal](docs/screenshots/tui-overview.png) |
 
@@ -60,7 +61,7 @@
 
 ### Installation
 
-**Version terminal (`sidetty-tui`)** — télécharge un binaire depuis les [Releases](https://github.com/LambertMondo/sidetty/releases) ou compile depuis les sources ([guide complet](docs/build-tui.fr.md) · [english](docs/build-tui.md)) :
+**Version terminal (`sidetty-tui`)** - télécharge un binaire depuis les [Releases](https://github.com/LambertMondo/sidetty/releases) ou compile depuis les sources ([guide complet](docs/build-tui.fr.md) · [english](docs/build-tui.md)) :
 ```sh
 # Si le rustc de ta distribution est antérieur à 1.85 (Ubuntu 24.04 fournit 1.75) :
 # curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
@@ -72,7 +73,7 @@ install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
 sidetty-tui --version
 ```
 
-**Application de bureau (`sidetty`)** — Ubuntu 24.04+ / Debian 13+ ([guide Fedora & Arch](docs/build-gtk.fr.md) · [english](docs/build-gtk.md)) :
+**Application de bureau (`sidetty`)** - Ubuntu 24.04+ / Debian 13+ ([guide Fedora & Arch](docs/build-gtk.fr.md) · [english](docs/build-gtk.md)) :
 ```sh
 sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91
 git clone https://github.com/LambertMondo/sidetty.git
@@ -179,11 +180,11 @@ restore_session = true         # les deux versions
 - **Agents et protocole :** spécification complète du lanceur et du protocole fichiers dans [docs/agents.fr.md](docs/agents.fr.md) ([english](docs/agents.md)).
 - **Limites de l'aperçu :** Markdown CommonMark/GFM en lecture seule (tables, cases à cocher, texte barré, métadonnées YAML) ; les fichiers de plus de 2 Mio et les binaires ne sont pas affichés.
 - **Terminaux hôtes :** certains terminaux gardent `Maj+PgPréc/PgSuiv` pour eux (utilise la molette ou la recherche `Alt+Maj+S`) ; `Maj+Entrée` dans les panneaux TUI demande le protocole clavier de kitty (sinon `Alt+Entrée`).
-- **Identifiants Git :** push et pull utilisent ton agent SSH ou ton gestionnaire d'identifiants git existant — sidetty ne demande jamais de mot de passe.
+- **Identifiants Git :** push et pull utilisent ton agent SSH ou ton gestionnaire d'identifiants git existant - sidetty ne demande jamais de mot de passe.
 
 ## Contribuer
 
-Les contributions sont les bienvenues — notamment les portages macOS/Windows de la version terminal, de nouvelles traductions et des paquets de distribution. Consulte [CONTRIBUTING.md](CONTRIBUTING.md#contribuer-à-sidetty) avant d'ouvrir une Pull Request.
+Les contributions sont les bienvenues - notamment les portages macOS/Windows de la version terminal, de nouvelles traductions et des paquets de distribution. Consulte [CONTRIBUTING.md](CONTRIBUTING.md#contribuer-à-sidetty) avant d'ouvrir une Pull Request.
 
 <details>
 <summary><strong>Organisation du dépôt</strong></summary>
