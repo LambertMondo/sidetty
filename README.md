@@ -14,6 +14,8 @@
 
 <br />
 
+<p align="center"><img src="docs/screenshots/demo.gif" alt="sidetty-tui in action: splits, live Git, Claude-drafted commit, Markdown preview, agents, palette and themes" width="960"></p>
+
 <!-- Visual Demo: both flavours side by side -->
 | **sidetty** (Desktop app — GTK 4) | **sidetty-tui** (100% terminal - Rust) |
 | :---: | :---: |
@@ -43,12 +45,14 @@
 | **Platform** | Linux | Linux |
 
 <details>
-<summary><strong>Screenshots:</strong> diffs, command palette, and shared themes</summary>
+<summary><strong>Screenshots:</strong> diffs, agents, Markdown preview, command palette, and shared themes</summary>
 
 | | |
 | :---: | :---: |
 | ![Diff and light theme (desktop)](docs/screenshots/gui-light-diff.png)<br>*Diff & light theme (desktop)* | ![Command palette (desktop)](docs/screenshots/gui-palette.png)<br>*Command palette (desktop)* |
 | ![Diff in the terminal flavour](docs/screenshots/tui-diff.png)<br>*Diff in the terminal flavour* | ![Catppuccin theme in TUI](docs/screenshots/tui-theme.png)<br>*Catppuccin Mocha theme (TUI)* |
+| ![Agent discussion and its report in the preview column (TUI)](docs/screenshots/tui-agents.png)<br>*Agent discussion & live Markdown preview (TUI)* | ![Agent discussion (desktop)](docs/screenshots/gui-agents.png)<br>*Agent discussion (desktop)* |
+| ![Markdown tab and preview column (TUI)](docs/screenshots/tui-markdown.png)<br>*Markdown tab & preview column (TUI)* | ![Command palette (TUI)](docs/screenshots/tui-palette.png)<br>*Command palette (TUI)* |
 
 </details>
 

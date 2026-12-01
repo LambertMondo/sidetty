@@ -14,6 +14,8 @@
 
 <br />
 
+<p align="center"><img src="docs/screenshots/demo.gif" alt="sidetty-tui en action : splits, Git en direct, commit rédigé par Claude, aperçu Markdown, agents, palette et thèmes" width="960"></p>
+
 <!-- Aperçu visuel : les deux versions côte à côte -->
 | **sidetty** (application de bureau - GTK 4) | **sidetty-tui** (100 % terminal - Rust) |
 | :---: | :---: |
@@ -43,12 +45,14 @@
 | **Plateforme** | Linux | Linux |
 
 <details>
-<summary><strong>Captures d'écran :</strong> diffs, palette de commandes et thèmes partagés</summary>
+<summary><strong>Captures d'écran :</strong> diffs, agents, aperçu Markdown, palette de commandes et thèmes partagés</summary>
 
 | | |
 | :---: | :---: |
 | ![Diff et thème clair (bureau)](docs/screenshots/gui-light-diff.png)<br>*Diff et thème clair (bureau)* | ![Palette de commandes (bureau)](docs/screenshots/gui-palette.png)<br>*Palette de commandes (bureau)* |
 | ![Diff dans la version terminal](docs/screenshots/tui-diff.png)<br>*Diff dans la version terminal* | ![Thème Catppuccin dans la version terminal](docs/screenshots/tui-theme.png)<br>*Thème Catppuccin Mocha (terminal)* |
+| ![Discussion d'un agent et son rapport dans la colonne d'aperçu (terminal)](docs/screenshots/tui-agents.png)<br>*Discussion d'agent et aperçu Markdown en direct (terminal)* | ![Discussion d'un agent (bureau)](docs/screenshots/gui-agents.png)<br>*Discussion d'agent (bureau)* |
+| ![Onglet Markdown et colonne d'aperçu (terminal)](docs/screenshots/tui-markdown.png)<br>*Onglet Markdown et colonne d'aperçu (terminal)* | ![Palette de commandes (terminal)](docs/screenshots/tui-palette.png)<br>*Palette de commandes (terminal)* |
 
 </details>
 
