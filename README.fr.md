@@ -14,7 +14,7 @@
 
 <br />
 
-<p align="center"><img src="docs/screenshots/demo.gif" alt="sidetty-tui en action : splits, Git en direct, commit rédigé par Claude, aperçu Markdown, agents, palette et thèmes" width="960"></p>
+<p align="center"><img src="docs/screenshots/demo-fr.gif" alt="sidetty-tui en action : splits, Git en direct, commit rédigé par Claude, aperçu Markdown, agents, palette et thèmes" width="960"></p>
 
 <!-- Aperçu visuel : les deux versions côte à côte -->
 | **sidetty** (application de bureau - GTK 4) | **sidetty-tui** (100 % terminal - Rust) |
