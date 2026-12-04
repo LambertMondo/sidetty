@@ -1,0 +1,2 @@
+/tmp/acme-demo/acme-api/.git/worktrees/acme-api.feat-auth
+/tmp/acme-demo/acme-api/.git

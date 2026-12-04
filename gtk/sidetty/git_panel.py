@@ -12,7 +12,7 @@ from .gitrepo import GitError
 from .graph_view import GraphView
 from .i18n import N_, commit_prompt, tr, tr_n
 from .logo import LogoArea
-from .util import clear_box, relative_time, run_async, safe_text
+from .util import clear_box, relative_time, run_async, safe_text, shorten_home
 
 MAX_ROWS_PER_SECTION = 800
 OPERATION_LABELS = {
@@ -147,6 +147,15 @@ class BranchRow(Gtk.ListBoxRow):
         texts.append(sub)
         box.append(check)
         box.append(texts)
+        if not branch.current and branch.worktree_path:
+            wt_name = os.path.basename(branch.worktree_path.rstrip(os.sep)) or branch.worktree_path
+            wt_chip = Gtk.Label(
+                label=f"⎇ {safe_text(wt_name)}",
+                valign=Gtk.Align.CENTER,
+                tooltip_text=shorten_home(branch.worktree_path),
+            )
+            wt_chip.add_css_class("count-badge")
+            box.append(wt_chip)
         if not branch.remote and not branch.current and branch.merged:
             chip = Gtk.Label(label=tr("fusionnée"), valign=Gtk.Align.CENTER)
             chip.add_css_class("merged-chip")
@@ -154,6 +163,8 @@ class BranchRow(Gtk.ListBoxRow):
         if not branch.current:
             actions = Gtk.Box()
             actions.add_css_class("row-actions")
+            if not branch.worktree_path:
+                actions.append(_mini_button("folder-new-symbolic", tr("Nouveau worktree"), lambda: popover.new_worktree(branch)))
             actions.append(_mini_button("sidetty-merge-symbolic", tr("Fusionner dans la branche courante"), lambda: popover.merge(branch)))
             if not branch.remote:
                 actions.append(_mini_button("user-trash-symbolic", tr("Supprimer la branche"), lambda: popover.delete(branch)))
@@ -192,6 +203,40 @@ class BranchPopover(Gtk.Popover):
         box.append(scroller)
         self.set_child(box)
         self.connect("show", self._on_show)
+        key_ctl = Gtk.EventControllerKey()
+        key_ctl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        key_ctl.connect("key-pressed", self._on_key_pressed)
+        self.add_controller(key_ctl)
+
+    def _on_key_pressed(self, _controller, keyval, _keycode, state):
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        alt = bool(state & Gdk.ModifierType.ALT_MASK)
+        if ctrl and not alt and keyval in (Gdk.KEY_w, Gdk.KEY_W):
+            branch_name = None
+            widget = self.panel.window.get_focus()
+            while widget is not None and widget is not self:
+                if isinstance(widget, BranchRow):
+                    branch_name = widget.branch.name
+                    break
+                widget = widget.get_parent()
+            if branch_name is None:
+                text = self.search.get_text().strip()
+                exact = next((b.name for b in self.branches if b.name == text), None)
+                if exact is not None:
+                    branch_name = exact
+                else:
+                    row = self.list.get_first_child()
+                    while row is not None:
+                        if isinstance(row, BranchRow) and row.get_child_visible():
+                            branch_name = row.branch.name
+                            break
+                        row = row.get_next_sibling()
+                    if branch_name is None and text:
+                        branch_name = text
+            self.popdown()
+            self.panel.window.show_new_worktree(initial_branch=branch_name, initial_branches=list(self.branches))
+            return True
+        return False
 
     def _on_show(self, *_args):
         self.search.set_text("")
@@ -248,12 +293,19 @@ class BranchPopover(Gtk.Popover):
         self.popdown()
         if branch.current:
             return
+        if branch.worktree_path:
+            self.panel.window.open_or_activate_worktree(branch.worktree_path)
+            return
         repo = self.panel.project.repo
         desc = tr("Basculer sur {name}", name=branch.name)
         if branch.remote:
             self.panel.run_git(desc, lambda: repo.switch_remote(branch.name))
         else:
             self.panel.run_git(desc, lambda: repo.switch(branch.name))
+
+    def new_worktree(self, branch):
+        self.popdown()
+        self.panel.window.show_new_worktree(initial_branch=branch.name, initial_branches=list(self.branches))
 
     def _create(self, name):
         if not name:

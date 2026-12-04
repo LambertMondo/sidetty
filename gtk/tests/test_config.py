@@ -161,6 +161,23 @@ class EditorConfigTest(unittest.TestCase):
         self.assertEqual(settings["commands"], [])
         self.assertIn("commands", stderr)
 
+    def test_worktree_prefill(self):
+        settings, stderr = self._load(None)
+        self.assertEqual(stderr, "")
+        self.assertIsNone(settings["worktree_prefill"])
+
+        settings, stderr = self._load('worktree_prefill = "  claude  "\n')
+        self.assertEqual(stderr, "")
+        self.assertEqual(settings["worktree_prefill"], "claude")
+
+        settings, stderr = self._load('worktree_prefill = "   "\n')
+        self.assertEqual(stderr, "")
+        self.assertIsNone(settings["worktree_prefill"])
+
+        settings, stderr = self._load("worktree_prefill = 123\n")
+        self.assertIsNone(settings["worktree_prefill"])
+        self.assertIn("worktree_prefill", stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

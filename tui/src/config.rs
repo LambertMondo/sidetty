@@ -32,6 +32,7 @@ pub struct Settings {
     pub editor_reuse: bool,
     pub path_links: PathLinks,
     pub commands: Vec<UserCommand>,
+    pub worktree_prefill: Option<String>,
 }
 
 /// Commande personnalisée déclarée dans `[[commands]]` (`config.toml`).
@@ -91,6 +92,7 @@ impl Default for Settings {
             editor_reuse: true,
             path_links: PathLinks::Preview,
             commands: Vec::new(),
+            worktree_prefill: None,
         }
     }
 }
@@ -335,6 +337,17 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
             }
         }
         Some(_) => warnings.push(i18n::tr("commands invalide : tableau [[commands]] attendu").into()),
+        None => {}
+    }
+
+    match table.get("worktree_prefill") {
+        Some(toml::Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                settings.worktree_prefill = Some(trimmed.to_string());
+            }
+        }
+        Some(_) => warnings.push(i18n::tr("worktree_prefill invalide : chaîne attendue").into()),
         None => {}
     }
 
@@ -984,5 +997,24 @@ mod tests {
         assert_eq!(mode, 0o600);
         let text = fs::read_to_string(&real_file).unwrap();
         assert_eq!(text, "scrollback = 2000\nlanguage = \"fr\"\nagents = false\n");
+    }
+
+    #[test]
+    fn parse_worktree_prefill() {
+        let (s, warn) = parse("").unwrap();
+        assert_eq!(s.worktree_prefill, None);
+        assert!(warn.is_none());
+
+        let (s, warn) = parse("worktree_prefill = \"  claude  \"\n").unwrap();
+        assert_eq!(s.worktree_prefill.as_deref(), Some("claude"));
+        assert!(warn.is_none());
+
+        let (s, warn) = parse("worktree_prefill = \"   \"\n").unwrap();
+        assert_eq!(s.worktree_prefill, None);
+        assert!(warn.is_none());
+
+        let (s, warn) = parse("worktree_prefill = 42\n").unwrap();
+        assert_eq!(s.worktree_prefill, None);
+        assert!(warn.unwrap().contains("worktree_prefill"));
     }
 }

@@ -9,6 +9,7 @@ from . import agents as agent_mod
 from . import editor as editor_mod
 from . import files as files_mod
 from . import links as links_mod
+from . import worktree as worktree_mod
 from .agents_panel import AgentsPanel
 from .command_watch import format_duration
 from .git_panel import GitPanel
@@ -52,6 +53,7 @@ class Project:
         self.path = path
         self.name = os.path.basename(path.rstrip(os.sep)) or path
         self.repo = Repo(path)
+        self.worktree_of = None
         self.status = None
         self.activity = None  # None | running | done | bell
         self.last_output = 0.0
@@ -211,11 +213,15 @@ class GitController:
             cost = time.monotonic() - started
             # Dépôt lent (des dizaines de milliers de fichiers) : on espace les sondages.
             project.next_auto_refresh = time.monotonic() + min(30.0, cost * 6)
+            prev_wt = project.worktree_of
+            project.worktree_of = repo.worktree_of
             project.status = status
             new_sig = _git_status_sig(project)
             if project._git_status_sig != new_sig:
                 project.project_files = None
                 project._git_status_sig = new_sig
+            if project.worktree_of != prev_wt:
+                self.window.projects_panel.refresh_all()
             self.window.on_status(project)
             if repo.is_repo and not was_repo and project is self.window.active:
                 self.watch(project)
@@ -282,6 +288,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._syncing_paned = False
         self._pane_mode = None
         self._restored_projects = set()
+        self._pending_prefill = {}
         self._hints = None
 
         width, height = self.state.get("window_size", [1300, 820])
@@ -450,6 +457,9 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("zoom-reset", lambda: self._zoom(0)),
             ("next-project", lambda: self._cycle_project(1)),
             ("prev-project", lambda: self._cycle_project(-1)),
+            ("new-worktree", self.show_new_worktree),
+            ("open-worktree", self.show_open_worktree),
+            ("remove-worktree", self.ask_remove_worktree),
             ("focus-left", lambda: self._focus_direction(-1, 0)),
             ("focus-right", lambda: self._focus_direction(1, 0)),
             ("focus-up", lambda: self._focus_direction(0, -1)),
@@ -509,6 +519,52 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.save_state()
         return project
 
+    def add_worktree_project(self, path, main_repo=None, prefill=None, activate=True, save=True):
+        path = os.path.realpath(path)
+        main_canon = os.path.realpath(main_repo) if main_repo else None
+        project = next((p for p in self.projects if p.path == path), None)
+        newly_added = project is None
+        if project is None:
+            pairs = [(p.path, p.worktree_of) for p in self.projects]
+            insert_at = worktree_mod.insert_index(pairs, main_canon) if main_canon else len(self.projects)
+            project = Project(path)
+            project.worktree_of = main_canon
+            self.projects.insert(insert_at, project)
+            self.projects_panel.add(project, index=insert_at)
+            self.git_ctl.request(project, 50)
+            self.sidebar_rail.refresh()
+        elif project.worktree_of is None and main_canon:
+            project.worktree_of = main_canon
+            self.projects_panel.refresh_all()
+        if newly_added and prefill:
+            self._pending_prefill[path] = prefill
+        if activate:
+            self.activate_project(project)
+        if save:
+            self.save_state()
+        return project
+
+    def open_or_activate_worktree(self, wt_path):
+        path = os.path.realpath(wt_path)
+        existing = next((p for p in self.projects if p.path == path), None)
+        if existing is not None:
+            self.set_sidebar_collapsed(False)
+            self.activate_project(existing)
+            return
+        if not os.path.isdir(path):
+            self.toast(tr("Ce dossier n'existe pas"))
+            return
+        main_repo = None
+        if self.active is not None:
+            if self.active.worktree_of:
+                main_repo = self.active.worktree_of
+            elif self.active.repo.is_repo:
+                main_repo = os.path.realpath(self.active.repo.root)
+        if main_repo == path:
+            main_repo = None
+        self.set_sidebar_collapsed(False)
+        self.add_worktree_project(path, main_repo=main_repo, prefill=None, activate=True)
+
     def activate_project(self, project):
         if self.active is project:
             self.projects_panel.select(project)
@@ -532,7 +588,10 @@ class SidettyWindow(Adw.ApplicationWindow):
                     if isinstance(sessions, dict):
                         restored = view.restore_session(sessions.get(project.path))
             if not restored:
-                view.new_tab(view.project_dir(), save=False)
+                prefill = self._pending_prefill.pop(project.path, None)
+                view.new_tab(view.project_dir(), save=False, initial_input=prefill)
+            else:
+                self._pending_prefill.pop(project.path, None)
         view.set_active(True)
         self.main_stack.set_visible_child(view)
         project.activity = None
@@ -553,45 +612,49 @@ class SidettyWindow(Adw.ApplicationWindow):
         GLib.idle_add(view.focus_current)
         self.save_state()
 
+    def _do_remove_project(self, project):
+        view = self.views.get(project.path)
+        self._exit_pane_mode()
+        if view is not None:
+            view.terminate_all()
+            self.main_stack.remove(view)
+            del self.views[project.path]
+        self._restored_projects.discard(project.path)
+        self._pending_prefill.pop(project.path, None)
+        sessions = self.state.get("sessions")
+        if isinstance(sessions, dict):
+            sessions.pop(project.path, None)
+        if project not in self.projects:
+            return
+        index = self.projects.index(project)
+        self.projects.remove(project)
+        self.projects_panel.remove(project)
+        if self.active is project:
+            self.active = None
+            if self.projects:
+                self.activate_project(self.projects[min(index, len(self.projects) - 1)])
+            else:
+                self.main_stack.set_visible_child_name("__welcome__")
+                self.agents_panel.update(None)
+                self.git_panel.set_project(None)
+                self.preview_panel.set_project(None)
+                self._update_title()
+        self.sidebar_rail.refresh()
+        self.save_state()
+
     def remove_project(self, project):
         view = self.views.get(project.path)
         running = view.running_processes() if view else []
-
-        def do_remove():
-            self._exit_pane_mode()
-            if view is not None:
-                view.terminate_all()
-                self.main_stack.remove(view)
-                del self.views[project.path]
-            self._restored_projects.discard(project.path)
-            sessions = self.state.get("sessions")
-            if isinstance(sessions, dict):
-                sessions.pop(project.path, None)
-            index = self.projects.index(project)
-            self.projects.remove(project)
-            self.projects_panel.remove(project)
-            if self.active is project:
-                self.active = None
-                if self.projects:
-                    self.activate_project(self.projects[min(index, len(self.projects) - 1)])
-                else:
-                    self.main_stack.set_visible_child_name("__welcome__")
-                    self.agents_panel.update(None)
-                    self.git_panel.set_project(None)
-                    self.preview_panel.set_project(None)
-                    self._update_title()
-            self.sidebar_rail.refresh()
-            self.save_state()
 
         if running:
             self.confirm(
                 tr("Retirer « {name} » ?", name=project.name),
                 tr("Ses terminaux seront fermés. Toujours en cours : {list}.", list=", ".join(sorted(set(running)))),
                 tr("Retirer"),
-                do_remove,
+                lambda: self._do_remove_project(project),
             )
         else:
-            do_remove()
+            self._do_remove_project(project)
 
     def choose_project(self):
         dialog = Gtk.FileDialog(title=tr("Choisir le dossier d'un projet"), modal=True)
@@ -1492,7 +1555,11 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Projet : ajouter un dossier…"), tr("Alt+Maj+O"), act("win.add-project")),
             (tr("Projet : suivant"), tr("Alt+Maj+PgSuiv"), act("win.next-project")),
             (tr("Projet : précédent"), tr("Alt+Maj+PgPréc"), act("win.prev-project")),
+            (tr("Projet : nouveau worktree…"), "", act("win.new-worktree")),
+            (tr("Projet : ouvrir un worktree…"), "", act("win.open-worktree")),
         ]
+        if self.active is not None and self.active.worktree_of is not None:
+            entries.append((tr("Projet : supprimer le worktree…"), "", act("win.remove-worktree")))
         for project in self.projects:
             entries.append((tr("Projet : ouvrir « {name} »", name=project.name), "", lambda p=project: self._open_project_from_palette(p)))
         if self.settings.get("agents", True):
@@ -1614,6 +1681,267 @@ class SidettyWindow(Adw.ApplicationWindow):
         for theme_id, theme in self.themes.items():
             entries.append((theme.get("name", theme_id), mark(theme_id), lambda t=theme_id: self.set_theme(t)))
         CommandPalette(entries, title=tr("Thème"), placeholder=tr("Filtrer les thèmes")).present(self)
+
+    # -- worktrees ----------------------------------------------------------- #
+
+    def _active_git_repo(self):
+        project = self.active
+        if project is None:
+            return None, None
+        if not project.repo.is_repo:
+            self.toast(tr("Ce dossier n'est pas un dépôt git") if project.repo.discovered else tr("Lecture du dépôt…"))
+            return None, None
+        return project, project.repo
+
+    def show_new_worktree(self, initial_branch=None, initial_branches=None):
+        project, repo = self._active_git_repo()
+        if project is None:
+            return
+        main_repo = project.worktree_of or os.path.realpath(repo.root)
+        branches = list(initial_branches) if initial_branches is not None else []
+
+        def mode_for(name):
+            locals_set = {b.name for b in branches if not b.remote}
+            remotes_set = {b.name for b in branches if b.remote}
+            return worktree_mod.resolve_add_mode(name, locals_set, remotes_set)
+
+        def default_folder_for(name):
+            trimmed = name.strip()
+            if not trimmed:
+                return ""
+            mode = mode_for(trimmed)
+            fb = worktree_mod.folder_branch_name(trimmed, mode)
+            return worktree_mod.default_folder(main_repo, fb)
+
+        dialog = Adw.Dialog(title=tr("Nouveau worktree"), content_width=520)
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=8,
+            margin_top=12,
+            margin_bottom=12,
+            margin_start=14,
+            margin_end=14,
+        )
+
+        branch_label = Gtk.Label(label=tr("Branche"), xalign=0)
+        branch_label.add_css_class("heading")
+        branch_entry = Gtk.Entry(text=(initial_branch or "").strip())
+
+        suggestions_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
+        suggestions_list.add_css_class("navigation-sidebar")
+        suggestions_scroller = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            propagate_natural_height=True,
+            max_content_height=160,
+        )
+        suggestions_scroller.set_child(suggestions_list)
+
+        folder_label = Gtk.Label(label=tr("Dossier"), xalign=0)
+        folder_label.add_css_class("heading")
+        folder_entry = Gtk.Entry(text=default_folder_for(branch_entry.get_text()))
+
+        folder_state = {"edited": False, "updating": False}
+
+        def sync_folder():
+            if folder_state["edited"]:
+                return
+            folder_state["updating"] = True
+            folder_entry.set_text(default_folder_for(branch_entry.get_text()))
+            folder_state["updating"] = False
+
+        def rebuild_suggestions():
+            child = suggestions_list.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                suggestions_list.remove(child)
+                child = nxt
+            needle = branch_entry.get_text().strip().lower()
+            shown = 0
+            for br in branches:
+                if needle and needle not in br.name.lower():
+                    continue
+                row = Gtk.ListBoxRow()
+                row.branch_name = br.name
+                row_box = Gtk.Box(spacing=8, margin_start=6, margin_end=6, margin_top=3, margin_bottom=3)
+                lbl = Gtk.Label(label=safe_text(br.name), xalign=0, hexpand=True)
+                row_box.append(lbl)
+                if br.worktree_path:
+                    wt_name = os.path.basename(br.worktree_path.rstrip(os.sep)) or br.worktree_path
+                    wt_lbl = Gtk.Label(label=f"⎇ {safe_text(wt_name)}")
+                    wt_lbl.add_css_class("dim-label")
+                    wt_lbl.add_css_class("caption")
+                    row_box.append(wt_lbl)
+                row.set_child(row_box)
+                suggestions_list.append(row)
+                shown += 1
+                if shown >= 50:
+                    break
+            suggestions_scroller.set_visible(shown > 0)
+
+        def on_branch_changed(_entry):
+            sync_folder()
+            rebuild_suggestions()
+
+        def on_folder_changed(_entry):
+            if not folder_state["updating"]:
+                folder_state["edited"] = True
+
+        def on_suggestion_activated(_lb, row):
+            name = getattr(row, "branch_name", None)
+            if name:
+                branch_entry.set_text(name)
+                branch_entry.set_position(-1)
+                sync_folder()
+
+        branch_entry.connect("changed", on_branch_changed)
+        folder_entry.connect("changed", on_folder_changed)
+        suggestions_list.connect("row-activated", on_suggestion_activated)
+
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END, margin_top=6)
+        cancel_btn = Gtk.Button(label=tr("Annuler"))
+        cancel_btn.connect("clicked", lambda *_: dialog.close())
+        create_btn = Gtk.Button(label=tr("Créer"))
+        create_btn.add_css_class("suggested-action")
+        buttons.append(cancel_btn)
+        buttons.append(create_btn)
+
+        def submit(*_args):
+            branch = branch_entry.get_text().strip()
+            folder_raw = folder_entry.get_text().strip()
+            if not branch or not folder_raw:
+                return
+            folder = os.path.expanduser(folder_raw)
+            mode = mode_for(branch)
+            dialog.close()
+
+            def work():
+                return worktree_mod.add_worktree(repo.root, branch, folder, mode)
+
+            def on_done(_res):
+                prefill = self.settings.get("worktree_prefill")
+                self.add_worktree_project(folder, main_repo=main_repo, prefill=prefill, activate=True)
+                self.git_ctl.request(project, 0)
+                self.toast(tr("Worktree créé : {path}", path=shorten_home(folder)))
+
+            self.git_panel.run_git(tr("Nouveau worktree"), work, on_done=on_done)
+
+        branch_entry.connect("activate", submit)
+        folder_entry.connect("activate", submit)
+        create_btn.connect("clicked", submit)
+
+        for widget in (branch_label, branch_entry, suggestions_scroller, folder_label, folder_entry, buttons):
+            box.append(widget)
+
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        toolbar.set_content(box)
+        dialog.set_child(toolbar)
+        rebuild_suggestions()
+
+        if initial_branches is None:
+            def on_branches(loaded, error):
+                if error is None and loaded is not None:
+                    branches[:] = sorted(loaded, key=lambda b: (b.remote, not b.current))
+                    sync_folder()
+                    rebuild_suggestions()
+
+            run_async(repo.branches, on_branches)
+
+        dialog.present(self)
+        GLib.idle_add(lambda: (branch_entry.grab_focus(), False)[1])
+
+    def show_open_worktree(self):
+        project, repo = self._active_git_repo()
+        if project is None:
+            return
+        main_repo = project.worktree_of or os.path.realpath(repo.root)
+
+        def done(worktrees, error):
+            if self.active is not project:
+                return
+            if error is not None:
+                self.show_error(tr("Ouvrir un worktree"), str(error))
+                return
+            open_paths = [p.path for p in self.projects]
+            filtered = worktree_mod.filter_openable_worktrees(worktrees or [], main_repo, open_paths)
+            entries = []
+            for wt in filtered:
+                if wt.branch:
+                    label = f"⎇ {safe_text(wt.branch)}"
+                elif wt.detached:
+                    sha = (wt.head or "")[:7]
+                    label = f"⎇ {tr('HEAD détachée · {sha}', sha=sha)}"
+                else:
+                    label = f"⎇ {os.path.basename(wt.path.rstrip(os.sep)) or wt.path}"
+                meta = shorten_home(wt.path)
+                if wt.prunable:
+                    meta = f"{tr('(supprimé)')} {meta}"
+                    cb = None
+                else:
+                    cb = lambda p=wt.path: self.add_worktree_project(p, main_repo=main_repo, prefill=None, activate=True)
+                entries.append((label, meta, cb))
+            CommandPalette(
+                entries,
+                title=tr("Ouvrir un worktree"),
+                placeholder=tr("Filtrer les worktrees"),
+                empty_label=tr("Aucun autre worktree"),
+            ).present(self)
+
+        run_async(lambda: worktree_mod.list_worktrees(repo.root), done)
+
+    def ask_remove_worktree(self):
+        project = self.active
+        if project is None or not project.worktree_of:
+            return
+        main_repo = project.worktree_of
+        branch = project.status.branch if project.status and project.status.branch else "HEAD"
+
+        def do_git_remove():
+            view = self.views.get(project.path)
+            if view is not None:
+                view.close_all_terminals()
+            main_proj = next((p for p in self.projects if p.path == main_repo), None)
+            lock = main_proj.repo.lock if main_proj is not None else project.repo.lock
+            self.git_panel._set_busy(1)
+
+            def work():
+                with lock:
+                    return worktree_mod.remove_worktree(main_repo, project.path)
+
+            def done(_res, error):
+                self.git_panel._set_busy(-1)
+                if error is not None:
+                    self.show_error(tr("{op} : échec", op=tr("Suppression du worktree")), str(error))
+                    self.git_ctl.request(project, 0)
+                    return
+                self._do_remove_project(project)
+                if main_proj is not None and main_proj in self.projects:
+                    self.git_ctl.request(main_proj, 0)
+                self.toast(tr("Worktree supprimé : {name}", name=project.name))
+
+            run_async(work, done)
+
+        def after_first_confirm():
+            view = self.views.get(project.path)
+            running = view.running_processes() if view else []
+            if running:
+                names = ", ".join(sorted(set(running)))
+                heading = tr("Fermer ce terminal ?") if len(running) == 1 else tr("Fermer cet onglet ?")
+                body = (
+                    tr("« {name} » est encore en cours d'exécution dans ce terminal.", name=running[0])
+                    if len(running) == 1
+                    else tr("Toujours en cours d'exécution : {list}.", list=names)
+                )
+                self.confirm(heading, body, tr("Fermer"), do_git_remove)
+            else:
+                do_git_remove()
+
+        self.confirm(
+            tr("Supprimer le worktree {name} ?", name=project.name),
+            tr("Le dossier {path} sera effacé. La branche {branch} est conservée.", path=shorten_home(project.path), branch=branch),
+            tr("Supprimer"),
+            after_first_confirm,
+        )
 
     def show_agent_history(self):
         if not self.settings.get("agents", True):

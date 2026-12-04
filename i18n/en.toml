@@ -255,7 +255,6 @@
 "La branche locale « {name} » sera supprimée (git refusera si elle n'est pas fusionnée)." = "Local branch \"{name}\" will be deleted (git will refuse if it is not merged)."
 "Suppression de {name}" = "Delete {name}"
 "Branche « {name} » supprimée" = "Branch \"{name}\" deleted"
-"Entrée : basculer (ou créer) · Ctrl+N : créer « filtre »" = "Enter: switch (or create) · Ctrl+N: create \"filter\""
 "Ctrl+F : fusionner dans la branche courante · Ctrl+D : supprimer · Échap" = "Ctrl+F: merge into current branch · Ctrl+D: delete · Esc"
 
 # Diff et commits
@@ -728,3 +727,24 @@
 "table attendue" = "table expected"
 "name manquant ou invalide" = "missing or invalid name"
 "run manquant ou invalide" = "missing or invalid run"
+
+# Worktrees
+"Projet : nouveau worktree…" = "Project: new worktree…"
+"Projet : ouvrir un worktree…" = "Project: open a worktree…"
+"Projet : supprimer le worktree…" = "Project: remove the worktree…"
+"Nouveau worktree" = "New worktree"
+"Ouvrir un worktree" = "Open worktree"
+"Filtrer les worktrees" = "Filter worktrees"
+"Branche" = "Branch"
+"Dossier" = "Folder"
+"Créer" = "Create"
+"Worktree créé : {path}" = "Worktree created: {path}"
+"Worktree supprimé : {name}" = "Worktree removed: {name}"
+"Suppression du worktree" = "Remove worktree"
+"Supprimer le worktree {name} ?" = "Remove the worktree {name}?"
+"Le dossier {path} sera effacé. La branche {branch} est conservée." = "The folder {path} will be deleted. The branch {branch} is kept."
+"Aucun autre worktree" = "No other worktree"
+"worktree_prefill invalide : chaîne attendue" = "invalid worktree_prefill: expected string"
+"Tab : compléter / champ suivant · ↑↓ : branches · Entrée : créer · Échap" = "Tab: complete / next field · ↑↓: branches · Enter: create · Esc"
+"↑↓ choisir · Entrée ouvrir · Échap fermer" = "↑↓ select · Enter open · Esc close"
+"Entrée : basculer/créer · Ctrl+N : créer · Ctrl+W : worktree" = "Enter: switch/create · Ctrl+N: create · Ctrl+W: worktree"

@@ -1,0 +1,245 @@
+"""Gestion des worktrees Git : détection du dépôt principal, analyse de
+`git worktree list --porcelain`, dossier par défaut, construction des commandes
+et exécution via `gitrepo.run_git`.
+
+Bibliothèque standard uniquement, sans dépendance à GTK/gi.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+import os
+
+from . import gitrepo
+
+
+@dataclass(frozen=True)
+class Worktree:
+    path: str
+    head: str | None = None
+    branch: str | None = None
+    detached: bool = False
+    prunable: bool = False
+    bare: bool = False
+
+
+class AddMode(str, Enum):
+    NEW_BRANCH = "new_branch"
+    EXISTING_LOCAL = "existing_local"
+    REMOTE = "remote"
+
+
+def _trim_trailing_slashes(path: str) -> str:
+    if path == "/":
+        return "/"
+    trimmed = path.rstrip("/")
+    if not trimmed and path.startswith("/"):
+        return "/"
+    return trimmed
+
+
+def main_repo_of(git_dir: str, common_dir: str) -> str | None:
+    """Renvoie le dépôt principal si `(git_dir, common_dir)` décrit un worktree lié,
+    sinon `None`. Les deux chemins proviennent de
+    `git rev-parse --path-format=absolute --git-dir --git-common-dir`."""
+    gd = _trim_trailing_slashes(git_dir.strip())
+    cd = _trim_trailing_slashes(common_dir.strip())
+    if not gd or not cd or gd == cd:
+        return None
+    if os.path.basename(cd) == ".git":
+        parent = os.path.dirname(cd)
+        return parent or None
+    return cd
+
+
+def main_repo_from_rev_parse(output: str) -> str | None:
+    """Analyse la sortie de `git rev-parse --path-format=absolute --git-dir --git-common-dir`."""
+    lines = output.splitlines()
+    if len(lines) < 2:
+        return None
+    return main_repo_of(lines[0], lines[1])
+
+
+def parse_porcelain(output: str) -> list[Worktree]:
+    """Analyse la sortie de `git worktree list --porcelain`."""
+    result: list[Worktree] = []
+    current: dict[str, object] | None = None
+
+    def flush() -> None:
+        nonlocal current
+        if current is not None:
+            result.append(
+                Worktree(
+                    path=str(current["path"]),
+                    head=current["head"],  # type: ignore[arg-type]
+                    branch=current["branch"],  # type: ignore[arg-type]
+                    detached=bool(current["detached"]),
+                    prunable=bool(current["prunable"]),
+                    bare=bool(current["bare"]),
+                )
+            )
+            current = None
+
+    for raw_line in output.splitlines():
+        line = raw_line.rstrip("\r")
+        if not line:
+            flush()
+            continue
+        if line.startswith("worktree "):
+            flush()
+            current = {
+                "path": line[len("worktree ") :],
+                "head": None,
+                "branch": None,
+                "detached": False,
+                "prunable": False,
+                "bare": False,
+            }
+            continue
+        if current is None:
+            continue
+        if line.startswith("HEAD "):
+            current["head"] = line[len("HEAD ") :]
+        elif line.startswith("branch "):
+            refname = line[len("branch ") :]
+            current["branch"] = refname.removeprefix("refs/heads/")
+        elif line == "detached":
+            current["detached"] = True
+        elif line == "bare":
+            current["bare"] = True
+        elif line == "prunable" or line.startswith("prunable "):
+            current["prunable"] = True
+
+    flush()
+    return result
+
+
+def default_folder(main_repo: str | os.PathLike[str], branch: str) -> str:
+    """Calcule le dossier par défaut : `<parent>/<nom>.<branche avec / remplacés par ->`."""
+    clean = _trim_trailing_slashes(os.fspath(main_repo))
+    name = os.path.basename(clean)
+    parent = os.path.dirname(clean)
+    safe_branch = branch.replace("/", "-")
+    folder_name = f"{name}.{safe_branch}" if safe_branch else name
+    return os.path.join(parent, folder_name) if parent else folder_name
+
+
+def add_argv(branch: str, folder: str | os.PathLike[str], mode: AddMode | str) -> list[str]:
+    """Construit les arguments git pour `git worktree add` selon les trois cas."""
+    mode_enum = AddMode(mode)
+    folder_s = os.fspath(folder)
+    if mode_enum == AddMode.NEW_BRANCH:
+        return ["worktree", "add", "-b", branch, folder_s]
+    if mode_enum == AddMode.EXISTING_LOCAL:
+        return ["worktree", "add", folder_s, branch]
+    if mode_enum == AddMode.REMOTE:
+        local = branch.split("/", 1)[1] if "/" in branch else branch
+        return ["worktree", "add", "--track", "-b", local, folder_s, branch]
+    raise ValueError(f"cas inconnu : {mode!r}")
+
+
+def remove_argv(folder: str | os.PathLike[str]) -> list[str]:
+    """Construit les arguments git pour `git worktree remove` (sans `--force`)."""
+    return ["worktree", "remove", os.fspath(folder)]
+
+
+def resolve_add_mode(branch: str, local_branches: list[str] | set[str], remote_branches: list[str] | set[str]) -> AddMode:
+    """Détermine le mode d'ajout (`NEW_BRANCH`, `EXISTING_LOCAL` ou `REMOTE`) selon les branches connues."""
+    if branch in local_branches:
+        return AddMode.EXISTING_LOCAL
+    if branch in remote_branches:
+        return AddMode.REMOTE
+    return AddMode.NEW_BRANCH
+
+
+def folder_branch_name(branch: str, mode: AddMode | str) -> str:
+    """Nom de branche utilisé pour le dossier par défaut (`origin/feat/x` → `feat/x` en mode distant)."""
+    if AddMode(mode) == AddMode.REMOTE and "/" in branch:
+        return branch.split("/", 1)[1]
+    return branch
+
+
+def insert_index(projects: list[tuple[str, str | None]], main_repo: str) -> int:
+    """Position où insérer un worktree de `main_repo` : juste après `main_repo` et ses
+    autres worktrees déjà groupés à la suite, sans modifier l'ordre des projets existants."""
+    main_idx = next((i for i, (path, _wt) in enumerate(projects) if path == main_repo), None)
+    if main_idx is None:
+        return len(projects)
+    pos = main_idx + 1
+    while pos < len(projects) and projects[pos][1] == main_repo:
+        pos += 1
+    return pos
+
+
+def filter_openable_worktrees(worktrees: list[Worktree], main_repo: str, open_paths: list[str]) -> list[Worktree]:
+    """Filtre la sortie de `list_worktrees` pour « Ouvrir un worktree » : retire le dépôt nu,
+    le dépôt principal et les worktrees déjà ouverts, tout en gardant les entrées `prunable`."""
+    main_norm = os.path.realpath(main_repo)
+    open_norm = {os.path.realpath(p) for p in open_paths}
+    result: list[Worktree] = []
+    for wt in worktrees:
+        if wt.bare:
+            continue
+        p = os.path.realpath(wt.path)
+        if p == main_norm or p in open_norm:
+            continue
+        result.append(wt)
+    return result
+
+
+def detect_main_repo(path: str | os.PathLike[str]) -> str | None:
+    """Détecte si `path` est un worktree lié et renvoie son dépôt principal."""
+    try:
+        proc = gitrepo.run_git(
+            ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+            os.fspath(path),
+            timeout=10,
+            check=False,
+        )
+    except gitrepo.GitError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return main_repo_from_rev_parse(proc.stdout.decode("utf-8", "replace"))
+
+
+def list_worktrees(repo_path: str | os.PathLike[str]) -> list[Worktree]:
+    """Liste les worktrees du dépôt via `git worktree list --porcelain`."""
+    proc = gitrepo.run_git(
+        ["worktree", "list", "--porcelain"],
+        os.fspath(repo_path),
+        timeout=15,
+        check=True,
+    )
+    return parse_porcelain(proc.stdout.decode("utf-8", "replace"))
+
+
+def add_worktree(
+    repo_path: str | os.PathLike[str],
+    branch: str,
+    folder: str | os.PathLike[str],
+    mode: AddMode | str,
+) -> str:
+    """Crée un worktree via `git worktree add` ; lève `gitrepo.GitError` avec le message git en cas d'échec."""
+    proc = gitrepo.run_git(
+        add_argv(branch, folder, mode),
+        os.fspath(repo_path),
+        timeout=30,
+        check=True,
+    )
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def remove_worktree(
+    main_repo_path: str | os.PathLike[str],
+    folder: str | os.PathLike[str],
+) -> str:
+    """Supprime un worktree depuis le dépôt principal (sans `--force`) ; lève `gitrepo.GitError` si refusé."""
+    proc = gitrepo.run_git(
+        remove_argv(folder),
+        os.fspath(main_repo_path),
+        timeout=30,
+        check=True,
+    )
+    return proc.stdout.decode("utf-8", "replace")

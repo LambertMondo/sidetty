@@ -1,0 +1,56 @@
+{
+  "rev_parse_main": null,
+  "rev_parse_linked": "/tmp/acme-demo/acme-api",
+  "porcelain_real": [
+    {
+      "path": "/tmp/acme-demo/acme-api",
+      "head": "57c35d7bf9c2171e1dfa4249c57efbb0a354d680",
+      "branch": "main",
+      "detached": false,
+      "prunable": false,
+      "bare": false
+    },
+    {
+      "path": "/tmp/acme-demo/acme-api.detached",
+      "head": "57c35d7bf9c2171e1dfa4249c57efbb0a354d680",
+      "branch": null,
+      "detached": true,
+      "prunable": false,
+      "bare": false
+    },
+    {
+      "path": "/tmp/acme-demo/acme-api.feat-auth",
+      "head": "57c35d7bf9c2171e1dfa4249c57efbb0a354d680",
+      "branch": "feat/auth",
+      "detached": false,
+      "prunable": false,
+      "bare": false
+    },
+    {
+      "path": "/tmp/acme-demo/acme-api.old-exp",
+      "head": "57c35d7bf9c2171e1dfa4249c57efbb0a354d680",
+      "branch": "old-exp",
+      "detached": false,
+      "prunable": true,
+      "bare": false
+    }
+  ],
+  "porcelain_bare": [
+    {
+      "path": "/tmp/acme-demo/billing-worker.git",
+      "head": null,
+      "branch": null,
+      "detached": false,
+      "prunable": false,
+      "bare": true
+    },
+    {
+      "path": "/tmp/acme-demo/billing-worker.main",
+      "head": "57c35d7bf9c2171e1dfa4249c57efbb0a354d680",
+      "branch": "main",
+      "detached": false,
+      "prunable": false,
+      "bare": false
+    }
+  ]
+}

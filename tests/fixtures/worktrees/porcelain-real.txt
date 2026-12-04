@@ -1,0 +1,17 @@
+worktree /tmp/acme-demo/acme-api
+HEAD 57c35d7bf9c2171e1dfa4249c57efbb0a354d680
+branch refs/heads/main
+
+worktree /tmp/acme-demo/acme-api.detached
+HEAD 57c35d7bf9c2171e1dfa4249c57efbb0a354d680
+detached
+
+worktree /tmp/acme-demo/acme-api.feat-auth
+HEAD 57c35d7bf9c2171e1dfa4249c57efbb0a354d680
+branch refs/heads/feat/auth
+
+worktree /tmp/acme-demo/acme-api.old-exp
+HEAD 57c35d7bf9c2171e1dfa4249c57efbb0a354d680
+branch refs/heads/old-exp
+prunable gitdir file points to non-existent location
+

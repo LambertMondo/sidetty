@@ -14,7 +14,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::agents::{self, AgentState, EntryKind, LogEntry};
 use crate::app::{
     filter_branches, filter_entries, host_cursor_style, Action, Activity, App, Card, ContextEntry, Focus, GitTab, HitMap, Modal,
-    PaletteKind, PaneModeKind, RailHit, Section, Tab, TextInput, TreeRowKind,
+    PaletteKind, PaneModeKind, RailHit, Section, Tab, TextInput, TreeRowKind, WorktreeField,
 };
 use crate::config::PathLinks;
 use crate::files::{self, PreviewData};
@@ -37,6 +37,8 @@ const QUICK_OPEN_SIZE: (u16, u16) = (86, 26);
 const PROJECT_SEARCH_SIZE: (u16, u16) = (96, 28);
 const MESSAGE_SIZE: (u16, u16) = (76, 14);
 const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
+const NEW_WORKTREE_SIZE: (u16, u16) = (80, 16);
+const OPEN_WORKTREE_SIZE: (u16, u16) = (80, 18);
 const RENAME_TAB_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
 const HELP_SIZE: (u16, u16) = (96, 48);
@@ -1557,7 +1559,13 @@ impl App {
                 _ => right.push(Span::styled("…", dim())),
             }
             let selected = focused && i == self.sel_project;
-            lines.push(list_line(vec![dot, Span::raw(" "), Span::styled(p.name.clone(), name_style)], right, width, selected));
+            let is_child_wt = p.worktree_of.as_ref().is_some_and(|main| self.projects.iter().any(|other| other.path == *main));
+            let left = if is_child_wt {
+                vec![Span::raw("  "), dot, Span::raw(" "), Span::styled("⎇ ", dim()), Span::styled(p.name.clone(), name_style)]
+            } else {
+                vec![dot, Span::raw(" "), Span::styled(p.name.clone(), name_style)]
+            };
+            lines.push(list_line(left, right, width, selected));
             self.hit.projects.push((i, Rect::new(inner.x, inner.y + (i - offset) as u16, inner.width, 1)));
         }
         f.render_widget(Paragraph::new(lines), inner);
@@ -2102,6 +2110,110 @@ impl App {
                 render_input(f, input, field, true);
                 f.render_widget(Paragraph::new(Span::styled(add_project_help(), dim())), help);
             }
+            Modal::NewWorktree { branch, folder, focus, branches, selected, loading, .. } => {
+                let rect = centered(area, NEW_WORKTREE_SIZE.0, NEW_WORKTREE_SIZE.1);
+                f.render_widget(Clear, rect);
+                let b = block(i18n::tr("Nouveau worktree"), true);
+                let inner = b.inner(rect);
+                f.render_widget(b, rect);
+                let [branch_lbl, branch_area, folder_lbl, folder_area, list_area, help] = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                ])
+                .areas(inner);
+                let branch_active = *focus == WorktreeField::Branch;
+                let folder_active = *focus == WorktreeField::Folder;
+                let lbl_style = |active: bool| {
+                    if active { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { dim() }
+                };
+                f.render_widget(Paragraph::new(Span::styled(i18n::tr("Branche"), lbl_style(branch_active))), branch_lbl);
+                f.buffer_mut().set_string(branch_area.x, branch_area.y, "› ", lbl_style(branch_active));
+                let branch_in = Rect::new(branch_area.x + 2, branch_area.y, branch_area.width.saturating_sub(2), 1);
+                render_input(f, branch, branch_in, branch_active);
+
+                f.render_widget(Paragraph::new(Span::styled(i18n::tr("Dossier"), lbl_style(folder_active))), folder_lbl);
+                f.buffer_mut().set_string(folder_area.x, folder_area.y, "› ", lbl_style(folder_active));
+                let folder_in = Rect::new(folder_area.x + 2, folder_area.y, folder_area.width.saturating_sub(2), 1);
+                render_input(f, folder, folder_in, folder_active);
+
+                let suggestions = filter_branches(branches, &branch.text);
+                let width = list_area.width as usize;
+                let height = list_area.height as usize;
+                let offset = selected.saturating_sub(height.saturating_sub(1));
+                let mut lines = Vec::new();
+                if *loading {
+                    lines.push(Line::from(Span::styled(i18n::tr("Chargement…"), dim())));
+                } else {
+                    for (i, br) in suggestions.iter().enumerate().skip(offset).take(height) {
+                        let name_style = if br.remote { Style::new().fg(Color::Magenta) } else { Style::new() };
+                        let mut right = Vec::new();
+                        if let Some(wt_path) = &br.worktree_path {
+                            let fname = wt_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| wt_path.display().to_string());
+                            right.push(Span::styled(format!("⎇ {}", fit(&fname, 20)), dim()));
+                        }
+                        lines.push(list_line(
+                            vec![Span::raw("  "), Span::styled(br.name.clone(), name_style)],
+                            right,
+                            width,
+                            branch_active && i == *selected,
+                        ));
+                    }
+                }
+                f.render_widget(Paragraph::new(lines), list_area);
+                f.render_widget(Paragraph::new(Span::styled(new_worktree_help(), dim())), help);
+            }
+            Modal::OpenWorktree { list, selected, loading, .. } => {
+                let rect = centered(area, OPEN_WORKTREE_SIZE.0, OPEN_WORKTREE_SIZE.1);
+                f.render_widget(Clear, rect);
+                let b = block(i18n::tr("Ouvrir un worktree"), true);
+                let inner = b.inner(rect);
+                f.render_widget(b, rect);
+                let [list_area, help] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+                let width = list_area.width as usize;
+                let height = list_area.height as usize;
+                let offset = selected.saturating_sub(height.saturating_sub(1));
+                let mut lines = Vec::new();
+                if *loading {
+                    lines.push(Line::from(Span::styled(i18n::tr("Chargement…"), dim())));
+                } else if list.is_empty() {
+                    lines.push(Line::from(Span::styled(i18n::tr("Aucun autre worktree"), dim())));
+                } else {
+                    for (i, wt) in list.iter().enumerate().skip(offset).take(height) {
+                        let label = if let Some(b) = &wt.branch {
+                            b.clone()
+                        } else if wt.detached {
+                            let sha: String = wt.head.as_deref().unwrap_or("").chars().take(7).collect();
+                            i18n::trf("HEAD détachée · {sha}", &[("sha", &sha)])
+                        } else {
+                            wt.path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| wt.path.display().to_string())
+                        };
+                        let name_style = if wt.prunable { dim() } else { Style::new().add_modifier(Modifier::BOLD) };
+                        let path_text = util::shorten_home(&wt.path);
+                        let mut right = vec![Span::styled(fit(&path_text, width / 2), dim())];
+                        if wt.prunable {
+                            right.insert(0, Span::styled(format!("{} ", i18n::tr("(supprimé)")), dim()));
+                        }
+                        lines.push(list_line(
+                            vec![Span::styled("⎇ ", dim()), Span::styled(label, name_style)],
+                            right,
+                            width,
+                            i == *selected,
+                        ));
+                    }
+                }
+                f.render_widget(Paragraph::new(lines), list_area);
+                f.render_widget(Paragraph::new(Span::styled(open_worktree_help(), dim())), help);
+            }
             Modal::RenameTab { input, .. } => {
                 let rect = centered(area, RENAME_TAB_SIZE.0, RENAME_TAB_SIZE.1);
                 f.render_widget(Clear, rect);
@@ -2149,6 +2261,15 @@ impl App {
                     let mark = if branch.current { Span::styled("✓ ", Style::new().fg(Color::Green)) } else { Span::raw("  ") };
                     let name_style = if branch.remote { Style::new().fg(Color::Magenta) } else { Style::new().add_modifier(Modifier::BOLD) };
                     let mut right = Vec::new();
+                    if !branch.current {
+                        if let Some(wt_path) = &branch.worktree_path {
+                            let fname = wt_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| wt_path.display().to_string());
+                            right.push(Span::styled(format!("⎇ {} ", fit(&fname, 18)), Style::new().fg(ACCENT)));
+                        }
+                    }
                     if branch.merged && !branch.current && !branch.remote {
                         right.push(Span::styled(format!("{} ", i18n::tr("fusionnée")), Style::new().fg(Color::Green)));
                     }
@@ -3268,6 +3389,14 @@ fn add_project_help() -> &'static str {
     i18n::tr("Tab : compléter · Entrée : ajouter · Échap : annuler")
 }
 
+fn new_worktree_help() -> &'static str {
+    i18n::tr("Tab : compléter / champ suivant · ↑↓ : branches · Entrée : créer · Échap")
+}
+
+fn open_worktree_help() -> &'static str {
+    i18n::tr("↑↓ choisir · Entrée ouvrir · Échap fermer")
+}
+
 fn rename_tab_help() -> &'static str {
     i18n::tr("Entrée : valider · Échap : annuler · vide : nom automatique")
 }
@@ -3278,7 +3407,7 @@ fn branches_hint() -> &'static str {
 
 fn branches_help_lines() -> Vec<Line<'static>> {
     vec![
-        Line::from(Span::styled(i18n::tr("Entrée : basculer (ou créer) · Ctrl+N : créer « filtre »"), dim())),
+        Line::from(Span::styled(i18n::tr("Entrée : basculer/créer · Ctrl+N : créer · Ctrl+W : worktree"), dim())),
         Line::from(Span::styled(i18n::tr("Ctrl+F : fusionner dans la branche courante · Ctrl+D : supprimer · Échap"), dim())),
     ]
 }
@@ -3483,6 +3612,10 @@ mod tests {
                 // Ajout de projet et renommage d'onglet : 1 ligne d'aide.
                 let add_inner_w = (ADD_PROJECT_SIZE.0 - 2) as usize;
                 assert!(add_project_help().width() <= add_inner_w, "{lang:?} aide ajout projet trop large");
+                let wt_new_inner_w = (NEW_WORKTREE_SIZE.0 - 2) as usize;
+                assert!(new_worktree_help().width() <= wt_new_inner_w, "{lang:?} aide nouveau worktree trop large");
+                let wt_open_inner_w = (OPEN_WORKTREE_SIZE.0 - 2) as usize;
+                assert!(open_worktree_help().width() <= wt_open_inner_w, "{lang:?} aide ouvrir worktree trop large");
                 let rename_inner_w = (RENAME_TAB_SIZE.0 - 2) as usize;
                 assert!(rename_tab_help().width() <= rename_inner_w, "{lang:?} aide renommage onglet trop large");
 

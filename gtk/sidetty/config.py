@@ -78,6 +78,8 @@ DEFAULT_SETTINGS = {
     "path_links": "preview",
     # Commandes personnalisées (tables [[commands]] : name, run, placement).
     "commands": [],
+    # Commande préremplie (sans Entrée) dans le premier terminal d'un worktree créé.
+    "worktree_prefill": None,
 }
 
 
@@ -222,6 +224,15 @@ def load_settings(config_dir=None):
     else:
         print(tr("commands invalide : tableau [[commands]] attendu"), file=sys.stderr)
     settings["commands"] = commands
+    raw_prefill = settings.get("worktree_prefill")
+    if raw_prefill is None:
+        settings["worktree_prefill"] = None
+    elif isinstance(raw_prefill, str):
+        trimmed = raw_prefill.strip()
+        settings["worktree_prefill"] = trimmed or None
+    else:
+        print(tr("worktree_prefill invalide : chaîne attendue"), file=sys.stderr)
+        settings["worktree_prefill"] = None
     if not settings.get("font"):
         settings["font"] = system_monospace_font()
     return settings

@@ -150,6 +150,7 @@ class Branch:
     merged: bool
     date: int
     subject: str
+    worktree_path: str | None = None
 
 
 @dataclass
@@ -292,6 +293,7 @@ class Repo:
         self.path = os.path.abspath(path)
         self.root = None
         self.git_dir = None
+        self.worktree_of = None
         self.discovered = False
         self.lock = threading.Lock()  # sérialise les opérations qui écrivent
 
@@ -304,8 +306,11 @@ class Repo:
             out = run_git(["rev-parse", "--show-toplevel", "--absolute-git-dir"], self.path, timeout=10)
             lines = _decode(out.stdout).splitlines()
             self.root, self.git_dir = lines[0], lines[1]
+            from . import worktree as worktree_mod
+            main_repo = worktree_mod.detect_main_repo(self.root)
+            self.worktree_of = os.path.realpath(main_repo) if main_repo else None
         except (GitError, IndexError):
-            self.root = self.git_dir = None
+            self.root = self.git_dir = self.worktree_of = None
         self.discovered = True
         return self.is_repo
 
@@ -440,7 +445,7 @@ class Repo:
     # -- branches ------------------------------------------------------------ #
 
     def branches(self):
-        fmt = "%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(committerdate:unix)%00%(contents:subject)"
+        fmt = "%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(committerdate:unix)%00%(contents:subject)%00%(worktreepath)"
         out = self.git("for-each-ref", "--sort=-committerdate", f"--format={fmt}", "refs/heads", "refs/remotes")
         merged = set()
         if self.has_head():
@@ -451,6 +456,7 @@ class Repo:
             if len(parts) < 6:
                 continue
             full, short, head, upstream, date, subject = parts[:6]
+            wt_path = parts[6] if len(parts) >= 7 and parts[6] else None
             if full.startswith("refs/remotes/") and full.endswith("/HEAD"):
                 continue
             result.append(
@@ -462,6 +468,7 @@ class Repo:
                     merged=full in merged,
                     date=int(date or 0),
                     subject=subject,
+                    worktree_path=wt_path,
                 )
             )
         return result

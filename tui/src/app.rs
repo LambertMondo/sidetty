@@ -41,6 +41,7 @@ use crate::setup::{self, SetupAction, SetupOutcome, SetupState};
 use crate::state::{self, Session, SessionTab, State};
 use crate::ui;
 use crate::util;
+use crate::worktree::{self, AddMode, Worktree};
 
 const POLL_OTHERS: Duration = Duration::from_secs(30);
 const QUIET_AFTER: Duration = Duration::from_secs(4);
@@ -210,6 +211,9 @@ pub enum GitMsg {
     Document { project: PathBuf, key: String, result: Result<String, String> },
     AiMessage { project: PathBuf, result: Result<String, String> },
     CommitLookup { project: PathBuf, sha: String, commit: Option<Commit> },
+    Worktrees { project: PathBuf, main_repo: PathBuf, result: Result<Vec<Worktree>, String> },
+    WorktreeAdded { project: PathBuf, main_repo: PathBuf, folder: PathBuf, result: Result<String, String> },
+    WorktreeRemoved { project: PathBuf, main_repo: PathBuf, name: String, result: Result<String, String> },
 }
 
 pub type GraphKey = (u64, Option<String>, Option<String>, bool);
@@ -253,6 +257,7 @@ pub struct Project {
     pub path: PathBuf,
     pub name: String,
     pub repo: Option<Repo>,
+    pub worktree_of: Option<PathBuf>,
     pub discovered: bool,
     pub status: Option<Status>,
     pub tabs: Vec<Tab>,
@@ -299,6 +304,7 @@ impl Project {
         let now = Instant::now();
         Project {
             repo: None,
+            worktree_of: None,
             discovered: false,
             path,
             name,
@@ -542,6 +548,7 @@ pub enum Pending {
     AbortOperation(String),
     WriteInstructions(PathBuf),
     StopAgent { agent: Agent, force: bool },
+    RemoveWorktree { path: PathBuf, main_repo: PathBuf, check_running: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -579,11 +586,28 @@ pub struct Hint {
     pub end: Point,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WorktreeField {
+    Branch,
+    Folder,
+}
+
 pub enum Modal {
     None,
     Message { input: TextInput, amend: bool },
     Branches { filter: TextInput, list: Vec<Branch>, selected: usize, loading: bool },
     AddProject { input: TextInput },
+    NewWorktree {
+        branch: TextInput,
+        folder: TextInput,
+        folder_edited: bool,
+        focus: WorktreeField,
+        main_repo: PathBuf,
+        branches: Vec<Branch>,
+        selected: usize,
+        loading: bool,
+    },
+    OpenWorktree { list: Vec<Worktree>, selected: usize, loading: bool, main_repo: PathBuf },
     Confirm { title: String, body: String, action: Pending },
     Error { title: String, body: String, scroll: u16 },
     Help,
@@ -638,6 +662,9 @@ pub enum Action {
     AddProject,
     NextProject,
     PrevProject,
+    NewWorktree,
+    OpenWorktree,
+    RemoveWorktree,
     OpenProject(usize),
     AgentsFocus,
     OpenAgent(String),
@@ -1055,6 +1082,71 @@ impl App {
             self.activate(index);
         }
         self.save_state();
+    }
+
+    /// Ajoute un projet worktree juste après son dépôt principal et ses autres worktrees.
+    /// Si `prefill` est fourni (réglage `worktree_prefill`), la commande est tapée sans Entrée
+    /// dans le premier terminal nouvellement ouvert.
+    pub fn add_worktree_project(&mut self, path: &Path, main_repo: Option<&Path>, prefill: Option<&str>, activate: bool) {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let main_canon = main_repo.map(|m| m.canonicalize().unwrap_or_else(|_| m.to_path_buf()));
+        let (index, newly_added) = match self.project_index(&path) {
+            Some(i) => {
+                if self.projects[i].worktree_of.is_none() {
+                    self.projects[i].worktree_of = main_canon;
+                }
+                (i, false)
+            }
+            None => {
+                let pairs: Vec<(PathBuf, Option<PathBuf>)> =
+                    self.projects.iter().map(|p| (p.path.clone(), p.worktree_of.clone())).collect();
+                let insert_at = main_canon
+                    .as_deref()
+                    .map(|m| worktree::insert_index(&pairs, m))
+                    .unwrap_or(self.projects.len());
+                let mut proj = Project::new(path);
+                proj.worktree_of = main_canon;
+                self.projects.insert(insert_at, proj);
+                if let Some(a) = self.active {
+                    if a >= insert_at {
+                        self.active = Some(a + 1);
+                    }
+                }
+                if self.sel_project >= insert_at {
+                    self.sel_project += 1;
+                }
+                (insert_at, true)
+            }
+        };
+        self.request_refresh(index, Duration::ZERO, false);
+        if activate {
+            self.activate(index);
+            if newly_added {
+                if let Some(cmd) = prefill.filter(|s| !s.is_empty()) {
+                    if let Some(pane) = self.active_pane().and_then(|id| self.panes.get(&id)) {
+                        pane.write(cmd.as_bytes().to_vec());
+                    }
+                }
+            }
+        }
+        self.save_state();
+    }
+
+    fn close_project_terminals(&mut self, path: &Path) {
+        let ids: Vec<PaneId> = self.pane_project.iter().filter(|(_, p)| p.as_path() == path).map(|(id, _)| *id).collect();
+        for id in ids {
+            if matches!(self.modal, Modal::Search { pane, .. } if pane == id) {
+                self.modal = Modal::None;
+            }
+            self.pane_project.remove(&id);
+            self.panes.remove(&id);
+            self.forget_pane_ui(id);
+        }
+        if let Some(index) = self.project_index(path) {
+            let project = &mut self.projects[index];
+            project.tabs.retain(|t| !matches!(t, Tab::Term { .. }));
+            project.active_tab = project.active_tab.min(project.tabs.len().saturating_sub(1));
+        }
     }
 
     pub fn activate(&mut self, index: usize) {
@@ -3538,6 +3630,7 @@ impl App {
                 let p = &mut self.projects[index];
                 p.inflight = false;
                 p.discovered = true;
+                p.worktree_of = repo.as_ref().and_then(|r| r.worktree_of.clone());
                 p.repo = repo;
                 p.next_auto = Instant::now() + (cost * 6).min(Duration::from_secs(30));
                 match status {
@@ -3609,12 +3702,21 @@ impl App {
                     return;
                 }
                 match result {
-                    Ok(branches) => {
-                        if let Modal::Branches { list, loading, .. } = &mut self.modal {
+                    Ok(branches) => match &mut self.modal {
+                        Modal::Branches { list, loading, .. } => {
                             *list = branches;
                             *loading = false;
                         }
-                    }
+                        Modal::NewWorktree { branch, folder, folder_edited, main_repo, branches: list, loading, .. } => {
+                            *list = branches;
+                            *loading = false;
+                            if !*folder_edited {
+                                let text = default_worktree_folder_text(main_repo, &branch.text, list);
+                                *folder = TextInput::new(&text);
+                            }
+                        }
+                        _ => {}
+                    },
                     Err(e) => self.error(i18n::tr("Branches"), &e),
                 }
             }
@@ -3659,6 +3761,59 @@ impl App {
                     match commit {
                         Some(c) => self.open_commit(c),
                         None => self.toast(i18n::trf("Commit introuvable : {sha}", &[("sha", &sha)])),
+                    }
+                }
+            }
+            GitMsg::Worktrees { project, main_repo, result } => {
+                if self.project().map(|p| p.path != project).unwrap_or(true) {
+                    return;
+                }
+                match result {
+                    Ok(worktrees) => {
+                        let open_paths: Vec<PathBuf> = self.projects.iter().map(|p| p.path.clone()).collect();
+                        let filtered = worktree::filter_openable_worktrees(worktrees, &main_repo, &open_paths);
+                        if let Modal::OpenWorktree { list, selected, loading, .. } = &mut self.modal {
+                            *list = filtered;
+                            *selected = 0;
+                            *loading = false;
+                        }
+                    }
+                    Err(e) => {
+                        self.modal = Modal::None;
+                        self.error(i18n::tr("Ouvrir un worktree"), &e);
+                    }
+                }
+            }
+            GitMsg::WorktreeAdded { project, main_repo, folder, result } => {
+                self.busy = self.busy.saturating_sub(1);
+                match result {
+                    Ok(_) => {
+                        let prefill = self.settings.worktree_prefill.clone();
+                        self.add_worktree_project(&folder, Some(&main_repo), prefill.as_deref(), true);
+                        self.focus = Focus::Main;
+                        if let Some(i) = self.project_index(&project) {
+                            self.request_refresh(i, Duration::ZERO, false);
+                        }
+                        self.toast(i18n::trf("Worktree créé : {path}", &[("path", &util::shorten_home(&folder))]));
+                    }
+                    Err(e) => self.error(&i18n::trf("{op} : échec", &[("op", i18n::tr("Nouveau worktree"))]), &e),
+                }
+            }
+            GitMsg::WorktreeRemoved { project, main_repo, name, result } => {
+                self.busy = self.busy.saturating_sub(1);
+                match result {
+                    Ok(_) => {
+                        self.remove_project(&project);
+                        if let Some(i) = self.project_index(&main_repo) {
+                            self.request_refresh(i, Duration::ZERO, false);
+                        }
+                        self.toast(i18n::trf("Worktree supprimé : {name}", &[("name", &name)]));
+                    }
+                    Err(e) => {
+                        self.error(&i18n::trf("{op} : échec", &[("op", i18n::tr("Suppression du worktree"))]), &e);
+                        if let Some(i) = self.project_index(&project) {
+                            self.request_refresh(i, Duration::ZERO, false);
+                        }
                     }
                 }
             }
@@ -3897,6 +4052,23 @@ impl App {
         match &mut self.modal {
             Modal::Message { input, .. } => input.insert_str(text),
             Modal::AddProject { input } => input.insert_str(text.trim()),
+            Modal::NewWorktree { branch, folder, folder_edited, focus, main_repo, branches, selected, .. } => {
+                let cleaned = text.trim();
+                match focus {
+                    WorktreeField::Branch => {
+                        branch.insert_str(cleaned);
+                        *selected = 0;
+                        if !*folder_edited {
+                            let f = default_worktree_folder_text(main_repo, &branch.text, branches);
+                            *folder = TextInput::new(&f);
+                        }
+                    }
+                    WorktreeField::Folder => {
+                        folder.insert_str(cleaned);
+                        *folder_edited = true;
+                    }
+                }
+            }
             Modal::RenameTab { input, .. } => input.insert_str(text.replace(['\r', '\n'], " ").trim()),
             Modal::Branches { filter, .. } => filter.insert_str(text.trim()),
             Modal::QuickOpen { project, filter, results, selected, .. } => {
@@ -4084,6 +4256,11 @@ impl App {
         v.push(e(i18n::tr("Projet : ajouter un dossier…"), i18n::tr("Alt+Maj+O"), Action::AddProject));
         v.push(e(i18n::tr("Projet : suivant"), i18n::tr("Alt+Maj+PgSuiv"), Action::NextProject));
         v.push(e(i18n::tr("Projet : précédent"), i18n::tr("Alt+Maj+PgPréc"), Action::PrevProject));
+        v.push(e(i18n::tr("Projet : nouveau worktree…"), "", Action::NewWorktree));
+        v.push(e(i18n::tr("Projet : ouvrir un worktree…"), "", Action::OpenWorktree));
+        if self.project().is_some_and(|p| p.worktree_of.is_some()) {
+            v.push(e(i18n::tr("Projet : supprimer le worktree…"), "", Action::RemoveWorktree));
+        }
         for (i, p) in self.projects.iter().enumerate() {
             v.push(e(i18n::trf("Projet : ouvrir « {name} »", &[("name", &p.name)]), "", Action::OpenProject(i)));
         }
@@ -4229,6 +4406,9 @@ impl App {
             Action::AddProject => self.open_add_project(),
             Action::NextProject => self.cycle_project(1),
             Action::PrevProject => self.cycle_project(-1),
+            Action::NewWorktree => self.open_new_worktree(None, None),
+            Action::OpenWorktree => self.open_worktree_picker(),
+            Action::RemoveWorktree => self.ask_remove_worktree(),
             Action::OpenProject(i) => {
                 self.set_sidebar_collapsed(false);
                 self.activate(i);
@@ -4423,6 +4603,132 @@ impl App {
             text.push('/');
         }
         self.modal = Modal::AddProject { input: TextInput::new(&text) };
+    }
+
+    fn open_or_activate_worktree(&mut self, wt_path: &Path) {
+        let canon = wt_path.canonicalize().unwrap_or_else(|_| wt_path.to_path_buf());
+        if let Some(i) = self.project_index(&canon) {
+            self.set_sidebar_collapsed(false);
+            self.activate(i);
+            self.focus = Focus::Main;
+            return;
+        }
+        if !canon.is_dir() {
+            self.toast(i18n::tr("Ce dossier n'existe pas"));
+            return;
+        }
+        let main_repo = self.project().and_then(|p| {
+            p.worktree_of
+                .clone()
+                .or_else(|| p.repo.as_ref().map(|r| r.root.canonicalize().unwrap_or_else(|_| r.root.clone())))
+        });
+        let main_for_wt = main_repo.filter(|m| m != &canon);
+        self.set_sidebar_collapsed(false);
+        self.add_worktree_project(&canon, main_for_wt.as_deref(), None, true);
+        self.focus = Focus::Main;
+    }
+
+    fn open_new_worktree(&mut self, initial_branch: Option<&str>, initial_branches: Option<Vec<Branch>>) {
+        let Some(project) = self.project() else { return };
+        let Some(repo) = project.repo.clone() else {
+            if project.discovered {
+                self.toast(i18n::tr("Ce dossier n'est pas un dépôt git"));
+            } else {
+                self.toast(i18n::tr("Lecture du dépôt…"));
+            }
+            return;
+        };
+        let path = project.path.clone();
+        let main_repo = project
+            .worktree_of
+            .clone()
+            .unwrap_or_else(|| repo.root.canonicalize().unwrap_or_else(|_| repo.root.clone()));
+        let branch_text = initial_branch.unwrap_or("").trim();
+        let branches = initial_branches.clone().unwrap_or_default();
+        let folder_text = default_worktree_folder_text(&main_repo, branch_text, &branches);
+        let loading = initial_branches.is_none();
+        self.modal = Modal::NewWorktree {
+            branch: TextInput::new(branch_text),
+            folder: TextInput::new(&folder_text),
+            folder_edited: false,
+            focus: WorktreeField::Branch,
+            main_repo,
+            branches,
+            selected: 0,
+            loading,
+        };
+        if loading {
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let result = repo.branches();
+                let _ = tx.send(AppEvent::Git(GitMsg::Branches { project: path, result }));
+            });
+        }
+        self.dirty = true;
+    }
+
+    fn submit_new_worktree(&mut self, branch: String, folder_text: String, main_repo: PathBuf, branches: Vec<Branch>) {
+        let Some(project) = self.project() else { return };
+        let Some(repo) = project.repo.clone() else { return };
+        let branch = branch.trim().to_string();
+        let folder = util::expand_path(folder_text.trim());
+        if branch.is_empty() || folder.as_os_str().is_empty() {
+            return;
+        }
+        let mode = compute_worktree_mode(&branch, &branches);
+        let path = project.path.clone();
+        let lock = project.write_lock.clone();
+        let tx = self.tx.clone();
+        self.busy += 1;
+        self.dirty = true;
+        thread::spawn(move || {
+            let result = {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                worktree::add_worktree(&repo.root, &branch, &folder, mode)
+            };
+            let _ = tx.send(AppEvent::Git(GitMsg::WorktreeAdded { project: path, main_repo, folder, result }));
+        });
+    }
+
+    fn open_worktree_picker(&mut self) {
+        let Some(project) = self.project() else { return };
+        let Some(repo) = project.repo.clone() else {
+            if project.discovered {
+                self.toast(i18n::tr("Ce dossier n'est pas un dépôt git"));
+            } else {
+                self.toast(i18n::tr("Lecture du dépôt…"));
+            }
+            return;
+        };
+        let main_repo = project
+            .worktree_of
+            .clone()
+            .unwrap_or_else(|| repo.root.canonicalize().unwrap_or_else(|_| repo.root.clone()));
+        let path = project.path.clone();
+        let tx = self.tx.clone();
+        self.modal = Modal::OpenWorktree { list: Vec::new(), selected: 0, loading: true, main_repo: main_repo.clone() };
+        thread::spawn(move || {
+            let result = worktree::list_worktrees(&repo.root);
+            let _ = tx.send(AppEvent::Git(GitMsg::Worktrees { project: path, main_repo, result }));
+        });
+        self.dirty = true;
+    }
+
+    fn ask_remove_worktree(&mut self) {
+        let Some(project) = self.project() else { return };
+        let Some(main_repo) = project.worktree_of.clone() else { return };
+        let path = project.path.clone();
+        let name = project.name.clone();
+        let branch = project.status.as_ref().and_then(|s| s.branch.clone()).unwrap_or_else(|| "HEAD".into());
+        self.modal = Modal::Confirm {
+            title: i18n::trf("Supprimer le worktree {name} ?", &[("name", &name)]),
+            body: i18n::trf(
+                "Le dossier {path} sera effacé. La branche {branch} est conservée.",
+                &[("path", &util::shorten_home(&path)), ("branch", &branch)],
+            ),
+            action: Pending::RemoveWorktree { path, main_repo, check_running: true },
+        };
+        self.dirty = true;
     }
 
     fn handle_doc_key(&mut self, key: KeyEvent) {
@@ -4936,6 +5242,117 @@ impl App {
                     self.modal = Modal::AddProject { input };
                 }
             },
+            Modal::NewWorktree {
+                mut branch,
+                mut folder,
+                mut folder_edited,
+                mut focus,
+                main_repo,
+                branches,
+                mut selected,
+                loading,
+            } => {
+                let suggestions = filter_branches(&branches, &branch.text);
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::BackTab => {
+                        focus = match focus {
+                            WorktreeField::Branch => WorktreeField::Folder,
+                            WorktreeField::Folder => WorktreeField::Branch,
+                        };
+                    }
+                    KeyCode::Tab => match focus {
+                        WorktreeField::Branch => {
+                            if let Some(cand) = suggestions.get(selected) {
+                                if branch.text != cand.name {
+                                    branch = TextInput::new(&cand.name);
+                                    selected = 0;
+                                    if !folder_edited {
+                                        let f = default_worktree_folder_text(&main_repo, &branch.text, &branches);
+                                        folder = TextInput::new(&f);
+                                    }
+                                } else {
+                                    focus = WorktreeField::Folder;
+                                }
+                            } else {
+                                focus = WorktreeField::Folder;
+                            }
+                        }
+                        WorktreeField::Folder => {
+                            focus = WorktreeField::Branch;
+                        }
+                    },
+                    KeyCode::Down if focus == WorktreeField::Branch => {
+                        selected = (selected + 1).min(suggestions.len().saturating_sub(1));
+                    }
+                    KeyCode::Up if focus == WorktreeField::Branch => {
+                        selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Enter => {
+                        if branch.text.trim().is_empty() {
+                            if let Some(cand) = suggestions.get(selected) {
+                                branch = TextInput::new(&cand.name);
+                                selected = 0;
+                                if !folder_edited {
+                                    let f = default_worktree_folder_text(&main_repo, &branch.text, &branches);
+                                    folder = TextInput::new(&f);
+                                }
+                                focus = WorktreeField::Folder;
+                            }
+                        } else if !folder.text.trim().is_empty() {
+                            self.submit_new_worktree(branch.text, folder.text, main_repo, branches);
+                            return;
+                        } else {
+                            focus = WorktreeField::Folder;
+                        }
+                    }
+                    _ => match focus {
+                        WorktreeField::Branch => {
+                            let prev = branch.text.clone();
+                            if branch.edit(&key) && branch.text != prev {
+                                selected = 0;
+                                if !folder_edited {
+                                    let f = default_worktree_folder_text(&main_repo, &branch.text, &branches);
+                                    folder = TextInput::new(&f);
+                                }
+                            }
+                        }
+                        WorktreeField::Folder => {
+                            let prev = folder.text.clone();
+                            if folder.edit(&key) && folder.text != prev {
+                                folder_edited = true;
+                            }
+                        }
+                    },
+                }
+                self.modal = Modal::NewWorktree { branch, folder, folder_edited, focus, main_repo, branches, selected, loading };
+            }
+            Modal::OpenWorktree { list, mut selected, loading, main_repo } => match key.code {
+                KeyCode::Esc => return,
+                KeyCode::Down => {
+                    selected = (selected + 1).min(list.len().saturating_sub(1));
+                    self.modal = Modal::OpenWorktree { list, selected, loading, main_repo };
+                }
+                KeyCode::Up => {
+                    selected = selected.saturating_sub(1);
+                    self.modal = Modal::OpenWorktree { list, selected, loading, main_repo };
+                }
+                KeyCode::Enter => {
+                    if let Some(wt) = list.get(selected) {
+                        if wt.prunable || !wt.path.is_dir() {
+                            self.toast(i18n::tr("Ce dossier n'existe pas"));
+                            self.modal = Modal::OpenWorktree { list, selected, loading, main_repo };
+                            return;
+                        }
+                        let path = wt.path.clone();
+                        self.add_worktree_project(&path, Some(&main_repo), None, true);
+                        self.focus = Focus::Main;
+                    }
+                }
+                _ => {
+                    self.modal = Modal::OpenWorktree { list, selected, loading, main_repo };
+                }
+            },
             Modal::Branches { mut filter, list, mut selected, loading } => {
                 let visible: Vec<&Branch> = filter_branches(&list, &filter.text);
                 match key.code {
@@ -4946,12 +5363,27 @@ impl App {
                         let name = filter.text.trim().to_string();
                         if let Some(branch) = visible.get(selected) {
                             if !branch.current {
-                                let b = (*branch).clone();
-                                self.switch_branch(b);
+                                if let Some(wt_path) = branch.worktree_path.clone() {
+                                    self.open_or_activate_worktree(&wt_path);
+                                } else {
+                                    let b = (*branch).clone();
+                                    self.switch_branch(b);
+                                }
                             }
                         } else if !name.is_empty() {
                             self.create_branch(name);
                         }
+                        return;
+                    }
+                    KeyCode::Char('w') if ctrl => {
+                        let initial = visible
+                            .get(selected)
+                            .map(|b| b.name.clone())
+                            .or_else(|| {
+                                let t = filter.text.trim();
+                                (!t.is_empty()).then(|| t.to_string())
+                            });
+                        self.open_new_worktree(initial.as_deref(), Some(list));
                         return;
                     }
                     KeyCode::Char('n') if ctrl => {
@@ -5382,6 +5814,58 @@ impl App {
                     self.toast(err.user_message());
                 }
             },
+            Pending::RemoveWorktree { path, main_repo, check_running } => {
+                if check_running {
+                    let running: Vec<String> = self
+                        .pane_project
+                        .iter()
+                        .filter(|(_, pp)| pp.as_path() == path.as_path())
+                        .filter_map(|(id, _)| self.panes.get(id).and_then(|pane| pane.foreground_process()))
+                        .collect();
+                    if !running.is_empty() {
+                        let (title, body) = if running.len() == 1 {
+                            (
+                                i18n::tr("Fermer ce terminal ?").into(),
+                                i18n::trf("« {name} » est encore en cours d'exécution.", &[("name", &running[0])]),
+                            )
+                        } else {
+                            let mut uniq = running;
+                            uniq.sort();
+                            uniq.dedup();
+                            (
+                                i18n::tr("Fermer cet onglet ?").into(),
+                                i18n::trf("Toujours en cours d'exécution : {list}.", &[("list", &uniq.join(", "))]),
+                            )
+                        };
+                        self.modal = Modal::Confirm {
+                            title,
+                            body,
+                            action: Pending::RemoveWorktree { path, main_repo, check_running: false },
+                        };
+                        return;
+                    }
+                }
+                let name = self
+                    .project_index(&path)
+                    .map(|i| self.projects[i].name.clone())
+                    .unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                let lock = self
+                    .project_index(&main_repo)
+                    .or_else(|| self.project_index(&path))
+                    .map(|i| self.projects[i].write_lock.clone())
+                    .unwrap_or_else(|| Arc::new(Mutex::new(())));
+                self.close_project_terminals(&path);
+                let tx = self.tx.clone();
+                self.busy += 1;
+                self.dirty = true;
+                thread::spawn(move || {
+                    let result = {
+                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        worktree::remove_worktree(&main_repo, &path)
+                    };
+                    let _ = tx.send(AppEvent::Git(GitMsg::WorktreeRemoved { project: path, main_repo, name, result }));
+                });
+            }
         }
     }
 
@@ -5588,6 +6072,18 @@ impl App {
                     Modal::ProjectSearch { .. } => {
                         if let Modal::ProjectSearch { matches, selected, .. } = &mut self.modal {
                             let max = matches.len().saturating_sub(1);
+                            *selected = if up { selected.saturating_sub(1) } else { (*selected + 1).min(max) };
+                        }
+                    }
+                    Modal::OpenWorktree { list, .. } => {
+                        let max = list.len().saturating_sub(1);
+                        if let Modal::OpenWorktree { selected, .. } = &mut self.modal {
+                            *selected = if up { selected.saturating_sub(1) } else { (*selected + 1).min(max) };
+                        }
+                    }
+                    Modal::NewWorktree { branch, branches, .. } => {
+                        let max = filter_branches(branches, &branch.text).len().saturating_sub(1);
+                        if let Modal::NewWorktree { selected, .. } = &mut self.modal {
                             *selected = if up { selected.saturating_sub(1) } else { (*selected + 1).min(max) };
                         }
                     }
@@ -6205,6 +6701,22 @@ fn git_status_sig(repo: Option<&Repo>, status: Option<&Status>) -> u64 {
         false.hash(&mut h);
     }
     h.finish()
+}
+
+fn compute_worktree_mode(branch: &str, branches: &[Branch]) -> AddMode {
+    let locals: Vec<&str> = branches.iter().filter(|b| !b.remote).map(|b| b.name.as_str()).collect();
+    let remotes: Vec<&str> = branches.iter().filter(|b| b.remote).map(|b| b.name.as_str()).collect();
+    worktree::resolve_add_mode(branch, &locals, &remotes)
+}
+
+fn default_worktree_folder_text(main_repo: &Path, branch: &str, branches: &[Branch]) -> String {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mode = compute_worktree_mode(trimmed, branches);
+    let fb = worktree::folder_branch_name(trimmed, mode);
+    util::shorten_home(&worktree::default_folder(main_repo, fb))
 }
 
 fn git_dir_mtimes(git_dir: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
@@ -7389,5 +7901,42 @@ pub(crate) mod tests {
         app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(app.modal, Modal::None));
         assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn palette_lists_worktree_entries_after_prev_project() {
+        let mut app = test_app_with_projects();
+        // Projet normal : deux entrées worktree après « Projet : précédent », pas « supprimer ».
+        let entries = app.palette_entries(PaletteKind::Commands);
+        let prev_pos = entries.iter().position(|e| matches!(e.action, Action::PrevProject)).unwrap();
+        assert_eq!(entries[prev_pos + 1].label, i18n::tr("Projet : nouveau worktree…"));
+        assert!(matches!(entries[prev_pos + 1].action, Action::NewWorktree));
+        assert_eq!(entries[prev_pos + 2].label, i18n::tr("Projet : ouvrir un worktree…"));
+        assert!(matches!(entries[prev_pos + 2].action, Action::OpenWorktree));
+        assert!(!entries.iter().any(|e| matches!(e.action, Action::RemoveWorktree)));
+
+        // Projet worktree : « Projet : supprimer le worktree… » juste après.
+        app.projects[0].worktree_of = Some(PathBuf::from("/tmp/main-repo"));
+        let entries_wt = app.palette_entries(PaletteKind::Commands);
+        let prev_pos = entries_wt.iter().position(|e| matches!(e.action, Action::PrevProject)).unwrap();
+        assert_eq!(entries_wt[prev_pos + 1].label, i18n::tr("Projet : nouveau worktree…"));
+        assert_eq!(entries_wt[prev_pos + 2].label, i18n::tr("Projet : ouvrir un worktree…"));
+        assert_eq!(entries_wt[prev_pos + 3].label, i18n::tr("Projet : supprimer le worktree…"));
+        assert!(matches!(entries_wt[prev_pos + 3].action, Action::RemoveWorktree));
+    }
+
+    #[test]
+    fn add_worktree_project_inserts_after_main_and_existing_worktrees() {
+        let mut app = test_app_with_projects();
+        let main = app.projects[0].path.clone();
+        let other = app.projects[1].path.clone();
+        let wt1 = PathBuf::from("/tmp/sidetty-wt-a");
+        let wt2 = PathBuf::from("/tmp/sidetty-wt-b");
+        app.add_worktree_project(&wt1, Some(&main), None, false);
+        app.add_worktree_project(&wt2, Some(&main), None, false);
+        let paths: Vec<PathBuf> = app.projects.iter().map(|p| p.path.clone()).collect();
+        assert_eq!(paths, vec![main.clone(), wt1, wt2, other]);
+        assert_eq!(app.projects[1].worktree_of.as_ref(), Some(&main));
+        assert_eq!(app.projects[2].worktree_of.as_ref(), Some(&main));
     }
 }

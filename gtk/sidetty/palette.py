@@ -28,6 +28,9 @@ class PaletteRow(Gtk.ListBoxRow):
         box.append(title)
         box.append(shortcut)
         self.set_child(box)
+        if callback is None:
+            self.set_sensitive(False)
+            self.set_activatable(False)
 
 
 class CommandPalette(Adw.Dialog):
@@ -73,7 +76,7 @@ class CommandPalette(Adw.Dialog):
         rows = []
         row = self.list.get_first_child()
         while row is not None:
-            if isinstance(row, PaletteRow) and row.get_child_visible():
+            if isinstance(row, PaletteRow) and row.get_child_visible() and row.get_sensitive():
                 rows.append(row)
             row = row.get_next_sibling()
         return rows
@@ -133,5 +136,7 @@ class CommandPalette(Adw.Dialog):
 
     def _run(self, row):
         callback = row.callback
+        if callback is None:
+            return
         self.close()
         GLib.idle_add(lambda: (callback(), False)[1])

@@ -23,6 +23,7 @@ mod state;
 mod themes;
 mod ui;
 mod util;
+mod worktree;
 
 use std::io::stdout;
 use std::path::PathBuf;

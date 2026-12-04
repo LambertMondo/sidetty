@@ -20,7 +20,7 @@ class ProjectRow(Gtk.ListBoxRow):
         self.project = project
         self.add_css_class("project-row")
 
-        box = Gtk.Box(spacing=8, margin_start=6, margin_end=2, margin_top=3, margin_bottom=3)
+        self.box = Gtk.Box(spacing=8, margin_start=6, margin_end=2, margin_top=3, margin_bottom=3)
         icon = Gtk.Image(icon_name="folder-symbolic")
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
         self.name = Gtk.Label(label=project.name, xalign=0, ellipsize=Pango.EllipsizeMode.END)
@@ -46,14 +46,18 @@ class ProjectRow(Gtk.ListBoxRow):
         close.connect("clicked", lambda *_: panel.window.remove_project(project))
 
         for widget in (icon, texts, self.dot, self.agents_badge, self.count, close):
-            box.append(widget)
+            self.box.append(widget)
         self.panel = panel
-        self.set_child(box)
+        self.set_child(self.box)
         self.set_tooltip_text(shorten_home(project.path))
         self.refresh()
 
     def refresh(self):
         project = self.project
+        main_repo = getattr(project, "worktree_of", None)
+        is_child_wt = bool(main_repo) and any(p.path == main_repo for p in self.panel.window.projects)
+        self.box.set_margin_start(22 if is_child_wt else 6)
+        self.name.set_label(f"⎇ {project.name}" if is_child_wt else project.name)
         st = project.status
         if not project.repo.discovered:
             self.sub.set_label("…")
@@ -147,17 +151,26 @@ class ProjectsPanel(Gtk.Box):
         self.scroller.set_visible(not self._collapsed)
         self._refresh_header()
 
-    def add(self, project):
+    def add(self, project, index=None):
         row = ProjectRow(project, self)
         self.rows[project.path] = row
-        self.list.append(row)
+        if index is None:
+            self.list.append(row)
+        else:
+            self.list.insert(row, index)
         self._refresh_header()
+        self.refresh_all()
 
     def remove(self, project):
         row = self.rows.pop(project.path, None)
         if row is not None:
             self.list.remove(row)
         self._refresh_header()
+        self.refresh_all()
+
+    def refresh_all(self):
+        for row in self.rows.values():
+            row.refresh()
 
     def update(self, project):
         row = self.rows.get(project.path)

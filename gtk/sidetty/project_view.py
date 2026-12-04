@@ -337,6 +337,18 @@ class ProjectView(Gtk.Box):
             if isinstance(child, AgentView):
                 child.stop()
 
+    def close_all_terminals(self):
+        """Ferme tous les onglets de terminal du projet sans demander confirmation (déjà confirmé)."""
+        pages = []
+        for i in range(self.tab_view.get_n_pages()):
+            page = self.tab_view.get_nth_page(i)
+            child = page.get_child()
+            if isinstance(child, TerminalTab):
+                pages.append((page, child))
+        for page, tab in pages:
+            tab.force_close = True
+            self.tab_view.close_page(page)
+
     def split(self, orientation, cwd=None, initial_input=None):
         tab = self.current_tab()
         if tab is None:

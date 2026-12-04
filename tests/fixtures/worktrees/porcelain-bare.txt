@@ -1,0 +1,7 @@
+worktree /tmp/acme-demo/billing-worker.git
+bare
+
+worktree /tmp/acme-demo/billing-worker.main
+HEAD 57c35d7bf9c2171e1dfa4249c57efbb0a354d680
+branch refs/heads/main
+

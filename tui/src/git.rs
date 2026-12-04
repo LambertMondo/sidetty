@@ -268,6 +268,7 @@ pub struct Branch {
     pub merged: bool,
     pub date: i64,
     pub subject: String,
+    pub worktree_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,6 +400,7 @@ fn parse_decorations(deco: &str) -> Vec<(RefKind, String)> {
 pub struct Repo {
     pub root: PathBuf,
     pub git_dir: PathBuf,
+    pub worktree_of: Option<PathBuf>,
 }
 
 const LOG_FORMAT: &str = "%H%x00%P%x00%an%x00%at%x00%D%x00%s%x1e";
@@ -424,7 +426,10 @@ impl Repo {
         }
         let s = text(&out.stdout);
         let mut lines = s.lines();
-        Some(Repo { root: PathBuf::from(lines.next()?), git_dir: PathBuf::from(lines.next()?) })
+        let root = PathBuf::from(lines.next()?);
+        let git_dir = PathBuf::from(lines.next()?);
+        let worktree_of = crate::worktree::detect_main_repo(&root).map(|p| p.canonicalize().unwrap_or(p));
+        Some(Repo { root, git_dir, worktree_of })
     }
 
     fn git(&self, args: &[&str]) -> GitResult<String> {
@@ -601,7 +606,7 @@ impl Repo {
     // -- branches ------------------------------------------------------------ //
 
     pub fn branches(&self) -> GitResult<Vec<Branch>> {
-        let fmt = "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(committerdate:unix)%00%(contents:subject)";
+        let fmt = "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(committerdate:unix)%00%(contents:subject)%00%(worktreepath)";
         let out = self.git(&["for-each-ref", "--sort=-committerdate", fmt, "refs/heads", "refs/remotes"])?;
         let merged: Vec<String> = if self.has_head() {
             self.git(&["for-each-ref", "--merged=HEAD", "--format=%(refname)", "refs/heads"])
@@ -624,6 +629,7 @@ impl Repo {
                 merged: merged.iter().any(|m| m == p[0]),
                 date: p[4].parse().unwrap_or(0),
                 subject: p[5].to_string(),
+                worktree_path: p.get(6).filter(|s| !s.is_empty()).map(PathBuf::from),
             });
         }
         result.sort_by_key(|b| (b.remote, !b.current));
@@ -992,5 +998,51 @@ mod tests {
         assert!(repo.lookup_commit(&blob_sha).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn branches_report_worktree_path_and_discover_sets_worktree_of() {
+        let base = std::env::temp_dir().join(format!("sidetty-git-wt-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let main_dir = base.join("acme-api");
+        let wt_dir = base.join("acme-api.feat-wt");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        let git_ok = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git_ok(&main_dir, &["init", "-b", "main", "-q"]);
+        std::fs::write(main_dir.join("a.txt"), "ok\n").unwrap();
+        git_ok(&main_dir, &["add", "a.txt"]);
+        git_ok(&main_dir, &["commit", "-q", "-m", "init"]);
+        git_ok(&main_dir, &["branch", "libre"]);
+        git_ok(&main_dir, &["worktree", "add", "-q", "-b", "feat-wt", wt_dir.to_str().unwrap()]);
+
+        let main_repo = Repo::discover(&main_dir).unwrap();
+        let wt_repo = Repo::discover(&wt_dir).unwrap();
+        assert_eq!(main_repo.worktree_of, None);
+        assert_eq!(wt_repo.worktree_of, Some(main_dir.canonicalize().unwrap()));
+
+        let branches = main_repo.branches().unwrap();
+        let b_main = branches.iter().find(|b| b.name == "main").unwrap();
+        let b_wt = branches.iter().find(|b| b.name == "feat-wt").unwrap();
+        let b_free = branches.iter().find(|b| b.name == "libre").unwrap();
+        assert!(b_main.current);
+        assert!(!b_wt.current);
+        assert_eq!(
+            b_wt.worktree_path.as_ref().and_then(|p| p.canonicalize().ok()),
+            Some(wt_dir.canonicalize().unwrap())
+        );
+        assert_eq!(b_free.worktree_path, None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
