@@ -215,9 +215,23 @@ pub fn claude_config_dir() -> PathBuf {
 /// Valeur de `SIDETTY_AGENT_CMD` pour les terminaux (§7).
 pub fn agent_cmd() -> String {
     let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
+        .map(|p| exe_for_agent_cmd(&p))
         .unwrap_or_else(|_| "sidetty-tui".to_string());
     format!("{exe} agent")
+}
+
+/// Sous Linux, `current_exe()` lit `/proc/self/exe` : quand le binaire a été remplacé après le
+/// démarrage (une recompilation, par exemple), le chemin renvoyé se termine par « (deleted) ».
+/// Utilisé tel quel, `$SIDETTY_AGENT_CMD` se découpe alors en `<chemin> (deleted) agent` et la
+/// commande échoue. On vise le binaire présent aujourd'hui au même chemin, sinon `sidetty-tui`
+/// cherché dans le PATH.
+fn exe_for_agent_cmd(path: &Path) -> String {
+    let shown = path.display().to_string();
+    match shown.strip_suffix(" (deleted)") {
+        None => shown,
+        Some(original) if Path::new(original).is_file() => original.to_string(),
+        Some(_) => "sidetty-tui".to_string(),
+    }
 }
 
 // ------------------------------------------------------------------ //
@@ -2158,6 +2172,22 @@ mod tests {
 
     fn fixtures_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/agents")
+    }
+
+    #[test]
+    fn agent_cmd_ignores_deleted_suffix_of_replaced_binary() {
+        let tmp = TempDir::new("agent-cmd");
+        let exe = tmp.0.join("sidetty-tui");
+        fs::write(&exe, b"").unwrap();
+        let shown = exe.display().to_string();
+
+        // Binaire intact : chemin inchangé.
+        assert_eq!(exe_for_agent_cmd(&exe), shown);
+        // Binaire remplacé après le démarrage : on vise le nouveau, au même chemin.
+        assert_eq!(exe_for_agent_cmd(Path::new(&format!("{shown} (deleted)"))), shown);
+        // Binaire supprimé sans remplacement : repli sur le PATH.
+        let gone = tmp.0.join("disparu");
+        assert_eq!(exe_for_agent_cmd(Path::new(&format!("{} (deleted)", gone.display()))), "sidetty-tui");
     }
 
     fn copy_tree_templated(src: &Path, dst: &Path, root_str: &str, enc_proj: &str, alive_pid: u32, alive_start: u64) {
