@@ -1,0 +1,12 @@
+scrollback = 10000
+language = "en"
+
+agents = false
+[[commands]]
+name = "Docker"
+run = "lazydocker"
+
+[[commands]]
+name = "Tests"
+run = "bacon test"
+placement = "split"

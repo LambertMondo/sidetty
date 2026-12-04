@@ -2,7 +2,7 @@
 
 import re
 
-from gi.repository import Gtk, Pango
+from gi.repository import Gdk, Gtk, Pango
 
 from .i18n import tr
 from .util import run_async, safe_text
@@ -79,9 +79,10 @@ def render_diff(text):
 class DiffView(Gtk.Box):
     __gtype_name__ = "SidettyDiffView"
 
-    def __init__(self, loader, subtitle):
+    def __init__(self, loader, subtitle, on_edit=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.loader = loader
+        self.on_edit = on_edit
         self._token = None
 
         bar = Gtk.Box(spacing=6)
@@ -127,11 +128,26 @@ class DiffView(Gtk.Box):
             right_margin=12,
         )
         self.view.add_css_class("diff-view")
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self._on_key_pressed)
+        self.view.add_controller(keys)
         scroller = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
         scroller.set_child(self.view)
         self.append(bar)
         self.append(scroller)
         self.reload()
+
+    def focus_view(self):
+        self.view.grab_focus()
+
+    def _on_key_pressed(self, _controller, keyval, _keycode, state):
+        mods = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK)
+        if mods:
+            return False
+        if keyval == Gdk.KEY_e and self.on_edit is not None:
+            self.on_edit()
+            return True
+        return False
 
     def reload(self):
         token = object()

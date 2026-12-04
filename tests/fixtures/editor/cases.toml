@@ -1,0 +1,293 @@
+# Cas partagés de l'ouverture dans l'éditeur.
+# Vérifiés à l'identique par tui/src/editor.rs et gtk/tests/test_editor.py.
+
+# --- Choix de l'éditeur -----------------------------------------------------
+# `config` : valeur de `editor` dans config.toml (déjà découpée) ; `visual` et `env_editor` :
+# variables $VISUAL et $EDITOR ; `in_path` : programmes trouvés dans le PATH.
+# `expected` absent = aucun éditeur.
+
+[[resolve]]
+name = "réglage prioritaire"
+config = ["nvim"]
+visual = "micro"
+env_editor = "nano"
+in_path = ["hx"]
+expected = ["nvim"]
+
+[[resolve]]
+name = "VISUAL avant EDITOR"
+visual = "micro -q"
+env_editor = "nano"
+in_path = ["hx"]
+expected = ["micro", "-q"]
+
+[[resolve]]
+name = "EDITOR"
+env_editor = "vim"
+in_path = ["hx"]
+expected = ["vim"]
+
+[[resolve]]
+name = "VISUAL vide ignoré"
+visual = "  "
+env_editor = "vim"
+expected = ["vim"]
+
+[[resolve]]
+name = "hx trouvé dans le PATH"
+in_path = ["hx"]
+expected = ["hx"]
+
+[[resolve]]
+name = "helix (nom Arch) trouvé dans le PATH"
+in_path = ["helix"]
+expected = ["helix"]
+
+[[resolve]]
+name = "rien"
+in_path = ["nvim"]
+
+# --- Arguments --------------------------------------------------------------
+# `editor` : éditeur résolu ; `file`, `line`, `col` : cible ; `argv` : commande lancée ;
+# `shell` : ligne tapée dans le shell.
+
+[[argv]]
+name = "helix ligne et colonne"
+editor = ["hx"]
+file = "/p/src/app.rs"
+line = 12
+col = 5
+argv = ["hx", "/p/src/app.rs:12:5"]
+shell = "hx /p/src/app.rs:12:5"
+
+[[argv]]
+name = "helix ligne seule"
+editor = ["helix"]
+file = "/p/a.rs"
+line = 7
+argv = ["helix", "/p/a.rs:7"]
+shell = "helix /p/a.rs:7"
+
+[[argv]]
+name = "helix sans ligne"
+editor = ["hx"]
+file = "/p/README.md"
+argv = ["hx", "/p/README.md"]
+shell = "hx /p/README.md"
+
+[[argv]]
+name = "chemin complet de l'éditeur"
+editor = ["/usr/local/bin/hx", "--vsplit"]
+file = "/p/a.rs"
+line = 3
+col = 1
+argv = ["/usr/local/bin/hx", "--vsplit", "/p/a.rs:3:1"]
+shell = "/usr/local/bin/hx --vsplit /p/a.rs:3:1"
+
+[[argv]]
+name = "neovim"
+editor = ["nvim"]
+file = "/p/a.rs"
+line = 3
+col = 9
+argv = ["nvim", "+3", "/p/a.rs"]
+shell = "nvim +3 /p/a.rs"
+
+[[argv]]
+name = "kakoune"
+editor = ["kak"]
+file = "/p/a.rs"
+line = 3
+col = 9
+argv = ["kak", "+3:9", "/p/a.rs"]
+shell = "kak +3:9 /p/a.rs"
+
+[[argv]]
+name = "micro ligne seule"
+editor = ["micro"]
+file = "/p/a.rs"
+line = 3
+argv = ["micro", "+3", "/p/a.rs"]
+shell = "micro +3 /p/a.rs"
+
+[[argv]]
+name = "nano"
+editor = ["nano"]
+file = "/p/a.rs"
+line = 3
+col = 9
+argv = ["nano", "+3,9", "/p/a.rs"]
+shell = "nano +3,9 /p/a.rs"
+
+[[argv]]
+name = "éditeur inconnu"
+editor = ["joe"]
+file = "/p/a.rs"
+line = 3
+col = 9
+argv = ["joe", "+3", "/p/a.rs"]
+shell = "joe +3 /p/a.rs"
+
+[[argv]]
+name = "modèle explicite"
+editor = ["hx", "{file}:{line}:{col}"]
+file = "/p/a.rs"
+line = 4
+argv = ["hx", "/p/a.rs:4:1"]
+shell = "hx /p/a.rs:4:1"
+
+[[argv]]
+name = "modèle sans ligne"
+editor = ["myedit", "--goto={line}", "{file}"]
+file = "/p/a.rs"
+argv = ["myedit", "--goto=1", "/p/a.rs"]
+shell = "myedit '--goto=1' /p/a.rs"
+
+[[argv]]
+name = "espace dans le chemin"
+editor = ["hx"]
+file = "/p/mes notes/a b.md"
+line = 2
+argv = ["hx", "/p/mes notes/a b.md:2"]
+shell = "hx '/p/mes notes/a b.md:2'"
+
+[[argv]]
+name = "apostrophe dans le chemin"
+editor = ["hx"]
+file = "/p/l'été.md"
+argv = ["hx", "/p/l'été.md"]
+shell = "hx '/p/l'\\''été.md'"
+
+[[argv]]
+name = "caractères spéciaux du shell"
+editor = ["hx"]
+file = "/p/$HOME/~a;b&c.md"
+argv = ["hx", "/p/$HOME/~a;b&c.md"]
+shell = "hx '/p/$HOME/~a;b&c.md'"
+
+[[argv]]
+name = "dossier du projet"
+editor = ["hx"]
+file = "/p/acme-api"
+argv = ["hx", "/p/acme-api"]
+shell = "hx /p/acme-api"
+
+# --- Réutilisation d'un éditeur déjà ouvert ----------------------------------
+# `expected` : commande tapée après Échap (sans Entrée) ; absent = pas de réutilisation.
+# `names` : noms de processus qui comptent comme cet éditeur.
+
+[[reuse]]
+name = "helix"
+editor = ["hx"]
+file = "/p/src/app.rs"
+line = 12
+col = 5
+expected = ":open /p/src/app.rs:12:5"
+names = ["hx", "helix"]
+
+[[reuse]]
+name = "helix ligne seule"
+editor = ["helix"]
+file = "/p/a.rs"
+line = 7
+expected = ":open /p/a.rs:7"
+names = ["hx", "helix"]
+
+[[reuse]]
+name = "helix sans ligne"
+editor = ["hx"]
+file = "/p/a.rs"
+expected = ":open /p/a.rs"
+names = ["hx", "helix"]
+
+[[reuse]]
+name = "helix par modèle"
+editor = ["/opt/hx", "{file}:{line}"]
+file = "/p/a.rs"
+line = 2
+expected = ":open /p/a.rs:2"
+names = ["hx", "helix"]
+
+[[reuse]]
+name = "neovim"
+editor = ["nvim"]
+file = "/p/a.rs"
+line = 3
+col = 9
+expected = ":drop +3 /p/a.rs"
+names = ["nvim"]
+
+[[reuse]]
+name = "vi"
+editor = ["vi"]
+file = "/p/a.rs"
+expected = ":drop /p/a.rs"
+names = ["vi", "vim"]
+
+[[reuse]]
+name = "espace : pas de réutilisation"
+editor = ["hx"]
+file = "/p/a b.rs"
+names = ["hx", "helix"]
+
+[[reuse]]
+name = "pourcentage : pas de réutilisation"
+editor = ["hx"]
+file = "/p/100%.md"
+names = ["hx", "helix"]
+
+[[reuse]]
+name = "dièse : pas de réutilisation"
+editor = ["nvim"]
+file = "/p/#a.md"
+names = ["nvim"]
+
+[[reuse]]
+name = "micro ne se réutilise pas"
+editor = ["micro"]
+file = "/p/a.rs"
+names = []
+
+# --- Raccourcis transmis au programme au premier plan ------------------------
+
+[[passthrough]]
+foreground = "hx"
+keys = "CU"
+
+[[passthrough]]
+foreground = "helix"
+keys = "CU"
+
+[[passthrough]]
+foreground = "nvim"
+keys = ""
+
+[[passthrough]]
+keys = ""
+
+# --- Première ligne modifiée d'un diff ----------------------------------------
+# `line` absent = aucune.
+
+[[hunk]]
+name = "modification"
+diff = "diff --git a/a.rs b/a.rs\nindex 1..2 100644\n--- a/a.rs\n+++ b/a.rs\n@@ -10,3 +12,4 @@ fn main() {\n ligne\n+ajout\n@@ -40 +43 @@\n"
+line = 12
+
+[[hunk]]
+name = "fichier créé"
+diff = "--- /dev/null\n+++ b/n.rs\n@@ -0,0 +1,3 @@\n+a\n"
+line = 1
+
+[[hunk]]
+name = "fichier vidé"
+diff = "--- a/v.rs\n+++ b/v.rs\n@@ -1,2 +0,0 @@\n-a\n-b\n"
+line = 1
+
+[[hunk]]
+name = "ligne seule"
+diff = "@@ -5 +7 @@\n-x\n+y\n"
+line = 7
+
+[[hunk]]
+name = "binaire"
+diff = "Binary files a/i.png and b/i.png differ\n"

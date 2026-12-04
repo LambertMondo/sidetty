@@ -1,8 +1,11 @@
 //! État de l'application et gestion des événements (clavier, souris, terminaux, git).
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,8 +23,10 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 
 use crate::agents::{self, Agent, InstructionTarget, LogEntry, LogTailer};
-use crate::config::Settings;
+use crate::config::{PathLinks, Placement, Settings};
+use crate::editor;
 use crate::files::{self, DirEntryItem, DirListing, FileStamp, MdFile, PreviewData};
+use crate::fuzzy;
 use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
 use crate::graph::{self, GraphRow};
 use crate::i18n;
@@ -31,6 +36,7 @@ use crate::links::{self, Link, LinkKind};
 use crate::markdown::{self, Block as MdBlock};
 use crate::themes::{self, Theme};
 use crate::pane::{Pane, PaneId, Size};
+use crate::search::{self, Engine as SearchEngine, Match as SearchMatch, SearchResult};
 use crate::setup::{self, SetupAction, SetupOutcome, SetupState};
 use crate::state::{self, Session, SessionTab, State};
 use crate::ui;
@@ -54,6 +60,12 @@ const AGENTS_ANIM: Duration = Duration::from_millis(250);
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 /// Délai maximal entre deux clics sur un onglet pour ouvrir le renommage.
 const TAB_DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Pause entre Échap et la commande envoyée à un éditeur déjà ouvert.
+const EDITOR_ESC_DELAY: Duration = Duration::from_millis(60);
+/// Délai après la dernière frappe avant de lancer la recherche dans le projet.
+const PROJECT_SEARCH_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Nombre minimal de caractères pour lancer une recherche dans le projet.
+const PROJECT_SEARCH_MIN_CHARS: usize = 2;
 
 pub enum AppEvent {
     Input(Event),
@@ -61,6 +73,10 @@ pub enum AppEvent {
     Git(GitMsg),
     Agents(AgentsMsg),
     Files(FilesMsg),
+    /// Octets à écrire plus tard dans un terminal (ex. commande envoyée à l'éditeur après Échap).
+    PaneWrite(PaneId, Vec<u8>),
+    /// Ouvre une cible dans l'éditeur, une fois calculée hors du fil de l'interface.
+    OpenEditor { project: PathBuf, target: editor::Target },
 }
 
 pub enum FilesMsg {
@@ -85,6 +101,17 @@ pub enum FilesMsg {
         data: PreviewData,
         parsed: Option<Vec<MdBlock>>,
         stamp: Option<FileStamp>,
+    },
+    ProjectFilesListed {
+        project: PathBuf,
+        files: Vec<String>,
+    },
+    ProjectSearchDone {
+        project: PathBuf,
+        id: u64,
+        query: String,
+        regex: bool,
+        result: SearchResult,
     },
 }
 
@@ -246,9 +273,15 @@ pub struct Project {
     pub md_files: Vec<MdFile>,
     pub md_loaded: bool,
     pub viewer: Option<ViewerState>,
+    /// Dernier terminal où sidetty a lancé l'éditeur (réutilisé s'il y tourne encore).
+    pub editor_pane: Option<PaneId>,
     /// État git de chaque fichier et dossiers modifiés, en chemins relatifs au projet (pour l'arborescence).
     pub file_status: HashMap<String, (char, Group)>,
     pub dirty_dirs: HashSet<String>,
+    /// Cache des fichiers du projet pour l'ouverture rapide (invalidé quand l'état git change).
+    pub project_files: Option<Vec<String>>,
+    project_files_inflight: bool,
+    git_status_sig: Option<u64>,
     /// Vrai une fois le projet activé au moins une fois (la session n'est restaurée qu'une fois).
     pub session_initialized: bool,
     /// Sérialise les écritures git de ce dépôt sans bloquer les autres projets.
@@ -288,8 +321,12 @@ impl Project {
             md_files: Vec::new(),
             md_loaded: false,
             viewer: None,
+            editor_pane: None,
             file_status: HashMap::new(),
             dirty_dirs: HashSet::new(),
+            project_files: None,
+            project_files_inflight: false,
+            git_status_sig: None,
             session_initialized: false,
             write_lock: Arc::new(Mutex::new(())),
             inflight: false,
@@ -513,6 +550,7 @@ pub enum ContextAction {
     Paste,
     SelectAll,
     OpenLink,
+    OpenInEditor,
     CopyLink,
     SplitRight,
     SplitDown,
@@ -557,6 +595,24 @@ pub enum Modal {
     RenameTab { index: usize, input: TextInput },
     PaneMode { kind: PaneModeKind, changed: bool },
     Hints { pane: PaneId, hints: Vec<Hint>, typed: String },
+    QuickOpen { project: PathBuf, filter: TextInput, results: Vec<usize>, selected: usize, loading: bool },
+    ProjectSearch {
+        project: PathBuf,
+        engine: Option<SearchEngine>,
+        input: TextInput,
+        regex: bool,
+        matches: Vec<SearchMatch>,
+        matched_query: String,
+        matched_regex: bool,
+        truncated: bool,
+        timed_out: bool,
+        error: Option<String>,
+        selected: usize,
+        searching: bool,
+        pending_at: Option<Instant>,
+        search_id: u64,
+        cancel: Option<Arc<AtomicBool>>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -592,6 +648,8 @@ pub enum Action {
     GitChanges,
     FilesTree,
     FilesMarkdown,
+    QuickOpen,
+    SearchProject,
     CloseViewer,
     CommitMessage,
     Commit,
@@ -628,6 +686,9 @@ pub enum Action {
     MovePaneMode,
     ResizePaneMode,
     Hints,
+    EditorOpenViewed,
+    EditorOpenProject,
+    RunCommand(usize),
 }
 
 pub struct Entry {
@@ -657,6 +718,8 @@ fn shortcut_action(key: &KeyEvent) -> Option<Action> {
                 'O' => Action::AddProject,
                 'G' => Action::GitPanel,
                 'F' => Action::FilesTree,
+                'L' => Action::QuickOpen,
+                'M' => Action::SearchProject,
                 'C' => Action::CommitMessage,
                 'B' => Action::ToggleSidebar,
                 'R' => Action::Refresh,
@@ -763,6 +826,7 @@ pub struct HitMap {
     pub split_area: Rect,
     pub buttons: Vec<(Action, Rect)>,
     pub palette_items: Vec<(usize, Rect)>,
+    pub modal_rect: Option<Rect>,
     pub context_menu_rect: Option<Rect>,
     pub context_menu_items: Vec<(usize, Rect)>,
     pub setup_items: Vec<(usize, Rect)>,
@@ -1260,14 +1324,19 @@ impl App {
         self.new_tab_inner(cwd, true);
     }
 
-    fn new_tab_inner(&mut self, cwd: Option<PathBuf>, save: bool) {
-        let Some(index) = self.active else { return };
+    fn new_tab_inner(&mut self, cwd: Option<PathBuf>, save: bool) -> Option<PaneId> {
+        self.new_tab_named(cwd, None, save)
+    }
+
+    fn new_tab_named(&mut self, cwd: Option<PathBuf>, name: Option<String>, save: bool) -> Option<PaneId> {
+        let index = self.active?;
         let project_path = self.projects[index].path.clone();
         let cwd = cwd.unwrap_or_else(|| project_path.clone());
         let size = self.content_size();
-        if let Some(id) = self.spawn_pane(&project_path, &cwd, size) {
+        let spawned = self.spawn_pane(&project_path, &cwd, size);
+        if let Some(id) = spawned {
             let project = &mut self.projects[index];
-            project.tabs.push(Tab::Term { root: Node::Leaf(id), active: id, zoomed: false, done: false, name: None });
+            project.tabs.push(Tab::Term { root: Node::Leaf(id), active: id, zoomed: false, done: false, name });
             project.active_tab = project.tabs.len() - 1;
             self.focus = Focus::Main;
             if save {
@@ -1275,6 +1344,21 @@ impl App {
             }
         }
         self.dirty = true;
+        spawned
+    }
+
+    /// Lance `line` (tapée puis Entrée) dans un shell neuf du projet actif, dans une division
+    /// à droite du terminal actif ou dans un nouvel onglet. On retombe dans le shell à la fin.
+    fn spawn_program(&mut self, placement: Placement, name: Option<String>, line: &str) -> Option<PaneId> {
+        let project_path = self.project()?.path.clone();
+        let id = match (placement, self.active_pane()) {
+            (Placement::Split, Some(_)) => self.split_from(Dir::Horizontal, Some(project_path)),
+            _ => self.new_tab_named(Some(project_path), name, true),
+        }?;
+        if let Some(pane) = self.panes.get(&id) {
+            pane.write(format!("{line}\r").into_bytes());
+        }
+        Some(id)
     }
 
     pub fn active_pane(&self) -> Option<PaneId> {
@@ -1343,21 +1427,27 @@ impl App {
     }
 
     fn split(&mut self, dir: Dir) {
-        let Some(index) = self.active else { return };
+        self.split_from(dir, None);
+    }
+
+    /// Divise le terminal actif ; le nouveau shell part de `cwd`, sinon du dossier courant
+    /// du terminal divisé.
+    fn split_from(&mut self, dir: Dir, cwd: Option<PathBuf>) -> Option<PaneId> {
+        let index = self.active?;
         let Some(target) = self.active_pane() else {
-            self.new_tab(None);
-            return;
+            return self.new_tab_inner(cwd, true);
         };
         let (cwd, mut size) = match self.panes.get(&target) {
-            Some(p) => (p.current_dir(), p.size),
-            None => return,
+            Some(p) => (cwd.unwrap_or_else(|| p.current_dir()), p.size),
+            None => return None,
         };
         match dir {
             Dir::Horizontal => size.cols = (size.cols / 2).max(10),
             Dir::Vertical => size.lines = (size.lines / 2).max(3),
         }
         let project_path = self.projects[index].path.clone();
-        if let Some(id) = self.spawn_pane(&project_path, &cwd, size) {
+        let spawned = self.spawn_pane(&project_path, &cwd, size);
+        if let Some(id) = spawned {
             let project = &mut self.projects[index];
             if let Some(Tab::Term { root, active, zoomed, .. }) = project.tabs.get_mut(project.active_tab) {
                 root.split(target, id, dir);
@@ -1368,6 +1458,116 @@ impl App {
         }
         self.focus = Focus::Main;
         self.dirty = true;
+        spawned
+    }
+
+    /// Affiche le terminal `id` du projet actif (onglet, sortie du plein écran d'un autre
+    /// panneau) et lui donne le focus. Faux s'il n'est pas dans le projet actif.
+    fn reveal_pane(&mut self, id: PaneId) -> bool {
+        let Some(project) = self.project_mut() else { return false };
+        let Some(tab_idx) = project.tabs.iter().position(|t| matches!(t, Tab::Term { root, .. } if root.panes().contains(&id))) else {
+            return false;
+        };
+        project.active_tab = tab_idx;
+        if let Some(Tab::Term { active, zoomed, .. }) = project.tabs.get_mut(tab_idx) {
+            if *zoomed && *active != id {
+                *zoomed = false;
+            }
+            *active = id;
+        }
+        self.focus = Focus::Main;
+        self.dirty = true;
+        true
+    }
+
+    /// Vrai si ce raccourci `Alt+Maj` doit aller au programme du terminal actif plutôt qu'à
+    /// sidetty (Helix se sert d'`Alt-U` et d'`Alt-C`).
+    fn shortcut_belongs_to_program(&self, key: &KeyEvent) -> bool {
+        let KeyCode::Char(c) = key.code else { return false };
+        if self.focus != Focus::Main {
+            return false;
+        }
+        let Some(pane) = self.active_pane().and_then(|id| self.panes.get(&id)) else { return false };
+        editor::passthrough_keys(pane.foreground_cached().as_deref()).contains(c.to_ascii_uppercase())
+    }
+
+    /// Ouvre `target` dans l'éditeur : dans celui déjà lancé par sidetty s'il y tourne encore,
+    /// sinon dans un shell neuf (division ou onglet, selon `editor_placement`).
+    pub fn open_in_editor(&mut self, target: editor::Target) {
+        let Some(index) = self.active else { return };
+        let Some(argv) = editor::resolve_from_env(self.settings.editor.as_deref()) else {
+            self.toast_error(i18n::tr("Aucun éditeur défini : ajoute editor = \"hx\" dans config.toml"));
+            return;
+        };
+        if !editor::in_path(&argv[0]) {
+            self.toast_error(i18n::trf("Éditeur introuvable : {name}", &[("name", &argv[0])]));
+            return;
+        }
+        if !Path::new(&target.file).exists() {
+            self.toast(i18n::trf("Fichier introuvable dans le projet : {path}", &[("path", &target.file)]));
+            return;
+        }
+        if self.settings.editor_reuse {
+            if let (Some(cmd), Some(id)) = (editor::reuse_command(&argv, &target), self.projects[index].editor_pane) {
+                let names = editor::process_names(&argv);
+                let running = self.panes.get(&id).and_then(|p| p.foreground_process());
+                if running.is_some_and(|fg| names.contains(&fg.as_str())) && self.reveal_pane(id) {
+                    if let Some(pane) = self.panes.get(&id) {
+                        pane.write(&b"\x1b"[..]);
+                    }
+                    // Échap et `:` envoyés d'un bloc seraient lus comme Alt+: par l'éditeur.
+                    let tx = self.tx.clone();
+                    thread::spawn(move || {
+                        thread::sleep(EDITOR_ESC_DELAY);
+                        let _ = tx.send(AppEvent::PaneWrite(id, format!("{cmd}\r").into_bytes()));
+                    });
+                    return;
+                }
+            }
+        }
+        let line = editor::shell_line(&editor::build_argv(&argv, &target));
+        if let Some(id) = self.spawn_program(self.settings.editor_placement, None, &line) {
+            if let Some(project) = self.project_mut() {
+                project.editor_pane = Some(id);
+            }
+        }
+    }
+
+    /// Ouvre le fichier d'une modification git dans l'éditeur, au début du premier bloc modifié.
+    fn open_change_in_editor(&mut self, change: Change) {
+        let Some(project) = self.project() else { return };
+        let Some(repo) = project.repo.clone() else { return };
+        let project_path = project.path.clone();
+        let file = repo.root.join(&change.path).to_string_lossy().into_owned();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let line = match change.group {
+                Group::Untracked => None,
+                _ => repo.diff_change(&change).ok().and_then(|d| editor::first_hunk_line(&d)),
+            };
+            let target = editor::Target { file, line, col: None };
+            let _ = tx.send(AppEvent::OpenEditor { project: project_path, target });
+        });
+    }
+
+    /// Ouvre dans l'éditeur le fichier d'une ligne de l'arborescence (rien pour un dossier).
+    fn open_file_row_in_editor(&mut self, idx: usize) {
+        let Some(project) = self.project() else { return };
+        let rows = project.tree_rows();
+        let Some(TreeRowKind::Entry(entry)) = rows.get(idx).map(|r| &r.kind) else { return };
+        if entry.is_dir {
+            return;
+        }
+        let file = project.path.join(&entry.rel_path).to_string_lossy().into_owned();
+        self.open_in_editor(editor::Target { file, line: None, col: None });
+    }
+
+    /// Ouvre dans l'éditeur le fichier affiché dans la colonne d'aperçu, à la ligne visible.
+    fn open_viewer_in_editor(&mut self) {
+        let height = self.hit.viewer_content.map(|r| r.height as usize).unwrap_or(20);
+        let Some(viewer) = self.project().and_then(|p| p.viewer.as_ref()) else { return };
+        let target = editor::Target { file: viewer.full_path.to_string_lossy().into_owned(), line: viewer_line(viewer, height), col: None };
+        self.open_in_editor(target);
     }
 
     fn close_pane(&mut self, id: PaneId, ask: bool) {
@@ -1810,15 +2010,25 @@ impl App {
 
     pub fn shutdown(&mut self) {
         // Quitter pendant l'assistant : annule les aperçus et ne marque pas l'assistant comme terminé.
-        if let Modal::Setup(setup) = std::mem::replace(&mut self.modal, Modal::None) {
-            let cancel = setup.cancel();
-            i18n::init(cancel.restore_lang);
-            self.theme = cancel.restore_theme_id.as_deref().and_then(themes::find);
+        match std::mem::replace(&mut self.modal, Modal::None) {
+            Modal::Setup(setup) => {
+                let cancel = setup.cancel();
+                i18n::init(cancel.restore_lang);
+                self.theme = cancel.restore_theme_id.as_deref().and_then(themes::find);
+            }
+            Modal::ProjectSearch { cancel: Some(c), .. } => {
+                c.store(true, Ordering::Relaxed);
+            }
+            _ => {}
         }
         self.save_state();
         for pane in self.panes.values() {
             pane.shutdown();
         }
+    }
+
+    pub fn path_links(&self) -> PathLinks {
+        self.settings.path_links
     }
 
     // ------------------------------------------------------------------ //
@@ -1929,7 +2139,13 @@ impl App {
         }
     }
 
+    /// Ouvre un lien ; un chemin va dans l'aperçu ou l'éditeur selon `path_links`.
     pub fn open_link(&mut self, pane_id: Option<PaneId>, link: Link) {
+        let editor = self.settings.path_links == PathLinks::Editor;
+        self.open_link_as(pane_id, link, editor);
+    }
+
+    fn open_link_as(&mut self, pane_id: Option<PaneId>, link: Link, in_editor: bool) {
         match link.kind {
             LinkKind::Url => self.open_uri(&link.text),
             LinkKind::Path => {
@@ -1943,6 +2159,11 @@ impl App {
                     self.toast(i18n::trf("Fichier introuvable dans le projet : {path}", &[("path", &link.text)]));
                     return;
                 };
+                if in_editor {
+                    let file = canon.to_string_lossy().into_owned();
+                    self.open_in_editor(editor::Target { file, line: link.line, col: link.col });
+                    return;
+                }
                 if link.line.is_none() {
                     if let Some(change) = find_change_for_path(project, &canon) {
                         self.open_change(change);
@@ -2047,6 +2268,9 @@ impl App {
         if link.is_some() {
             items.push(ContextEntry::Separator);
             items.push(ContextEntry::Item { label: i18n::tr("Ouvrir le lien"), action: ContextAction::OpenLink, enabled: true });
+            if link.as_ref().is_some_and(|l| l.kind == LinkKind::Path) {
+                items.push(ContextEntry::Item { label: i18n::tr("Ouvrir dans l'éditeur"), action: ContextAction::OpenInEditor, enabled: true });
+            }
             items.push(ContextEntry::Item { label: i18n::tr("Copier le lien"), action: ContextAction::CopyLink, enabled: true });
         }
         items.push(ContextEntry::Separator);
@@ -2089,6 +2313,11 @@ impl App {
             ContextAction::OpenLink => {
                 if let Some(link) = link {
                     self.open_link(Some(pane_id), link);
+                }
+            }
+            ContextAction::OpenInEditor => {
+                if let Some(link) = link {
+                    self.open_link_as(Some(pane_id), link, true);
                 }
             }
             ContextAction::CopyLink => {
@@ -2905,7 +3134,148 @@ impl App {
                 viewer.content_version += 1;
                 self.dirty = true;
             }
+            FilesMsg::ProjectFilesListed { project, files } => {
+                let Some(index) = self.project_index(&project) else { return };
+                self.projects[index].project_files_inflight = false;
+                self.projects[index].project_files = Some(files);
+                if let Modal::QuickOpen { project: ref mp, ref filter, ref mut results, ref mut selected, ref mut loading } = self.modal {
+                    if mp == &project {
+                        let list = self.projects[index].project_files.as_deref().unwrap_or(&[]);
+                        *results = fuzzy::rank(&filter.text, list, fuzzy::MAX_RESULTS);
+                        *loading = false;
+                        *selected = (*selected).min(results.len().saturating_sub(1));
+                    }
+                }
+                self.dirty = true;
+            }
+            FilesMsg::ProjectSearchDone { project, id, query, regex, result } => {
+                if let Modal::ProjectSearch {
+                    project: ref mp,
+                    ref mut matches,
+                    ref mut matched_query,
+                    ref mut matched_regex,
+                    ref mut truncated,
+                    ref mut timed_out,
+                    ref mut error,
+                    ref mut selected,
+                    ref mut searching,
+                    search_id,
+                    ref mut cancel,
+                    ..
+                } = self.modal
+                {
+                    if mp == &project && search_id == id && !result.cancelled {
+                        *matches = result.matches;
+                        *matched_query = query;
+                        *matched_regex = regex;
+                        *truncated = result.truncated;
+                        *timed_out = result.timed_out;
+                        *error = result.error;
+                        *selected = 0;
+                        *searching = false;
+                        *cancel = None;
+                        self.dirty = true;
+                    }
+                }
+            }
         }
+    }
+
+    fn open_project_file(&mut self, rel_path: String, line: Option<usize>, col: Option<usize>, alt: bool) {
+        let Some(project) = self.project() else { return };
+        let in_editor = (self.settings.path_links == PathLinks::Editor) ^ alt;
+        if in_editor {
+            let file = project.path.join(&rel_path).to_string_lossy().into_owned();
+            self.open_in_editor(editor::Target { file, line, col });
+        } else {
+            self.open_preview_at(rel_path, line);
+        }
+    }
+
+    fn rank_project_files(&self, project_path: &Path, query: &str) -> Vec<usize> {
+        let Some(index) = self.project_index(project_path) else { return Vec::new() };
+        let Some(files) = self.projects[index].project_files.as_deref() else { return Vec::new() };
+        fuzzy::rank(query, files, fuzzy::MAX_RESULTS)
+    }
+
+    fn spawn_project_files_load(&mut self, index: usize) {
+        if self.projects[index].project_files_inflight {
+            return;
+        }
+        let path = self.projects[index].path.clone();
+        let is_repo = self.projects[index].repo.is_some();
+        self.projects[index].project_files_inflight = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let files = files::list_project_files(&path, is_repo);
+            let _ = tx.send(AppEvent::Files(FilesMsg::ProjectFilesListed { project: path, files }));
+        });
+    }
+
+    pub fn open_quick_open(&mut self) {
+        let Some(index) = self.active else {
+            self.toast(i18n::tr("Aucun projet ouvert"));
+            return;
+        };
+        let path = self.projects[index].path.clone();
+        let (results, loading) = if let Some(files) = self.projects[index].project_files.as_deref() {
+            (fuzzy::rank("", files, fuzzy::MAX_RESULTS), false)
+        } else {
+            self.spawn_project_files_load(index);
+            (Vec::new(), true)
+        };
+        self.modal = Modal::QuickOpen {
+            project: path,
+            filter: TextInput::default(),
+            results,
+            selected: 0,
+            loading,
+        };
+        self.dirty = true;
+    }
+
+    pub fn open_project_search(&mut self) {
+        let Some(project) = self.project() else {
+            self.toast(i18n::tr("Aucun projet ouvert"));
+            return;
+        };
+        let path = project.path.clone();
+        let eng = search::engine(search::rg_available(), project.repo.is_some());
+        self.modal = Modal::ProjectSearch {
+            project: path,
+            engine: eng,
+            input: TextInput::default(),
+            regex: false,
+            matches: Vec::new(),
+            matched_query: String::new(),
+            matched_regex: false,
+            truncated: false,
+            timed_out: false,
+            error: None,
+            selected: 0,
+            searching: false,
+            pending_at: None,
+            search_id: 0,
+            cancel: None,
+        };
+        self.dirty = true;
+    }
+
+    fn spawn_project_search(&self, project: PathBuf, eng: SearchEngine, query: String, regex: bool, id: u64) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = search::run_search(&project, eng, &query, regex, &cancel_bg);
+            let _ = tx.send(AppEvent::Files(FilesMsg::ProjectSearchDone {
+                project,
+                id,
+                query,
+                regex,
+                result,
+            }));
+        });
+        cancel
     }
 
     fn sync_file_selection(&mut self) {
@@ -3056,6 +3426,7 @@ impl App {
                 viewer.scroll = max;
                 viewer.at_bottom = true;
             }
+            KeyCode::Char('e') => self.open_viewer_in_editor(),
             KeyCode::Esc | KeyCode::Char('q') => self.close_viewer(),
             _ => {}
         }
@@ -3072,6 +3443,16 @@ impl App {
             AppEvent::Git(msg) => self.handle_git(msg),
             AppEvent::Agents(msg) => self.handle_agents(msg),
             AppEvent::Files(msg) => self.handle_files(msg),
+            AppEvent::PaneWrite(id, bytes) => {
+                if let Some(pane) = self.panes.get(&id) {
+                    pane.write(bytes);
+                }
+            }
+            AppEvent::OpenEditor { project, target } => {
+                if self.project().is_some_and(|p| p.path == project) {
+                    self.open_in_editor(target);
+                }
+            }
         }
         self.sync_pane_focus();
     }
@@ -3172,6 +3553,12 @@ impl App {
                     (Some(repo), Some(st)) => files::git_status_maps(&p.path, &repo.root, st),
                     _ => Default::default(),
                 };
+                // Invalide le cache de l'ouverture rapide dès que l'état git du projet change.
+                let new_sig = git_status_sig(p.repo.as_ref(), p.status.as_ref());
+                if p.git_status_sig != Some(new_sig) {
+                    p.project_files = None;
+                    p.git_status_sig = Some(new_sig);
+                }
                 if p.again {
                     p.again = false;
                     self.request_refresh(index, Duration::from_millis(100), false);
@@ -3283,6 +3670,33 @@ impl App {
         let now = Instant::now();
         if let Modal::Setup(setup) = &self.modal {
             if setup.is_logo_animating(now) {
+                self.dirty = true;
+            }
+        }
+        // Déclenchement différé (250 ms) de la recherche dans le projet.
+        let due_search = match &self.modal {
+            Modal::ProjectSearch { project, engine: Some(eng), input, regex, pending_at: Some(due), search_id, .. }
+                if now >= *due =>
+            {
+                Some((project.clone(), *eng, input.text.clone(), *regex, *search_id))
+            }
+            _ => None,
+        };
+        if let Some((project, eng, query, regex, id)) = due_search {
+            if let Modal::ProjectSearch { ref mut pending_at, ref mut cancel, ref mut searching, .. } = self.modal {
+                *pending_at = None;
+                if let Some(prev) = cancel.take() {
+                    prev.store(true, Ordering::Relaxed);
+                }
+                if query.chars().count() >= PROJECT_SEARCH_MIN_CHARS {
+                    *searching = true;
+                    let c = self.spawn_project_search(project, eng, query, regex, id);
+                    if let Modal::ProjectSearch { ref mut cancel, .. } = self.modal {
+                        *cancel = Some(c);
+                    }
+                } else {
+                    *searching = false;
+                }
                 self.dirty = true;
             }
         }
@@ -3485,6 +3899,58 @@ impl App {
             Modal::AddProject { input } => input.insert_str(text.trim()),
             Modal::RenameTab { input, .. } => input.insert_str(text.replace(['\r', '\n'], " ").trim()),
             Modal::Branches { filter, .. } => filter.insert_str(text.trim()),
+            Modal::QuickOpen { project, filter, results, selected, .. } => {
+                let cleaned = text.replace(['\r', '\n'], " ");
+                let cleaned = cleaned.trim();
+                if !cleaned.is_empty() {
+                    filter.insert_str(cleaned);
+                    let proj = project.clone();
+                    let query = filter.text.clone();
+                    let ranked = self.projects.iter().find(|p| p.path == proj)
+                        .and_then(|p| p.project_files.as_deref())
+                        .map(|f| fuzzy::rank(&query, f, fuzzy::MAX_RESULTS))
+                        .unwrap_or_default();
+                    *results = ranked;
+                    *selected = 0;
+                }
+            }
+            Modal::ProjectSearch {
+                engine,
+                input,
+                matches,
+                truncated,
+                timed_out,
+                error,
+                selected,
+                searching,
+                pending_at,
+                search_id,
+                cancel,
+                ..
+            } => {
+                if engine.is_some() {
+                    let cleaned = text.replace(['\r', '\n'], "");
+                    if !cleaned.is_empty() {
+                        input.insert_str(&cleaned);
+                        if let Some(prev) = cancel.take() {
+                            prev.store(true, Ordering::Relaxed);
+                        }
+                        *search_id += 1;
+                        *error = None;
+                        if input.text.chars().count() >= PROJECT_SEARCH_MIN_CHARS {
+                            *pending_at = Some(Instant::now() + PROJECT_SEARCH_DEBOUNCE);
+                            *searching = true;
+                        } else {
+                            *pending_at = None;
+                            *searching = false;
+                            matches.clear();
+                            *truncated = false;
+                            *timed_out = false;
+                            *selected = 0;
+                        }
+                    }
+                }
+            }
             Modal::Search { pane, input, not_found } => {
                 let cleaned = text.replace(['\r', '\n'], "");
                 if !cleaned.is_empty() {
@@ -3518,8 +3984,10 @@ impl App {
             return;
         }
         if let Some(action) = shortcut_action(&key) {
-            self.run_action(action);
-            return;
+            if !self.shortcut_belongs_to_program(&key) {
+                self.run_action(action);
+                return;
+            }
         }
         if self.focus == Focus::Sidebar {
             self.handle_sidebar_key(key);
@@ -3647,8 +4115,19 @@ impl App {
         v.push(e(i18n::tr("Git : vue des modifications"), "", Action::GitChanges));
         v.push(e(i18n::tr("Fichiers : arborescence du projet"), i18n::tr("Alt+Maj+F"), Action::FilesTree));
         v.push(e(i18n::tr("Fichiers : documents Markdown"), "", Action::FilesMarkdown));
+        v.push(e(i18n::tr("Fichiers : ouvrir un fichier…"), i18n::tr("Alt+Maj+L"), Action::QuickOpen));
+        v.push(e(i18n::tr("Fichiers : rechercher dans le projet…"), i18n::tr("Alt+Maj+M"), Action::SearchProject));
         if self.project().is_some_and(|p| p.viewer.is_some()) {
             v.push(e(i18n::tr("Aperçu : fermer"), "", Action::CloseViewer));
+            v.push(e(i18n::tr("Éditeur : ouvrir le fichier affiché"), "", Action::EditorOpenViewed));
+        }
+        v.push(e(i18n::tr("Éditeur : ouvrir le projet"), "", Action::EditorOpenProject));
+        for (i, cmd) in self.settings.commands.iter().enumerate() {
+            v.push(e(
+                i18n::trf("Commande : {name}", &[("name", &cmd.name)]),
+                "",
+                Action::RunCommand(i),
+            ));
         }
         v.push(e(i18n::tr("Git : écrire le message de commit"), i18n::tr("Alt+Maj+C"), Action::CommitMessage));
         v.push(e(i18n::tr("Git : commit"), "", Action::Commit));
@@ -3712,6 +4191,17 @@ impl App {
         self.dirty = true;
         match action {
             Action::NewTab => self.new_tab(None),
+            Action::EditorOpenViewed => self.open_viewer_in_editor(),
+            Action::EditorOpenProject => {
+                if let Some(path) = self.project().map(|p| p.path.to_string_lossy().into_owned()) {
+                    self.open_in_editor(editor::Target { file: path, line: None, col: None });
+                }
+            }
+            Action::RunCommand(index) => {
+                if let Some(cmd) = self.settings.commands.get(index).cloned() {
+                    self.spawn_program(cmd.placement, Some(cmd.name), &cmd.run);
+                }
+            }
             Action::SplitRight => self.split(Dir::Horizontal),
             Action::SplitDown => self.split(Dir::Vertical),
             Action::ClosePane => self.close_current(),
@@ -3803,6 +4293,8 @@ impl App {
                 self.section = Section::Changes;
                 self.set_git_tab(GitTab::Markdown);
             }
+            Action::QuickOpen => self.open_quick_open(),
+            Action::SearchProject => self.open_project_search(),
             Action::CloseViewer => self.close_viewer(),
             Action::CommitMessage => self.open_message(false),
             Action::Commit | Action::CommitPush => {
@@ -3826,6 +4318,7 @@ impl App {
             Action::StashPop => self.git_op(i18n::tr("Application de la remise"), Some(i18n::tr("Remise appliquée").into()), false, |r| r.stash_pop()),
             Action::Refresh => {
                 if let Some(i) = self.active {
+                    self.projects[i].project_files = None;
                     self.request_refresh(i, Duration::ZERO, false);
                     self.reload_graph(true);
                     match self.git_tab {
@@ -3933,6 +4426,16 @@ impl App {
     }
 
     fn handle_doc_key(&mut self, key: KeyEvent) {
+        if key.code == KeyCode::Char('e') {
+            let change = self.project().and_then(|p| {
+                let Some(Tab::Doc { key, .. }) = p.tabs.get(p.active_tab) else { return None };
+                p.changes().into_iter().find(|c| format!("diff:{:?}:{}", c.group, c.path) == *key)
+            });
+            if let Some(change) = change {
+                self.open_change_in_editor(change);
+            }
+            return;
+        }
         let height = self.hit.doc_area.map(|r| r.height as usize).unwrap_or(20);
         let Some(project) = self.project_mut() else { return };
         let Some(Tab::Doc { lines, scroll, .. }) = project.tabs.get_mut(project.active_tab) else { return };
@@ -4173,6 +4676,11 @@ impl App {
                                     self.open_change(change);
                                 }
                             }
+                            KeyCode::Char('e') => {
+                                if let Some(change) = selected {
+                                    self.open_change_in_editor(change);
+                                }
+                            }
                             KeyCode::Char(' ') | KeyCode::Char('s') => {
                                 if let Some(change) = selected {
                                     self.stage_toggle(change);
@@ -4199,15 +4707,21 @@ impl App {
                     }
                     GitTab::Files => match key.code {
                         KeyCode::Enter => self.activate_file_row(self.sel_file),
+                        KeyCode::Char('e') => self.open_file_row_in_editor(self.sel_file),
                         KeyCode::Right | KeyCode::Char('l') => self.expand_selected_dir(),
                         KeyCode::Left | KeyCode::Char('h') => self.collapse_or_parent_dir(),
                         _ => {}
                     },
-                    GitTab::Markdown => {
-                        if key.code == KeyCode::Enter {
-                            self.activate_md_row(self.sel_md);
+                    GitTab::Markdown => match key.code {
+                        KeyCode::Enter => self.activate_md_row(self.sel_md),
+                        KeyCode::Char('e') => {
+                            let file = self.project().and_then(|p| p.md_files.get(self.sel_md).map(|m| p.path.join(&m.rel_path)));
+                            if let Some(file) = file {
+                                self.open_in_editor(editor::Target { file: file.to_string_lossy().into_owned(), line: None, col: None });
+                            }
                         }
-                    }
+                        _ => {}
+                    },
                 }
             }
             Section::Graph => match key.code {
@@ -4668,6 +5182,133 @@ impl App {
                 }
                 _ => {}
             },
+            Modal::QuickOpen { project, mut filter, mut results, mut selected, loading } => {
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => {
+                        let chosen = results.get(selected).copied().and_then(|file_idx| {
+                            self.project_index(&project)
+                                .and_then(|pi| self.projects[pi].project_files.as_ref())
+                                .and_then(|files| files.get(file_idx).cloned())
+                        });
+                        if let Some(rel_path) = chosen {
+                            let (_, line) = fuzzy::parse_query(&filter.text);
+                            self.open_project_file(rel_path, line, None, alt);
+                            return;
+                        }
+                    }
+                    KeyCode::Down => selected = (selected + 1).min(results.len().saturating_sub(1)),
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::PageDown => selected = (selected + 10).min(results.len().saturating_sub(1)),
+                    KeyCode::PageUp => selected = selected.saturating_sub(10),
+                    _ => {
+                        if !alt && filter.edit(&key) {
+                            results = self.rank_project_files(&project, &filter.text);
+                            selected = 0;
+                        }
+                    }
+                }
+                self.modal = Modal::QuickOpen { project, filter, results, selected, loading };
+            }
+            Modal::ProjectSearch {
+                project,
+                engine,
+                mut input,
+                mut regex,
+                mut matches,
+                matched_query,
+                matched_regex,
+                mut truncated,
+                mut timed_out,
+                mut error,
+                mut selected,
+                mut searching,
+                mut pending_at,
+                mut search_id,
+                mut cancel,
+            } => {
+                let mut query_changed = false;
+                match key.code {
+                    KeyCode::Esc => {
+                        if let Some(prev) = cancel.take() {
+                            prev.store(true, Ordering::Relaxed);
+                        }
+                        return;
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') if ctrl => {
+                        if engine.is_some() {
+                            regex = !regex;
+                            query_changed = true;
+                        }
+                    }
+                    KeyCode::Enter => {
+                        if pending_at.is_some() && engine.is_some() && input.text.chars().count() >= PROJECT_SEARCH_MIN_CHARS {
+                            pending_at = None;
+                            if let Some(prev) = cancel.take() {
+                                prev.store(true, Ordering::Relaxed);
+                            }
+                            search_id += 1;
+                            searching = true;
+                            error = None;
+                            let eng = engine.unwrap();
+                            cancel = Some(self.spawn_project_search(project.clone(), eng, input.text.clone(), regex, search_id));
+                        } else if let Some(m) = matches.get(selected).cloned() {
+                            if let Some(prev) = cancel.take() {
+                                prev.store(true, Ordering::Relaxed);
+                            }
+                            self.open_project_file(m.path, Some(m.line), Some(m.col), alt);
+                            return;
+                        }
+                    }
+                    KeyCode::Down => selected = (selected + 1).min(matches.len().saturating_sub(1)),
+                    KeyCode::Up => selected = selected.saturating_sub(1),
+                    KeyCode::PageDown => selected = (selected + 10).min(matches.len().saturating_sub(1)),
+                    KeyCode::PageUp => selected = selected.saturating_sub(10),
+                    _ => {
+                        if engine.is_some() && !alt {
+                            let prev_text = input.text.clone();
+                            if input.edit(&key) && input.text != prev_text {
+                                query_changed = true;
+                            }
+                        }
+                    }
+                }
+                if query_changed {
+                    if let Some(prev) = cancel.take() {
+                        prev.store(true, Ordering::Relaxed);
+                    }
+                    search_id += 1;
+                    error = None;
+                    if input.text.chars().count() >= PROJECT_SEARCH_MIN_CHARS {
+                        pending_at = Some(Instant::now() + PROJECT_SEARCH_DEBOUNCE);
+                        searching = true;
+                    } else {
+                        pending_at = None;
+                        searching = false;
+                        matches.clear();
+                        truncated = false;
+                        timed_out = false;
+                        selected = 0;
+                    }
+                }
+                self.modal = Modal::ProjectSearch {
+                    project,
+                    engine,
+                    input,
+                    regex,
+                    matches,
+                    matched_query,
+                    matched_regex,
+                    truncated,
+                    timed_out,
+                    error,
+                    selected,
+                    searching,
+                    pending_at,
+                    search_id,
+                    cancel,
+                };
+            }
         }
     }
 
@@ -4869,6 +5510,7 @@ impl App {
                 return;
             }
             if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                let alt = mouse.modifiers.contains(KeyModifiers::ALT);
                 if let Modal::Palette { filter, kind, .. } = &self.modal {
                     let (filter, kind) = (filter.text.clone(), *kind);
                     if let Some((i, _)) = self.hit.palette_items.iter().find(|(_, r)| inside(r)) {
@@ -4879,6 +5521,44 @@ impl App {
                         }
                         return;
                     }
+                }
+                if let Modal::QuickOpen { project, filter, results, .. } = &self.modal {
+                    if let Some((i, _)) = self.hit.palette_items.iter().find(|(_, r)| inside(r)) {
+                        let i = *i;
+                        let chosen = results.get(i).copied().and_then(|file_idx| {
+                            self.project_index(project)
+                                .and_then(|pi| self.projects[pi].project_files.as_ref())
+                                .and_then(|files| files.get(file_idx).cloned())
+                        });
+                        let (_, line) = fuzzy::parse_query(&filter.text);
+                        self.modal = Modal::None;
+                        if let Some(rel_path) = chosen {
+                            self.open_project_file(rel_path, line, None, alt);
+                        }
+                        return;
+                    }
+                    if !self.hit.modal_rect.is_some_and(|r| inside(&r)) {
+                        self.modal = Modal::None;
+                    }
+                    return;
+                }
+                if let Modal::ProjectSearch { matches, .. } = &self.modal {
+                    if let Some((i, _)) = self.hit.palette_items.iter().find(|(_, r)| inside(r)) {
+                        let chosen = matches.get(*i).cloned();
+                        if let Modal::ProjectSearch { cancel: Some(c), .. } = std::mem::replace(&mut self.modal, Modal::None) {
+                            c.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(m) = chosen {
+                            self.open_project_file(m.path, Some(m.line), Some(m.col), alt);
+                        }
+                        return;
+                    }
+                    if !self.hit.modal_rect.is_some_and(|r| inside(&r)) {
+                        if let Modal::ProjectSearch { cancel: Some(c), .. } = std::mem::replace(&mut self.modal, Modal::None) {
+                            c.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    return;
                 }
                 if matches!(self.modal, Modal::Help | Modal::Error { .. } | Modal::Palette { .. }) {
                     self.modal = Modal::None;
@@ -4896,6 +5576,18 @@ impl App {
                     Modal::Branches { filter, list, .. } => {
                         let max = filter_branches(list, &filter.text).len().saturating_sub(1);
                         if let Modal::Branches { selected, .. } = &mut self.modal {
+                            *selected = if up { selected.saturating_sub(1) } else { (*selected + 1).min(max) };
+                        }
+                    }
+                    Modal::QuickOpen { .. } => {
+                        if let Modal::QuickOpen { results, selected, .. } = &mut self.modal {
+                            let max = results.len().saturating_sub(1);
+                            *selected = if up { selected.saturating_sub(1) } else { (*selected + 1).min(max) };
+                        }
+                    }
+                    Modal::ProjectSearch { .. } => {
+                        if let Modal::ProjectSearch { matches, selected, .. } = &mut self.modal {
+                            let max = matches.len().saturating_sub(1);
                             *selected = if up { selected.saturating_sub(1) } else { (*selected + 1).min(max) };
                         }
                     }
@@ -5389,6 +6081,23 @@ impl App {
 }
 
 /// Première modification git du projet correspondant au fichier canonique `canon`.
+/// Ligne du fichier à ouvrir depuis la colonne d'aperçu : la ligne ciblée si elle est
+/// visible, sinon la première ligne visible (texte brut) ; None pour le Markdown rendu.
+fn viewer_line(viewer: &ViewerState, height: usize) -> Option<usize> {
+    let starts = &viewer.line_starts;
+    if starts.is_empty() {
+        return viewer.target_line;
+    }
+    if let Some(target) = viewer.target_line {
+        if let Some(&row) = starts.get(target.wrapping_sub(1)) {
+            if row >= viewer.scroll && row < viewer.scroll + height.max(1) {
+                return Some(target);
+            }
+        }
+    }
+    Some(starts.partition_point(|&row| row <= viewer.scroll).max(1))
+}
+
 fn find_change_for_path(project: &Project, canon: &Path) -> Option<Change> {
     let repo = project.repo.as_ref()?;
     let st = project.status.as_ref()?;
@@ -5471,6 +6180,31 @@ fn find_neighbour(panes: &[(PaneId, Rect)], current: PaneId, dx: i32, dy: i32) -
 pub fn filter_branches<'a>(list: &'a [Branch], filter: &str) -> Vec<&'a Branch> {
     let f = filter.trim().to_lowercase();
     list.iter().filter(|b| f.is_empty() || b.name.to_lowercase().contains(&f)).collect()
+}
+
+/// Empreinte de l'état git d'un projet : change dès que la branche, le commit,
+/// les références ou les fichiers modifiés/non suivis changent (invalide le cache
+/// de l'ouverture rapide).
+fn git_status_sig(repo: Option<&Repo>, status: Option<&Status>) -> u64 {
+    let mut h = DefaultHasher::new();
+    repo.map(|r| &r.root).hash(&mut h);
+    if let Some(st) = status {
+        true.hash(&mut h);
+        st.branch.hash(&mut h);
+        st.oid.hash(&mut h);
+        st.refs_sig.hash(&mut h);
+        for list in [&st.conflicts, &st.staged, &st.unstaged, &st.untracked] {
+            list.len().hash(&mut h);
+            for c in list {
+                c.path.hash(&mut h);
+                c.code.hash(&mut h);
+                c.orig_path.hash(&mut h);
+            }
+        }
+    } else {
+        false.hash(&mut h);
+    }
+    h.finish()
 }
 
 fn git_dir_mtimes(git_dir: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
@@ -6515,5 +7249,145 @@ pub(crate) mod tests {
         assert!(toast.contains("5a3f9c2"), "toast commit introuvable attendu : {toast}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_lists_custom_commands_after_editor_open_project() {
+        let mut app = test_app_with_projects();
+        app.settings.commands = vec![
+            crate::config::UserCommand { name: "Docker".into(), run: "lazydocker".into(), placement: Placement::Tab },
+            crate::config::UserCommand { name: "Tests".into(), run: "bacon test".into(), placement: Placement::Split },
+        ];
+        let entries = app.palette_entries(PaletteKind::Commands);
+        let ed_pos = entries.iter().position(|e| matches!(e.action, Action::EditorOpenProject)).unwrap();
+        assert_eq!(entries[ed_pos + 1].label, i18n::trf("Commande : {name}", &[("name", "Docker")]));
+        assert_eq!(entries[ed_pos + 1].keys, "");
+        assert!(matches!(entries[ed_pos + 1].action, Action::RunCommand(0)));
+        assert_eq!(entries[ed_pos + 2].label, i18n::trf("Commande : {name}", &[("name", "Tests")]));
+        assert_eq!(entries[ed_pos + 2].keys, "");
+        assert!(matches!(entries[ed_pos + 2].action, Action::RunCommand(1)));
+    }
+
+    #[test]
+    fn quick_open_and_project_search_shortcuts_palette_and_flow() {
+        let key = |code, mods| KeyEvent::new(code, mods);
+        assert!(matches!(shortcut_action(&key(KeyCode::Char('l'), KeyModifiers::ALT | KeyModifiers::SHIFT)), Some(Action::QuickOpen)));
+        assert!(matches!(shortcut_action(&key(KeyCode::Char('L'), KeyModifiers::ALT)), Some(Action::QuickOpen)));
+        assert!(matches!(shortcut_action(&key(KeyCode::Char('m'), KeyModifiers::ALT | KeyModifiers::SHIFT)), Some(Action::SearchProject)));
+        assert!(matches!(shortcut_action(&key(KeyCode::Char('M'), KeyModifiers::ALT)), Some(Action::SearchProject)));
+
+        let mut app = test_app_with_projects();
+        let entries = app.palette_entries(PaletteKind::Commands);
+        let md_pos = entries.iter().position(|e| matches!(e.action, Action::FilesMarkdown)).unwrap();
+        assert!(matches!(entries[md_pos + 1].action, Action::QuickOpen));
+        assert_eq!(entries[md_pos + 1].label, i18n::tr("Fichiers : ouvrir un fichier…"));
+        assert_eq!(entries[md_pos + 1].keys, i18n::tr("Alt+Maj+L"));
+        assert!(matches!(entries[md_pos + 2].action, Action::SearchProject));
+        assert_eq!(entries[md_pos + 2].label, i18n::tr("Fichiers : rechercher dans le projet…"));
+        assert_eq!(entries[md_pos + 2].keys, i18n::tr("Alt+Maj+M"));
+
+        // Ouverture rapide : chargement → liste reçue → filtrage + :N → Entrée ouvre l'aperçu à la ligne N.
+        let proj_path = app.projects[0].path.clone();
+        app.open_quick_open();
+        assert!(matches!(app.modal, Modal::QuickOpen { loading: true, .. }));
+
+        app.handle_files(FilesMsg::ProjectFilesListed {
+            project: proj_path.clone(),
+            files: vec!["README.md".into(), "src/app.rs".into(), "src/ui.rs".into()],
+        });
+        if let Modal::QuickOpen { loading, ref results, .. } = app.modal {
+            assert!(!loading);
+            assert_eq!(results.len(), 3);
+        } else {
+            panic!("Modal::QuickOpen attendue");
+        }
+
+        for ch in "app:42".chars() {
+            app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        let viewer = app.projects[0].viewer.as_ref().expect("aperçu attendu");
+        assert_eq!(viewer.rel_path, "src/app.rs");
+        assert_eq!(viewer.target_line, Some(42));
+
+        // Cache préservé si le statut git ne change pas, invalidé dès qu'il change.
+        let st1 = Status { branch: Some("main".into()), oid: Some("abc".into()), ..Default::default() };
+        app.projects[0].git_status_sig = Some(git_status_sig(None, Some(&st1)));
+        assert!(app.projects[0].project_files.is_some());
+        app.handle_git(GitMsg::Status {
+            project: proj_path.clone(),
+            repo: None,
+            status: Some(Ok(st1.clone())),
+            cost: Duration::from_millis(5),
+        });
+        assert!(app.projects[0].project_files.is_some(), "cache préservé si état git identique");
+
+        let mut st2 = st1;
+        st2.untracked.push(Change { path: "nouveau.rs".into(), code: 'U', group: Group::Untracked, orig_path: None });
+        app.handle_git(GitMsg::Status {
+            project: proj_path.clone(),
+            repo: None,
+            status: Some(Ok(st2)),
+            cost: Duration::from_millis(5),
+        });
+        assert!(app.projects[0].project_files.is_none(), "cache invalidé quand l'état git change");
+
+        // Recherche dans le projet : Ctrl+R bascule regex, résultat reçu, Entrée ouvre l'aperçu à la ligne, Échap annule.
+        app.open_project_search();
+        if let Modal::ProjectSearch { ref mut engine, .. } = app.modal {
+            *engine = Some(SearchEngine::Rg);
+        }
+        app.handle_key(key(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Modal::ProjectSearch { regex: true, .. }));
+        app.handle_key(key(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::ProjectSearch { pending_at: None, searching: false, .. }));
+        app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+        let search_id = match &app.modal {
+            Modal::ProjectSearch { pending_at, searching, search_id, .. } => {
+                assert!(pending_at.is_some());
+                assert!(*searching);
+                *search_id
+            }
+            _ => panic!("Modal::ProjectSearch attendue"),
+        };
+        // Simule l'arrivée du résultat après annulation du délai.
+        if let Modal::ProjectSearch { ref mut pending_at, .. } = app.modal {
+            *pending_at = None;
+        }
+        app.handle_files(FilesMsg::ProjectSearchDone {
+            project: proj_path.clone(),
+            id: search_id,
+            query: "fn".into(),
+            regex: true,
+            result: SearchResult {
+                matches: vec![SearchMatch {
+                    path: "src/ui.rs".into(),
+                    line: 17,
+                    col: 5,
+                    text: "    fn render()".into(),
+                    ranges: vec![(4, 6)],
+                }],
+                truncated: false,
+                cancelled: false,
+                timed_out: false,
+                error: None,
+            },
+        });
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        let viewer = app.projects[0].viewer.as_ref().expect("aperçu attendu");
+        assert_eq!(viewer.rel_path, "src/ui.rs");
+        assert_eq!(viewer.target_line, Some(17));
+
+        // Échap positionne le drapeau d'annulation sur une recherche en cours.
+        let flag = Arc::new(AtomicBool::new(false));
+        app.open_project_search();
+        if let Modal::ProjectSearch { ref mut cancel, .. } = app.modal {
+            *cancel = Some(Arc::clone(&flag));
+        }
+        app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::None));
+        assert!(flag.load(Ordering::Relaxed));
     }
 }

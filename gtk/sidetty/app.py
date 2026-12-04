@@ -26,7 +26,9 @@ ACCELS = {
     "win.agents": ["<Alt><Shift>a"],
     "win.git-panel": ["<Ctrl><Shift>g", "<Alt><Shift>g"],
     "win.files-tree": ["<Alt><Shift>f"],
-    "win.focus-commit": ["<Alt><Shift>c"],
+    "win.quick-open": ["<Alt><Shift>l"],
+    "win.search-project": ["<Alt><Shift>m"],
+    # Alt+Maj+C et Alt+Maj+U sont gérés dans SidettyWindow pour être laissés à Helix au premier plan.
     "win.refresh-git": ["<Ctrl><Shift>r", "<Alt><Shift>r"],
     "win.zoom-in": ["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"],
     "win.zoom-out": ["<Ctrl>minus", "<Ctrl>KP_Subtract"],
@@ -38,7 +40,6 @@ ACCELS = {
     "win.focus-up": ["<Alt><Shift>Up"],
     "win.focus-down": ["<Alt><Shift>Down"],
     "win.shortcuts": ["<Alt><Shift>h", "<Ctrl>question"],
-    "win.terminal-hints": ["<Alt><Shift>u"],
     "app.quit": ["<Ctrl><Shift>q", "<Alt><Shift>q"],
 }
 

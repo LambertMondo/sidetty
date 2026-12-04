@@ -1,0 +1,114 @@
+# Cas partagés de correspondance approximative (fuzzy) pour l'ouverture rapide.
+# Vérifiés à l'identique par tui/src/fuzzy.rs et gtk/tests/test_fuzzy.py.
+
+[[case]]
+name = "saisie vide trie par longueur puis ordre alphabétique"
+query = ""
+paths = ["src/long_name.rs", "b.rs", "a.rs", "docs/x.md", "README.md"]
+expected = ["a.rs", "b.rs", "README.md", "docs/x.md", "src/long_name.rs"]
+
+[[case]]
+name = "aucune correspondance"
+query = "zzzz"
+paths = ["src/app.rs", "README.md", "gtk/sidetty/files.py"]
+expected = []
+
+[[case]]
+name = "nom de fichier prime sur chemin puis sous-suite"
+query = "app"
+paths = ["src/a_p_p.rs", "app/other.rs", "src/app.rs", "a/p/p.rs", "src/my_app.rs"]
+expected = ["src/app.rs", "src/my_app.rs", "app/other.rs", "src/a_p_p.rs", "a/p/p.rs"]
+
+[[case]]
+name = "nom exact prime sur préfixe puis milieu du nom"
+query = "git"
+paths = ["src/mygit.rs", "src/git_repo.rs", "src/git.rs", "src/git", "src/my_git.rs"]
+expected = ["src/git", "src/git.rs", "src/git_repo.rs", "src/my_git.rs", "src/mygit.rs"]
+
+[[case]]
+name = "accents ignorés dans la saisie et les chemins"
+query = "editeur"
+paths = ["docs/éditeur.md", "docs/editeur_guide.md", "src/e_d_i_t_e_u_r.rs", "notes/other.md"]
+expected = ["docs/éditeur.md", "docs/editeur_guide.md", "src/e_d_i_t_e_u_r.rs"]
+
+[[case]]
+name = "saisie accentuée trouve chemin sans accent"
+query = "Thème"
+paths = ["themes/themes.toml", "src/theme.rs", "docs/notes.md"]
+expected = ["src/theme.rs", "themes/themes.toml"]
+
+[[case]]
+name = "majuscules ignorées dans la saisie"
+query = "README"
+paths = ["docs/readme.fr.md", "README.md", "sub/README.md"]
+expected = ["README.md", "sub/README.md", "docs/readme.fr.md"]
+
+[[case]]
+name = "bonus camelCase en sous-suite"
+query = "mfn"
+paths = ["src/MyFileName.rs", "src/myfilename.rs", "src/m_x_f_x_n.rs"]
+expected = ["src/MyFileName.rs", "src/m_x_f_x_n.rs", "src/myfilename.rs"]
+
+[[case]]
+name = "bonus séparateurs slash tiret underscore point"
+query = "ab"
+paths = ["src/xaxb.rs", "src/a-b.rs", "src/a_b.rs", "src/a.b.rs", "a/b.rs"]
+expected = ["src/a-b.rs", "src/a.b.rs", "src/a_b.rs", "a/b.rs", "src/xaxb.rs"]
+
+[[case]]
+name = "caractères consécutifs battent sous-suite espacée"
+query = "cfg"
+paths = ["src/c_f_g.rs", "src/cf_g.rs", "src/c_x_f_x_g.rs"]
+expected = ["src/cf_g.rs", "src/c_f_g.rs", "src/c_x_f_x_g.rs"]
+
+[[case]]
+name = "plusieurs mots doivent tous correspondre"
+query = "gtk files"
+paths = ["tui/src/files.rs", "gtk/sidetty/files.py", "gtk/tests/test_files.py", "gtk/sidetty/window.py"]
+expected = ["gtk/sidetty/files.py", "gtk/tests/test_files.py"]
+
+[[case]]
+name = "plusieurs mots ordre indifférent"
+query = "files tui"
+paths = ["tui/src/files.rs", "gtk/sidetty/files.py", "tui/src/main.rs"]
+expected = ["tui/src/files.rs"]
+
+[[case]]
+name = "suffixe deux-points ligne extrait le numéro"
+query = "app.rs:42"
+expected_line = 42
+paths = ["tui/src/app.rs", "tui/src/main.rs", "src/app.rs"]
+expected = ["src/app.rs", "tui/src/app.rs"]
+
+[[case]]
+name = "suffixe deux-points ligne avec plusieurs mots"
+query = "tui files :128"
+expected_line = 128
+paths = ["tui/src/files.rs", "gtk/sidetty/files.py", "tui/src/main.rs"]
+expected = ["tui/src/files.rs"]
+
+[[case]]
+name = "suffixe deux-points seul renvoie tous les chemins et la ligne"
+query = ":7"
+expected_line = 7
+paths = ["src/z.rs", "a.rs", "b.rs"]
+expected = ["a.rs", "b.rs", "src/z.rs"]
+
+[[case]]
+name = "égalité de score départagée par chemin le plus court puis alphabétique"
+query = "mod"
+paths = ["z/mod.rs", "a/mod.rs", "long/dir/mod.rs", "mod.rs", "b/mod.rs"]
+expected = ["mod.rs", "a/mod.rs", "b/mod.rs", "z/mod.rs", "long/dir/mod.rs"]
+
+[[case]]
+name = "limite de résultats respectée"
+query = "rs"
+limit = 2
+paths = ["d.rs", "c.rs", "b.rs", "a.rs"]
+expected = ["a.rs", "b.rs"]
+
+[[case]]
+name = "longueur mesurée en caractères Unicode et non en octets"
+query = "e"
+paths = ["eab.txt", "éa.txt"]
+expected = ["éa.txt", "eab.txt"]

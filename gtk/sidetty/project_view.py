@@ -107,12 +107,43 @@ class ProjectView(Gtk.Box):
             GLib.idle_add(tab.focus_active)
         return page
 
-    def new_tab(self, cwd=None, save=True):
-        tab = TerminalTab(self._make_terminal, cwd or self.project.path)
+    def new_tab(self, cwd=None, save=True, initial_input=None, custom_name=None):
+        tab = TerminalTab(
+            self._make_terminal,
+            cwd or self.project.path,
+            custom_name=custom_name,
+            initial_input=initial_input,
+        )
         self._attach_tab(tab, select=True)
         if save:
             self.window.save_state()
         return tab
+
+    def spawn_program(self, placement, line, custom_name=None):
+        """Lance `line` (tapée puis Entrée) dans un shell neuf du projet (division à droite ou onglet)."""
+        cwd = self.project_dir()
+        initial_input = f"{line}\r"
+        if placement == "split" and self.current_tab() is not None and self.current_terminal() is not None:
+            return self.split(Gtk.Orientation.HORIZONTAL, cwd=cwd, initial_input=initial_input)
+        tab = self.new_tab(cwd=cwd, initial_input=initial_input, custom_name=custom_name)
+        return tab.active
+
+    def reveal_terminal(self, terminal):
+        """Affiche l'onglet de `terminal`, sort du plein écran d'un autre panneau si besoin, et lui donne le focus."""
+        if terminal is None or terminal.has_exited:
+            return False
+        for i in range(self.tab_view.get_n_pages()):
+            page = self.tab_view.get_nth_page(i)
+            child = page.get_child()
+            if isinstance(child, TerminalTab) and not child.closed and terminal in child.terminals():
+                if child.zoomed and child.active is not terminal:
+                    child.unzoom()
+                child._set_active(terminal)
+                self.tab_view.set_selected_page(page)
+                terminal.grab_focus()
+                GLib.idle_add(child.focus_active)
+                return True
+        return False
 
     def show_pane_mode_banner(self, title):
         self.pane_mode_banner.set_title(title)
@@ -306,13 +337,14 @@ class ProjectView(Gtk.Box):
             if isinstance(child, AgentView):
                 child.stop()
 
-    def split(self, orientation):
+    def split(self, orientation, cwd=None, initial_input=None):
         tab = self.current_tab()
         if tab is None:
-            self.new_tab()
-            return
-        tab.split(orientation)
+            new_tab = self.new_tab(cwd=cwd, initial_input=initial_input)
+            return new_tab.active
+        terminal = tab.split(orientation, cwd=cwd, initial_input=initial_input)
         self.window.save_state()
+        return terminal
 
     def toggle_zoom(self):
         tab = self.current_tab()
@@ -364,7 +396,7 @@ class ProjectView(Gtk.Box):
         child = page.get_child() if page else None
         if isinstance(child, TerminalTab):
             child.focus_active()
-        elif isinstance(child, AgentView):
+        elif isinstance(child, (AgentView, DiffView)):
             child.focus_view()
         return False
 
@@ -375,13 +407,15 @@ class ProjectView(Gtk.Box):
 
     # -- diffs et commits -------------------------------------------------- #
 
-    def open_document(self, key, title, subtitle, loader, icon="document-edit-symbolic"):
+    def open_document(self, key, title, subtitle, loader, icon="document-edit-symbolic", on_edit=None):
         page = self.special_pages.get(key)
         if page is not None:
-            page.get_child().reload()
+            child = page.get_child()
+            child.on_edit = on_edit
+            child.reload()
             self.tab_view.set_selected_page(page)
             return
-        view = DiffView(loader, subtitle)
+        view = DiffView(loader, subtitle, on_edit=on_edit)
         page = self.tab_view.append(view)
         page.set_title(title)
         page.set_tooltip(subtitle)
@@ -472,7 +506,7 @@ class ProjectView(Gtk.Box):
         child = page.get_child()
         if isinstance(child, TerminalTab):
             GLib.idle_add(child.focus_active)
-        elif isinstance(child, AgentView):
+        elif isinstance(child, (AgentView, DiffView)):
             GLib.idle_add(child.focus_view)
 
     def _on_n_pages(self, *_args):

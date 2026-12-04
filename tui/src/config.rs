@@ -26,6 +26,53 @@ pub struct Settings {
     pub agents: bool,
     pub agents_retention_days: u64,
     pub restore_session: bool,
+    /// Éditeur choisi dans `editor` (None = $VISUAL, $EDITOR ou Helix, voir `editor::resolve`).
+    pub editor: Option<Vec<String>>,
+    pub editor_placement: Placement,
+    pub editor_reuse: bool,
+    pub path_links: PathLinks,
+    pub commands: Vec<UserCommand>,
+}
+
+/// Commande personnalisée déclarée dans `[[commands]]` (`config.toml`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserCommand {
+    pub name: String,
+    pub run: String,
+    pub placement: Placement,
+}
+
+/// Où s'ouvre un programme lancé par sidetty (éditeur, commande personnalisée).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Placement {
+    #[default]
+    Split,
+    Tab,
+}
+
+/// Ce que fait un `Ctrl+clic` (ou une étiquette) sur un chemin.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathLinks {
+    #[default]
+    Preview,
+    Editor,
+}
+
+/// Lit une valeur parmi `choices` ; avertit et renvoie le défaut si elle est inconnue
+/// (`unknown` : message marqué par `n_`, avec `{val}`).
+fn parse_choice<T: Copy>(table: &toml::Table, key: &str, choices: &[(&str, T)], default: T, unknown: &'static str, warnings: &mut Vec<String>) -> T {
+    let Some(value) = table.get(key) else { return default };
+    let text = match value {
+        toml::Value::String(s) => s.trim().to_ascii_lowercase(),
+        other => other.to_string(),
+    };
+    match choices.iter().find(|(name, _)| *name == text) {
+        Some((_, v)) => *v,
+        None => {
+            warnings.push(i18n::tr(unknown).replace("{val}", &text));
+            default
+        }
+    }
 }
 
 impl Default for Settings {
@@ -39,6 +86,11 @@ impl Default for Settings {
             agents: true,
             agents_retention_days: DEFAULT_AGENTS_RETENTION_DAYS,
             restore_session: true,
+            editor: None,
+            editor_placement: Placement::Split,
+            editor_reuse: true,
+            path_links: PathLinks::Preview,
+            commands: Vec::new(),
         }
     }
 }
@@ -186,6 +238,104 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
 
     if let Some(b) = table.get("restore_session").and_then(|v| v.as_bool()) {
         settings.restore_session = b;
+    }
+
+    match table.get("editor") {
+        Some(toml::Value::String(s)) => match split_command(s) {
+            Ok(argv) if !argv.is_empty() => settings.editor = Some(argv),
+            Ok(_) => {}
+            Err(e) => warnings.push(i18n::trf("editor ignoré : {err}", &[("err", &e)])),
+        },
+        Some(toml::Value::Array(arr)) => {
+            let argv: Option<Vec<String>> = arr.iter().map(|v| v.as_str().map(String::from)).collect();
+            match argv {
+                Some(argv) if argv.iter().any(|a| !a.trim().is_empty()) => settings.editor = Some(argv),
+                Some(_) => {}
+                None => warnings.push(i18n::tr("editor invalide : utilisation de l'éditeur par défaut").into()),
+            }
+        }
+        Some(_) => warnings.push(i18n::tr("editor invalide : utilisation de l'éditeur par défaut").into()),
+        None => {}
+    }
+
+    settings.editor_placement = parse_choice(
+        &table,
+        "editor_placement",
+        &[("split", Placement::Split), ("tab", Placement::Tab)],
+        Placement::Split,
+        i18n::n_("editor_placement inconnu (« {val} ») : utilisation de « split »"),
+        &mut warnings,
+    );
+
+    if let Some(b) = table.get("editor_reuse").and_then(|v| v.as_bool()) {
+        settings.editor_reuse = b;
+    }
+
+    settings.path_links = parse_choice(
+        &table,
+        "path_links",
+        &[("preview", PathLinks::Preview), ("editor", PathLinks::Editor)],
+        PathLinks::Preview,
+        i18n::n_("path_links inconnu (« {val} ») : utilisation de « preview »"),
+        &mut warnings,
+    );
+
+    match table.get("commands") {
+        Some(toml::Value::Array(arr)) => {
+            for (idx, item) in arr.iter().enumerate() {
+                let n = (idx + 1).to_string();
+                let Some(entry) = item.as_table() else {
+                    warnings.push(i18n::trf(
+                        "commande n° {n} ignorée : {err}",
+                        &[("n", &n), ("err", i18n::tr("table attendue"))],
+                    ));
+                    continue;
+                };
+                let name = match entry.get("name") {
+                    Some(toml::Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                    _ => {
+                        warnings.push(i18n::trf(
+                            "commande n° {n} ignorée : {err}",
+                            &[("n", &n), ("err", i18n::tr("name manquant ou invalide"))],
+                        ));
+                        continue;
+                    }
+                };
+                let run = match entry.get("run") {
+                    Some(toml::Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                    _ => {
+                        warnings.push(i18n::trf(
+                            "commande n° {n} ignorée : {err}",
+                            &[("n", &n), ("err", i18n::tr("run manquant ou invalide"))],
+                        ));
+                        continue;
+                    }
+                };
+                let placement = match entry.get("placement") {
+                    None => Placement::Tab,
+                    Some(value) => {
+                        let text = match value {
+                            toml::Value::String(s) => s.trim().to_ascii_lowercase(),
+                            other => other.to_string(),
+                        };
+                        match text.as_str() {
+                            "tab" => Placement::Tab,
+                            "split" => Placement::Split,
+                            _ => {
+                                warnings.push(i18n::trf(
+                                    "commande n° {n} : placement inconnu (« {val} ») : utilisation de « tab »",
+                                    &[("n", &n), ("val", &text)],
+                                ));
+                                Placement::Tab
+                            }
+                        }
+                    }
+                };
+                settings.commands.push(UserCommand { name, run, placement });
+            }
+        }
+        Some(_) => warnings.push(i18n::tr("commands invalide : tableau [[commands]] attendu").into()),
+        None => {}
     }
 
     let warning = (!warnings.is_empty()).then(|| warnings.join(" ; "));
@@ -463,6 +613,130 @@ mod tests {
     }
 
     #[test]
+    fn editor_settings() {
+        let (s, warning) = parse(
+            r#"
+            editor = "hx --vsplit"
+            editor_placement = "Tab"
+            editor_reuse = false
+            path_links = "editor"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(warning, None);
+        assert_eq!(s.editor, Some(vec!["hx".into(), "--vsplit".into()]));
+        assert_eq!(s.editor_placement, Placement::Tab);
+        assert!(!s.editor_reuse);
+        assert_eq!(s.path_links, PathLinks::Editor);
+
+        let s = parse(r#"editor = ["hx", "{file}:{line}"]"#).unwrap().0;
+        assert_eq!(s.editor, Some(vec!["hx".into(), "{file}:{line}".into()]));
+
+        // Valeurs vides : défaut sans avertissement.
+        let (s, warning) = parse("editor = \"\"\neditor_reuse = \"oui\"").unwrap();
+        assert_eq!(warning, None);
+        assert_eq!(s, Settings::default());
+
+        // Valeurs invalides : défaut avec avertissement, les autres clés restent lues.
+        let (s, warning) = parse("editor = 3\neditor_placement = \"bas\"\npath_links = 1\nscrollback = 42").unwrap();
+        assert_eq!(s, Settings { scrollback: 42, ..Settings::default() });
+        let warning = warning.unwrap();
+        assert!(warning.contains("editor"), "{warning}");
+        assert!(warning.contains("bas"), "{warning}");
+        assert!(warning.contains("path_links"), "{warning}");
+    }
+
+    #[test]
+    fn commands_settings() {
+        let (s, warning) = parse(
+            r#"
+            [[commands]]
+            name = "Docker"
+            run = "lazydocker"
+
+            [[commands]]
+            name = "  Tests en continu  "
+            run = "bacon test | head -n 20"
+            placement = "Split"
+
+            [[commands]]
+            name = "Logs"
+            run = "tail -f app.log && echo ok"
+            placement = "tab"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(warning, None);
+        assert_eq!(
+            s.commands,
+            vec![
+                UserCommand { name: "Docker".into(), run: "lazydocker".into(), placement: Placement::Tab },
+                UserCommand {
+                    name: "Tests en continu".into(),
+                    run: "bacon test | head -n 20".into(),
+                    placement: Placement::Split,
+                },
+                UserCommand {
+                    name: "Logs".into(),
+                    run: "tail -f app.log && echo ok".into(),
+                    placement: Placement::Tab,
+                },
+            ]
+        );
+
+        // Entrées invalides ignorées avec avertissement, placement inconnu replié sur "tab".
+        let (s, warning) = parse(
+            r#"
+            [[commands]]
+            run = "missing-name"
+
+            [[commands]]
+            name = "Sans run"
+
+            [[commands]]
+            name = 123
+            run = "bad-name-type"
+
+            [[commands]]
+            name = "Run vide"
+            run = "   "
+
+            [[commands]]
+            name = "Placement inconnu"
+            run = "htop"
+            placement = "bas"
+
+            [[commands]]
+            name = "Valide"
+            run = "echo ok"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            s.commands,
+            vec![
+                UserCommand { name: "Placement inconnu".into(), run: "htop".into(), placement: Placement::Tab },
+                UserCommand { name: "Valide".into(), run: "echo ok".into(), placement: Placement::Tab },
+            ]
+        );
+        let warning = warning.unwrap();
+        assert!(warning.contains("commande n° 1 ignorée"), "{warning}");
+        assert!(warning.contains("commande n° 2 ignorée"), "{warning}");
+        assert!(warning.contains("commande n° 3 ignorée"), "{warning}");
+        assert!(warning.contains("commande n° 4 ignorée"), "{warning}");
+        assert!(warning.contains("commande n° 5") && warning.contains("bas"), "{warning}");
+
+        // Tableau non-table ou mauvais type racine.
+        let (s, warning) = parse(r#"commands = ["echo"]"#).unwrap();
+        assert!(s.commands.is_empty());
+        assert!(warning.unwrap().contains("commande n° 1 ignorée"));
+
+        let (s, warning) = parse(r#"commands = "echo""#).unwrap();
+        assert!(s.commands.is_empty());
+        assert!(warning.unwrap().contains("commands"));
+    }
+
+    #[test]
     fn valid_keys_and_gtk_keys_ignored() {
         let s = parse(
             r#"
@@ -636,7 +910,7 @@ mod tests {
         let cases_raw = fs::read_to_string(fixtures.join("cases.toml")).expect("cases.toml manquant");
         let cases_tbl: toml::Table = cases_raw.parse().expect("cases.toml invalide");
         let cases = cases_tbl.get("case").and_then(|v| v.as_array()).expect("tableau [[case]] manquant");
-        assert!(cases.len() >= 9);
+        assert!(cases.len() >= 10);
 
         for case in cases {
             let tbl = case.as_table().unwrap();

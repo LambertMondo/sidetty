@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import sys
 import tomllib
 from pathlib import Path
@@ -11,7 +12,7 @@ try:
 except ModuleNotFoundError:  # tests sans gi
     Gio = GLib = None
 
-from .i18n import tr
+from .i18n import N_, tr
 
 
 def _user_config_dir():
@@ -67,7 +68,32 @@ DEFAULT_SETTINGS = {
     "agents_retention_days": 7,
     # Restaurer les onglets, divisions et dossiers de chaque projet au redémarrage.
     "restore_session": True,
+    # Éditeur pour ouvrir les fichiers (chaîne ou liste) ; vide = $VISUAL, $EDITOR ou Helix.
+    "editor": None,
+    # Où ouvrir l'éditeur : "split" (division à droite) ou "tab" (nouvel onglet).
+    "editor_placement": "split",
+    # Réutiliser l'éditeur déjà ouvert dans le projet.
+    "editor_reuse": True,
+    # Action sur Ctrl+clic et étiquettes sur un chemin : "preview" ou "editor".
+    "path_links": "preview",
+    # Commandes personnalisées (tables [[commands]] : name, run, placement).
+    "commands": [],
 }
+
+
+def _parse_choice(raw, choices, default, unknown_msg):
+    if raw is None:
+        return default
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+    elif isinstance(raw, bool):
+        text = "true" if raw else "false"
+    else:
+        text = str(raw)
+    if text in choices:
+        return text
+    print(tr(unknown_msg, val=text), file=sys.stderr)
+    return default
 
 
 def system_monospace_font():
@@ -114,6 +140,88 @@ def load_settings(config_dir=None):
         settings["agents_retention_days"] = DEFAULT_SETTINGS["agents_retention_days"]
     if not isinstance(settings.get("restore_session"), bool):
         settings["restore_session"] = DEFAULT_SETTINGS["restore_session"]
+    raw_editor = settings.get("editor")
+    if raw_editor is None:
+        settings["editor"] = None
+    elif isinstance(raw_editor, str):
+        try:
+            argv = shlex.split(raw_editor)
+        except ValueError as exc:
+            print(tr("editor ignoré : {err}", err=exc), file=sys.stderr)
+            settings["editor"] = None
+        else:
+            settings["editor"] = argv or None
+    elif isinstance(raw_editor, list):
+        if all(isinstance(item, str) for item in raw_editor):
+            settings["editor"] = list(raw_editor) if any(item.strip() for item in raw_editor) else None
+        else:
+            print(tr("editor invalide : utilisation de l'éditeur par défaut"), file=sys.stderr)
+            settings["editor"] = None
+    else:
+        print(tr("editor invalide : utilisation de l'éditeur par défaut"), file=sys.stderr)
+        settings["editor"] = None
+    settings["editor_placement"] = _parse_choice(
+        settings.get("editor_placement"),
+        ("split", "tab"),
+        DEFAULT_SETTINGS["editor_placement"],
+        N_("editor_placement inconnu (« {val} ») : utilisation de « split »"),
+    )
+    if not isinstance(settings.get("editor_reuse"), bool):
+        settings["editor_reuse"] = DEFAULT_SETTINGS["editor_reuse"]
+    settings["path_links"] = _parse_choice(
+        settings.get("path_links"),
+        ("preview", "editor"),
+        DEFAULT_SETTINGS["path_links"],
+        N_("path_links inconnu (« {val} ») : utilisation de « preview »"),
+    )
+    raw_commands = settings.get("commands")
+    commands = []
+    if raw_commands is None:
+        pass
+    elif isinstance(raw_commands, list):
+        for idx, entry in enumerate(raw_commands, start=1):
+            if not isinstance(entry, dict):
+                print(
+                    tr("commande n° {n} ignorée : {err}", n=idx, err=tr("table attendue")),
+                    file=sys.stderr,
+                )
+                continue
+            raw_name = entry.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                print(
+                    tr("commande n° {n} ignorée : {err}", n=idx, err=tr("name manquant ou invalide")),
+                    file=sys.stderr,
+                )
+                continue
+            raw_run = entry.get("run")
+            if not isinstance(raw_run, str) or not raw_run.strip():
+                print(
+                    tr("commande n° {n} ignorée : {err}", n=idx, err=tr("run manquant ou invalide")),
+                    file=sys.stderr,
+                )
+                continue
+            raw_placement = entry.get("placement")
+            if raw_placement is None:
+                placement = "tab"
+            else:
+                if isinstance(raw_placement, str):
+                    text = raw_placement.strip().lower()
+                elif isinstance(raw_placement, bool):
+                    text = "true" if raw_placement else "false"
+                else:
+                    text = str(raw_placement)
+                if text in ("tab", "split"):
+                    placement = text
+                else:
+                    print(
+                        tr("commande n° {n} : placement inconnu (« {val} ») : utilisation de « tab »", n=idx, val=text),
+                        file=sys.stderr,
+                    )
+                    placement = "tab"
+            commands.append({"name": raw_name.strip(), "run": raw_run, "placement": placement})
+    else:
+        print(tr("commands invalide : tableau [[commands]] attendu"), file=sys.stderr)
+    settings["commands"] = commands
     if not settings.get("font"):
         settings["font"] = system_monospace_font()
     return settings

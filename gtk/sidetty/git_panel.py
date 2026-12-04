@@ -639,6 +639,9 @@ class GitPanel(Gtk.Box):
 
         # Liste des modifications
         self.changes_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_bottom=8)
+        changes_keys = Gtk.EventControllerKey()
+        changes_keys.connect("key-pressed", self._on_changes_key)
+        self.changes_box.add_controller(changes_keys)
         changes_scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
         changes_scroller.set_child(self.changes_box)
         box.append(Gtk.Separator())
@@ -813,6 +816,18 @@ class GitPanel(Gtk.Box):
             return True
         return False
 
+    def _on_changes_key(self, _controller, keyval, _keycode, state):
+        mods = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK)
+        if mods or keyval != Gdk.KEY_e:
+            return False
+        widget = self.window.get_focus()
+        while widget is not None and widget is not self.changes_box:
+            if isinstance(widget, ChangeRow):
+                self.window.open_change_in_editor(widget.change)
+                return True
+            widget = widget.get_parent()
+        return False
+
     def focus_message(self):
         self.set_tab("changes")
         if self.stack.get_visible_child_name() == "repo":
@@ -957,6 +972,7 @@ class GitPanel(Gtk.Box):
             title,
             f"{safe_text(change.path)} — {change.label}",
             lambda: repo.diff_change(change),
+            on_edit=lambda c=change: self.window.open_change_in_editor(c),
         )
 
     def commit(self, push=False, amend=False):

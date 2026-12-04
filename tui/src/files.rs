@@ -353,6 +353,90 @@ pub fn list_markdown_files(project_root: &Path, is_git_repo: bool) -> Vec<MdFile
     results
 }
 
+fn list_project_files_git(project_root: &Path) -> Option<Vec<String>> {
+    let out = git::run_t(
+        project_root,
+        &["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        None,
+        Duration::from_secs(15),
+    )
+    .ok()?;
+    if out.code != 0 {
+        return None;
+    }
+    let mut results = Vec::new();
+    for part in out.stdout.split(|b| *b == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let rel = String::from_utf8_lossy(part).into_owned();
+        let full = project_root.join(&rel);
+        let Ok(lmeta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if lmeta.file_type().is_symlink() {
+            // Lien symbolique : ignoré s'il pointe vers un dossier ou est cassé.
+            let Ok(target) = fs::metadata(&full) else { continue };
+            if !target.is_file() {
+                continue;
+            }
+        } else if !lmeta.is_file() {
+            continue;
+        }
+        results.push(rel);
+    }
+    Some(results)
+}
+
+fn list_project_files_walk(project_root: &Path) -> Vec<String> {
+    let mut results = Vec::new();
+    let mut visited = 0usize;
+    let mut stack: Vec<(PathBuf, String, usize)> = vec![(project_root.to_path_buf(), String::new(), 0)];
+
+    while let Some((dir_path, rel_dir, depth)) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            visited += 1;
+            if visited > MAX_WALK_ENTRIES {
+                return results;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let full = entry.path();
+            let Ok(lmeta) = fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if lmeta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if rel_dir.is_empty() { name.clone() } else { format!("{rel_dir}/{name}") };
+            if lmeta.is_dir() {
+                if SKIP_DIRS.contains(&name.as_str()) || depth >= MAX_WALK_DEPTH {
+                    continue;
+                }
+                stack.push((full, rel, depth + 1));
+            } else if lmeta.is_file() {
+                results.push(rel);
+            }
+        }
+    }
+    results
+}
+
+/// Liste tous les fichiers du projet (chemins relatifs triés), via git si le dossier est un dépôt,
+/// sinon par parcours borné.
+pub fn list_project_files(project_root: &Path, is_git_repo: bool) -> Vec<String> {
+    let mut results = if is_git_repo {
+        list_project_files_git(project_root).unwrap_or_else(|| list_project_files_walk(project_root))
+    } else {
+        list_project_files_walk(project_root)
+    };
+    results.sort();
+    results.dedup();
+    results
+}
+
 /// Texte affichable : séquences ANSI retirées, `\r` retirés (fins de ligne CRLF), autres caractères de
 /// contrôle retirés sauf la tabulation et le saut de ligne.
 pub fn clean_preview_text(text: &str) -> String {
@@ -622,5 +706,44 @@ mod tests {
         let huge = root.join("huge.md");
         fs::write(&huge, vec![b'a'; (MAX_PREVIEW_BYTES as usize) + 10]).unwrap();
         assert!(matches!(read_preview(&huge), PreviewData::TooLarge { .. }));
+    }
+
+    #[test]
+    fn list_project_files_in_git_repo_and_outside() {
+        let tmp = TempDir::new("project-files");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("deleted.txt"), "gone\n").unwrap();
+        fs::write(root.join("untracked.md"), "# new\n").unwrap();
+        fs::write(root.join("debug.log"), "ign\n").unwrap();
+        fs::write(root.join("ignored_dir/secret.txt"), "ign\n").unwrap();
+        symlink(root.join("src/main.rs"), root.join("link_file.rs")).unwrap();
+        symlink(root.join("src"), root.join("link_dir")).unwrap();
+        symlink(root.join("missing_target.txt"), root.join("broken_link.txt")).unwrap();
+        run_git_ok(root, &["add", ".gitignore", "src/main.rs", "deleted.txt", "link_file.rs", "link_dir", "broken_link.txt"]);
+        run_git_ok(root, &["commit", "-q", "-m", "init"]);
+        fs::remove_file(root.join("deleted.txt")).unwrap();
+
+        let files_git = list_project_files(root, true);
+        assert_eq!(files_git, vec![".gitignore", "link_file.rs", "src/main.rs", "untracked.md"]);
+
+        // Hors dépôt git : dossiers sautés et liens symboliques ignorés.
+        let non_git = TempDir::new("project-files-nogit");
+        let ng = non_git.path();
+        fs::create_dir_all(ng.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(ng.join("target")).unwrap();
+        fs::create_dir_all(ng.join("src")).unwrap();
+        fs::write(ng.join("node_modules/pkg/index.js"), "skip").unwrap();
+        fs::write(ng.join("target/out.bin"), "skip").unwrap();
+        fs::write(ng.join("src/app.py"), "ok").unwrap();
+        fs::write(ng.join("README.md"), "# doc").unwrap();
+        symlink(ng.join("README.md"), ng.join("link.md")).unwrap();
+
+        let files_nogit = list_project_files(ng, false);
+        assert_eq!(files_nogit, vec!["README.md", "src/app.py"]);
     }
 }

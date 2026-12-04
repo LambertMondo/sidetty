@@ -6,6 +6,8 @@ import time
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from . import agents as agent_mod
+from . import editor as editor_mod
+from . import files as files_mod
 from . import links as links_mod
 from .agents_panel import AgentsPanel
 from .command_watch import format_duration
@@ -18,14 +20,17 @@ from . import themes as theme_store
 from .logo import LogoArea
 from .palette import CommandPalette
 from .projects_panel import ProjectsPanel
+from .quick_open import QuickOpenDialog
+from .search_dialog import ProjectSearchDialog
 from .sidebar_logic import normalize_collapsed_cards, serialize_collapsed_cards
 from .sidebar_rail import SidebarRail
-from .terminal import TerminalTab
+from .terminal import Terminal, TerminalTab
 from .util import format_date, run_async, safe_text, shorten_home
 
 ZOOM_STEPS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0]
 ACTIVITY_QUIET_SECONDS = 4
 OTHER_PROJECTS_POLL_SECONDS = 30
+EDITOR_ESC_DELAY_MS = 60
 _HINT_MODIFIER_KEYVALS = {
     Gdk.KEY_Shift_L,
     Gdk.KEY_Shift_R,
@@ -58,6 +63,29 @@ class Project:
         self.active_agents = 0
         self.viewer_path = None
         self.viewer_scroll = 0.0
+        self.editor_terminal = None
+        self.project_files = None
+        self.project_files_inflight = False
+        self._project_files_callbacks = []
+        self._git_status_sig = None
+
+
+def _git_status_sig(project):
+    """Empreinte de l'état git du projet (invalide le cache d'ouverture rapide si elle change)."""
+    st = project.status
+    if not project.repo.is_repo or st is None:
+        return (project.repo.is_repo, project.repo.root, None)
+    return (
+        True,
+        project.repo.root,
+        st.branch,
+        st.oid,
+        st.refs_sig,
+        tuple((c.path, c.code, c.orig_path) for c in st.conflicts),
+        tuple((c.path, c.code, c.orig_path) for c in st.staged),
+        tuple((c.path, c.code, c.orig_path) for c in st.unstaged),
+        tuple((c.path, c.code, c.orig_path) for c in st.untracked),
+    )
 
 
 class AgentsController:
@@ -184,6 +212,10 @@ class GitController:
             # Dépôt lent (des dizaines de milliers de fichiers) : on espace les sondages.
             project.next_auto_refresh = time.monotonic() + min(30.0, cost * 6)
             project.status = status
+            new_sig = _git_status_sig(project)
+            if project._git_status_sig != new_sig:
+                project.project_files = None
+                project._git_status_sig = new_sig
             self.window.on_status(project)
             if repo.is_repo and not was_repo and project is self.window.active:
                 self.watch(project)
@@ -260,6 +292,10 @@ class SidettyWindow(Adw.ApplicationWindow):
 
         self._build_ui()
         self._install_actions()
+        window_keys = Gtk.EventControllerKey()
+        window_keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        window_keys.connect("key-pressed", self._on_window_key_pressed)
+        self.add_controller(window_keys)
         self.apply_color_scheme()
         self.git_ctl = GitController(self)
         self.agents_ctl = AgentsController(self)
@@ -432,7 +468,11 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("git-changes", lambda: self._focus_git_tab("changes")),
             ("files-tree", lambda: self._focus_git_tab("files")),
             ("files-markdown", lambda: self._focus_git_tab("markdown")),
+            ("quick-open", self.show_quick_open),
+            ("search-project", self.show_project_search),
             ("close-viewer", self._close_preview),
+            ("editor-open-viewed", self.open_viewer_in_editor),
+            ("editor-open-project", self.open_project_in_editor),
             ("sidebar-wider", lambda: self._adjust_sidebar(40)),
             ("sidebar-narrower", lambda: self._adjust_sidebar(-40)),
             ("graph-bigger", lambda: self._adjust_graph(60)),
@@ -666,8 +706,110 @@ class SidettyWindow(Adw.ApplicationWindow):
         if view is not None:
             func(view)
 
-    def open_document(self, key, title, subtitle, loader, icon="document-edit-symbolic"):
-        self._with_view(lambda v: v.open_document(key, title, subtitle, loader, icon))
+    def open_document(self, key, title, subtitle, loader, icon="document-edit-symbolic", on_edit=None):
+        self._with_view(lambda v: v.open_document(key, title, subtitle, loader, icon, on_edit=on_edit))
+
+    def _on_window_key_pressed(self, _controller, keyval, _keycode, state):
+        """Gère Alt+Maj+C et Alt+Maj+U en les laissant à Helix quand il est au premier plan."""
+        if self._hints is not None or self._pane_mode is not None:
+            return False
+        if hasattr(self, "get_visible_dialog") and self.get_visible_dialog() is not None:
+            return False
+        mods = state & Gtk.accelerator_get_default_mod_mask()
+        if mods != (Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SHIFT_MASK):
+            return False
+        if keyval in (Gdk.KEY_C, Gdk.KEY_c):
+            letter = "C"
+        elif keyval in (Gdk.KEY_U, Gdk.KEY_u):
+            letter = "U"
+        else:
+            return False
+        focus = self.get_focus()
+        if isinstance(focus, Terminal) and letter in editor_mod.passthrough_keys(focus.foreground_process()):
+            return False
+        if letter == "C":
+            self._focus_commit()
+        else:
+            self.start_hints()
+        return True
+
+    def open_in_editor(self, target):
+        """Ouvre `target` dans l'éditeur : réutilise celui déjà ouvert s'il tourne encore, sinon shell neuf."""
+        project = self.active
+        view = self.current_view()
+        if project is None or view is None:
+            return
+        argv = editor_mod.resolve_from_env(self.settings.get("editor"))
+        if not argv:
+            self.toast(tr('Aucun éditeur défini : ajoute editor = "hx" dans config.toml'))
+            return
+        if not editor_mod.in_path(argv[0]):
+            self.toast(tr("Éditeur introuvable : {name}", name=argv[0]))
+            return
+        if not os.path.exists(target.file):
+            self.toast(tr("Fichier introuvable dans le projet : {path}", path=target.file))
+            return
+        if self.settings.get("editor_reuse", True):
+            cmd = editor_mod.reuse_command(argv, target)
+            term = project.editor_terminal
+            if cmd is not None and term is not None and not term.has_exited:
+                fg = term.foreground_process()
+                if fg in editor_mod.process_names(argv) and view.reveal_terminal(term):
+                    term.feed_child(b"\x1b")
+
+                    def send_cmd(t=term, payload=f"{cmd}\r".encode("utf-8")):
+                        if not t.has_exited:
+                            t.feed_child(payload)
+                        return False
+
+                    GLib.timeout_add(EDITOR_ESC_DELAY_MS, send_cmd)
+                    return
+        line = editor_mod.shell_line(editor_mod.build_argv(argv, target))
+        term = view.spawn_program(self.settings.get("editor_placement", "split"), line)
+        if term is not None:
+            project.editor_terminal = term
+
+    def open_change_in_editor(self, change):
+        """Ouvre le fichier d'une modification git dans l'éditeur, au début du premier bloc modifié."""
+        project = self.active
+        if project is None or not project.repo.is_repo or not project.repo.root:
+            return
+        repo = project.repo
+        file_path = os.path.join(repo.root, change.path)
+
+        def work():
+            if change.group == "untracked":
+                return None
+            try:
+                diff = repo.diff_change(change)
+            except Exception:
+                return None
+            return editor_mod.first_hunk_line(diff)
+
+        def done(line, _error):
+            if self.active is not project:
+                return
+            self.open_in_editor(editor_mod.Target(file=file_path, line=line))
+
+        run_async(work, done)
+
+    def open_viewer_in_editor(self):
+        """Ouvre dans l'éditeur le fichier affiché dans la colonne d'aperçu."""
+        target = self.preview_panel.editor_target()
+        if target is not None:
+            self.open_in_editor(target)
+
+    def open_project_in_editor(self):
+        """Ouvre le dossier du projet actif dans l'éditeur."""
+        if self.active is not None:
+            self.open_in_editor(editor_mod.Target(file=self.active.path))
+
+    def run_user_command(self, cmd):
+        """Lance une commande personnalisée (`[[commands]]`) dans le projet actif."""
+        view = self.current_view()
+        if view is None:
+            return
+        view.spawn_program(cmd["placement"], cmd["run"], custom_name=cmd["name"])
 
     def open_agent(self, agent):
         self._with_view(lambda v: v.open_agent(agent))
@@ -939,7 +1081,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 return change
         return None
 
-    def open_link(self, link, cwd=None):
+    def open_link(self, link, cwd=None, in_editor=None):
         if link is None:
             return
         if link.kind == "url":
@@ -959,6 +1101,11 @@ class SidettyWindow(Adw.ApplicationWindow):
                 self.toast(tr("Fichier introuvable dans le projet : {path}", path=link.text))
                 return
             canon, rel_proj = resolved
+            if in_editor is None:
+                in_editor = self.settings.get("path_links", "preview") == "editor"
+            if in_editor:
+                self.open_in_editor(editor_mod.Target(file=canon, line=link.line, col=link.col))
+                return
             if link.line is None:
                 change = self._find_change_for_path(project, canon)
                 if change is not None:
@@ -1118,6 +1265,8 @@ class SidettyWindow(Adw.ApplicationWindow):
             GLib.idle_add(view.focus_current)
 
     def _refresh_all(self):
+        if self.active is not None:
+            self.active.project_files = None
         self.git_ctl.request(self.active, 0)
         self.git_panel.refresh_active_tab()
 
@@ -1361,9 +1510,15 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Git : vue des modifications"), "", act("win.git-changes")),
             (tr("Fichiers : arborescence du projet"), tr("Alt+Maj+F"), act("win.files-tree")),
             (tr("Fichiers : documents Markdown"), "", act("win.files-markdown")),
+            (tr("Fichiers : ouvrir un fichier…"), tr("Alt+Maj+L"), act("win.quick-open")),
+            (tr("Fichiers : rechercher dans le projet…"), tr("Alt+Maj+M"), act("win.search-project")),
         ]
         if self.preview_panel.get_visible():
             entries.append((tr("Aperçu : fermer"), "", act("win.close-viewer")))
+            entries.append((tr("Éditeur : ouvrir le fichier affiché"), "", act("win.editor-open-viewed")))
+        entries.append((tr("Éditeur : ouvrir le projet"), "", act("win.editor-open-project")))
+        for cmd in self.settings.get("commands", ()):
+            entries.append((tr("Commande : {name}", name=cmd["name"]), "", lambda c=cmd: self.run_user_command(c)))
         entries += [
             (tr("Git : écrire le message de commit"), tr("Alt+Maj+C"), act("win.focus-commit")),
             (tr("Git : commit"), "", git("commit")),
@@ -1406,6 +1561,52 @@ class SidettyWindow(Adw.ApplicationWindow):
 
     def show_palette(self):
         CommandPalette(self.palette_entries()).present(self)
+
+    def load_project_files(self, project, on_done):
+        """Calcule la liste des fichiers du projet hors du fil GTK et la met en cache."""
+        if project.project_files is not None:
+            on_done(project.project_files)
+            return
+        project._project_files_callbacks.append(on_done)
+        if project.project_files_inflight:
+            return
+        project.project_files_inflight = True
+        root = project.path
+        is_repo = project.repo.is_repo
+
+        def done(result, error):
+            project.project_files_inflight = False
+            files = result if (error is None and result is not None) else []
+            project.project_files = files
+            callbacks = project._project_files_callbacks[:]
+            project._project_files_callbacks.clear()
+            for cb in callbacks:
+                cb(files)
+
+        run_async(lambda: files_mod.list_project_files(root, is_repo), done)
+
+    def open_project_file(self, rel_path, line=None, col=None, alt=False):
+        """Ouvre un fichier du projet selon `path_links` (aperçu ou éditeur), inversé si `alt`."""
+        if self.active is None:
+            return
+        in_editor = (self.settings.get("path_links", "preview") == "editor") ^ bool(alt)
+        if in_editor:
+            full = os.path.join(self.active.path, rel_path)
+            self.open_in_editor(editor_mod.Target(file=full, line=line, col=col))
+        else:
+            self.open_preview(rel_path, line=line)
+
+    def show_quick_open(self):
+        if self.active is None:
+            self.toast(tr("Aucun projet ouvert"))
+            return
+        QuickOpenDialog(self, self.active).present(self)
+
+    def show_project_search(self):
+        if self.active is None:
+            self.toast(tr("Aucun projet ouvert"))
+            return
+        ProjectSearchDialog(self, self.active).present(self)
 
     def show_theme_palette(self):
         mark = lambda tid: "✓" if self.theme_id == tid else ""  # noqa: E731
@@ -1596,7 +1797,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 (tr("Ajouter un projet"), "<Alt><Shift>o"),
                 (tr("Carré des agents (ou historique)"), "<Alt><Shift>a"),
                 (tr("Panneau git / message de commit"), "<Alt><Shift>g <Alt><Shift>c"),
-                (tr("Fichiers du projet (arborescence)"), "<Alt><Shift>f"),
+                (tr("Fichiers du projet · ouvrir un fichier · rechercher"), "<Alt><Shift>f <Alt><Shift>l <Alt><Shift>m"),
                 (tr("Barre latérale / actualiser git"), "<Alt><Shift>b <Alt><Shift>r"),
                 (tr("Aide / quitter"), "<Alt><Shift>h <Alt><Shift>q"),
                 (tr("Étiqueter les liens, chemins et commits"), "<Alt><Shift>u"),

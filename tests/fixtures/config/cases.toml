@@ -53,3 +53,9 @@ name = "09-invalid-toml"
 input = "09-invalid-toml.input.toml"
 expect_error = true
 values = [["language", '"en"']]
+
+[[case]]
+name = "10-commands-tables-preserved"
+input = "10-commands-tables-preserved.input.toml"
+expected = "10-commands-tables-preserved.expected.toml"
+values = [["language", '"en"'], ["agents", "false"]]

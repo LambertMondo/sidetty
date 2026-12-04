@@ -372,3 +372,28 @@ button.flat.scroll-badge:hover {
   border: 2px solid @accent_bg_color;
   border: 2px solid var(--accent-bg-color);
 }
+
+/* Ouverture rapide et recherche dans le projet */
+.quick-open-name {
+  font-weight: 600;
+}
+
+.search-path {
+  font-weight: 700;
+  color: @accent_color;
+  color: var(--accent-color);
+}
+
+.search-snippet {
+  font-size: 0.92em;
+}
+
+.search-error {
+  color: @error_color;
+  color: var(--error-color);
+}
+
+.search-warning {
+  color: @warning_color;
+  color: var(--warning-color);
+}

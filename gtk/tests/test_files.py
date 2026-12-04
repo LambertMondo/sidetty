@@ -164,6 +164,40 @@ class FilesTest(unittest.TestCase):
                 fh.write(b"a" * (files.MAX_PREVIEW_BYTES + 10))
             self.assertEqual(files.read_preview(huge_path).kind, "too_large")
 
+    def test_list_project_files_in_git_repo_and_outside(self):
+        with tempfile.TemporaryDirectory() as root:
+            _git(root, "init", "-q")
+            _write(os.path.join(root, ".gitignore"), "*.log\nignored_dir/\n")
+            os.makedirs(os.path.join(root, "src"))
+            os.makedirs(os.path.join(root, "ignored_dir"))
+            _write(os.path.join(root, "src", "main.rs"), "fn main() {}\n")
+            _write(os.path.join(root, "deleted.txt"), "gone\n")
+            _write(os.path.join(root, "untracked.md"), "# new\n")
+            _write(os.path.join(root, "debug.log"), "ign\n")
+            _write(os.path.join(root, "ignored_dir", "secret.txt"), "ign\n")
+            os.symlink(os.path.join(root, "src", "main.rs"), os.path.join(root, "link_file.rs"))
+            os.symlink(os.path.join(root, "src"), os.path.join(root, "link_dir"))
+            os.symlink(os.path.join(root, "missing_target.txt"), os.path.join(root, "broken_link.txt"))
+            _git(root, "add", ".gitignore", "src/main.rs", "deleted.txt", "link_file.rs", "link_dir", "broken_link.txt")
+            _git(root, "commit", "-q", "-m", "init")
+            os.remove(os.path.join(root, "deleted.txt"))
+
+            files_git = files.list_project_files(root, True)
+            self.assertEqual(files_git, [".gitignore", "link_file.rs", "src/main.rs", "untracked.md"])
+
+        with tempfile.TemporaryDirectory() as ng:
+            os.makedirs(os.path.join(ng, "node_modules", "pkg"))
+            os.makedirs(os.path.join(ng, "target"))
+            os.makedirs(os.path.join(ng, "src"))
+            _write(os.path.join(ng, "node_modules", "pkg", "index.js"), "skip")
+            _write(os.path.join(ng, "target", "out.bin"), "skip")
+            _write(os.path.join(ng, "src", "app.py"), "ok")
+            _write(os.path.join(ng, "README.md"), "# doc")
+            os.symlink(os.path.join(ng, "README.md"), os.path.join(ng, "link.md"))
+
+            files_nogit = files.list_project_files(ng, False)
+            self.assertEqual(files_nogit, ["README.md", "src/app.py"])
+
 
 if __name__ == "__main__":
     unittest.main()

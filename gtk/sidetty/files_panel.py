@@ -7,6 +7,7 @@ import time
 
 from gi.repository import Gdk, Gio, GLib, GObject, Gtk, Pango
 
+from . import editor as editor_mod
 from . import files as files_mod
 from .i18n import tr
 from .util import clear_box, relative_time, run_async, safe_text
@@ -382,6 +383,19 @@ class FilesTreeView(Gtk.Box):
         row = self.tree_model.get_item(pos)
         if row is None:
             return False
+        if keyval == Gdk.KEY_e:
+            node = row.get_item()
+            if (
+                isinstance(node, FileNode)
+                and node.kind == "entry"
+                and node.entry is not None
+                and not node.entry.is_dir
+                and self.project is not None
+            ):
+                full_path = os.path.join(self.project.path, node.entry.rel_path)
+                self.window.open_in_editor(editor_mod.Target(file=full_path))
+                return True
+            return False
         if keyval == Gdk.KEY_Right:
             if row.is_expandable():
                 if not row.get_expanded():
@@ -451,6 +465,9 @@ class MarkdownListView(Gtk.Box):
         self.list.set_activate_on_single_click(True)
         self.list.add_css_class("change-list")
         self.list.connect("row-activated", self._on_row_activated)
+        md_keys = Gtk.EventControllerKey()
+        md_keys.connect("key-pressed", self._on_key_pressed)
+        self.list.add_controller(md_keys)
 
         scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
         scroller.set_child(self.list)
@@ -548,3 +565,22 @@ class MarkdownListView(Gtk.Box):
     def _on_row_activated(self, _listbox, row) -> None:
         if isinstance(row, MarkdownRow):
             self.window.open_preview(row.md.rel_path)
+
+    def _on_key_pressed(self, _controller, keyval, _keycode, state) -> bool:
+        mods = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK)
+        if mods or keyval != Gdk.KEY_e or self.project is None:
+            return False
+        row = None
+        widget = self.window.get_focus()
+        while widget is not None and widget is not self.list:
+            if isinstance(widget, MarkdownRow):
+                row = widget
+                break
+            widget = widget.get_parent()
+        if row is None:
+            row = self.list.get_selected_row()
+        if isinstance(row, MarkdownRow):
+            full_path = os.path.join(self.project.path, row.md.rel_path)
+            self.window.open_in_editor(editor_mod.Target(file=full_path))
+            return True
+        return False

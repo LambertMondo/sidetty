@@ -7,6 +7,7 @@ import unicodedata
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
+from . import editor as editor_mod
 from . import files as files_mod
 from . import markdown as md_mod
 from .i18n import tr
@@ -478,6 +479,7 @@ class PreviewPanel(Gtk.Box):
         self._inflight = False
         self._token = None
         self._is_markdown = False
+        self._is_plain_text = False
         self._last_blocks: list[dict] | None = None
         self._target_line: int | None = None
         self._scroll_to_target = False
@@ -555,6 +557,7 @@ class PreviewPanel(Gtk.Box):
             self._stamp = None
             self._deleted = False
             self._token = None
+            self._is_plain_text = False
             self.set_visible(False)
             return
         self._open_internal(project.viewer_path, restore_scroll=project.viewer_scroll)
@@ -607,6 +610,7 @@ class PreviewPanel(Gtk.Box):
         self._token = None
         self._target_line = None
         self._scroll_to_target = False
+        self._is_plain_text = False
         self.set_visible(False)
         self.window.on_preview_closed()
 
@@ -617,10 +621,33 @@ class PreviewPanel(Gtk.Box):
         focus = self.window.get_focus()
         return focus is not None and (focus is self or focus.is_ancestor(self))
 
+    def editor_target(self) -> editor_mod.Target | None:
+        """Cible à ouvrir dans l'éditeur : ligne ciblée si visible, sinon première ligne visible
+        (texte brut) ; pour du Markdown rendu, la ligne ciblée seulement (comme `viewer_line` côté TUI)."""
+        if not self.get_visible() or not self._full_path:
+            return None
+        line = self._visible_line() if self._is_plain_text else self._target_line
+        return editor_mod.Target(file=self._full_path, line=line)
+
+    def _visible_line(self) -> int | None:
+        rect = self.view.get_visible_rect()
+        if self._target_line is not None and self._target_line >= 1:
+            ok, it = self.buffer.get_iter_at_line(self._target_line - 1)
+            if ok:
+                y, h = self.view.get_line_yrange(it)
+                if rect.height <= 0 or (y + h > rect.y and y < rect.y + rect.height):
+                    return self._target_line
+        res = self.view.get_line_at_y(rect.y)
+        it = res[0] if isinstance(res, tuple) else res
+        return it.get_line() + 1
+
     def _on_key_pressed(self, _controller, keyval, _keycode, state) -> bool:
         mods = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK)
         if mods:
             return False
+        if keyval == Gdk.KEY_e:
+            self.window.open_viewer_in_editor()
+            return True
         if keyval in (Gdk.KEY_Escape, Gdk.KEY_q):
             self.close_preview()
             return True
@@ -697,6 +724,7 @@ class PreviewPanel(Gtk.Box):
     def _render_data(self, data: files_mod.PreviewData, blocks: list[dict] | None) -> None:
         if data.kind == "text":
             self._is_markdown = data.is_markdown
+            self._is_plain_text = not data.is_markdown
             if data.is_markdown and blocks is not None:
                 self._last_blocks = blocks
                 self.view.set_monospace(False)
@@ -716,11 +744,13 @@ class PreviewPanel(Gtk.Box):
                             end_it.forward_char()
                         self.buffer.apply_tag_by_name("target-line", start_it, end_it)
         elif data.kind in ("too_large", "binary"):
+            self._is_plain_text = False
             self._last_blocks = None
             self.view.set_monospace(False)
             self.buffer.set_text(data.message)
             self.buffer.apply_tag_by_name("dim", self.buffer.get_start_iter(), self.buffer.get_end_iter())
         else:
+            self._is_plain_text = False
             self._last_blocks = None
             self.view.set_monospace(False)
             self.buffer.set_text(data.message)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 
 from . import gitrepo
@@ -314,6 +315,87 @@ def list_markdown_files(project_root: str, is_git_repo: bool) -> list[MdFile]:
     if len(results) > MAX_MD_RESULTS:
         results = results[:MAX_MD_RESULTS]
     return results
+
+
+def _list_project_files_git(project_root: str) -> list[str] | None:
+    try:
+        proc = gitrepo.run_git(
+            ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            project_root,
+            timeout=15,
+            check=False,
+        )
+    except gitrepo.GitError:
+        return None
+    if proc.returncode != 0:
+        return None
+    results: list[str] = []
+    for part in proc.stdout.split(b"\0"):
+        if not part:
+            continue
+        rel = part.decode("utf-8", "replace")
+        full = os.path.join(project_root, rel)
+        try:
+            lst = os.lstat(full)
+        except OSError:
+            continue
+        if stat.S_ISLNK(lst.st_mode):
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+        elif not stat.S_ISREG(lst.st_mode):
+            continue
+        results.append(rel)
+    return results
+
+
+def _list_project_files_walk(project_root: str) -> list[str]:
+    results: list[str] = []
+    visited = 0
+    stack: list[tuple[str, str, int]] = [(project_root, "", 0)]
+
+    while stack:
+        dir_path, rel_dir, depth = stack.pop()
+        try:
+            it = os.scandir(dir_path)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                visited += 1
+                if visited > MAX_WALK_ENTRIES:
+                    return results
+                try:
+                    if entry.is_symlink():
+                        continue
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                name = entry.name
+                rel = f"{rel_dir}/{name}" if rel_dir else name
+                if is_dir:
+                    if name in SKIP_DIRS or depth >= MAX_WALK_DEPTH:
+                        continue
+                    stack.append((entry.path, rel, depth + 1))
+                else:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            results.append(rel)
+                    except OSError:
+                        continue
+    return results
+
+
+def list_project_files(project_root: str, is_git_repo: bool) -> list[str]:
+    """Liste tous les fichiers du projet (chemins relatifs triés), via git si le dossier est un dépôt,
+    sinon par parcours borné."""
+    results = _list_project_files_git(project_root) if is_git_repo else None
+    if results is None:
+        results = _list_project_files_walk(project_root)
+    return sorted(set(results))
 
 
 _CONTROL_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")

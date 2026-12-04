@@ -1,0 +1,44 @@
+[
+  {
+    "path": "src/app.rs",
+    "line": 1,
+    "col": 15,
+    "text": "// Gestion du café et du thé",
+    "ranges": [[14, 18]]
+  },
+  {
+    "path": "src/app.rs",
+    "line": 2,
+    "col": 5,
+    "text": "let café = \"café\"; // encore café",
+    "ranges": [[4, 8], [12, 16], [29, 33]]
+  },
+  {
+    "path": "src/app.rs",
+    "line": 3,
+    "col": 199,
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxca",
+    "ranges": [[198, 200]]
+  },
+  {
+    "path": "src/app.rs",
+    "line": 4,
+    "col": 211,
+    "text": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "ranges": []
+  },
+  {
+    "path": "docs/note spéciale.md",
+    "line": 1,
+    "col": 10,
+    "text": "Résumé : café",
+    "ranges": [[9, 13]]
+  },
+  {
+    "path": "sub dir/log:2026.txt",
+    "line": 1,
+    "col": 6,
+    "text": "été: café et café ici",
+    "ranges": [[5, 9], [13, 17]]
+  }
+]

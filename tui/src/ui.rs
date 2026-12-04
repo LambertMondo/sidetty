@@ -16,6 +16,7 @@ use crate::app::{
     filter_branches, filter_entries, host_cursor_style, Action, Activity, App, Card, ContextEntry, Focus, GitTab, HitMap, Modal,
     PaletteKind, PaneModeKind, RailHit, Section, Tab, TextInput, TreeRowKind,
 };
+use crate::config::PathLinks;
 use crate::files::{self, PreviewData};
 use crate::git::{Group, RefKind};
 use crate::i18n;
@@ -23,6 +24,7 @@ use crate::layout::Dir;
 use crate::logo::{self, Tone};
 use crate::markdown;
 use crate::pane::PaneState;
+use crate::search;
 use crate::setup::{self, SetupAction, SetupState, Step};
 use crate::util;
 
@@ -31,6 +33,8 @@ const DIM: Color = Color::DarkGray;
 const LANE_COLORS: [Color; 7] = [Color::Blue, Color::Yellow, Color::Green, Color::Magenta, Color::Cyan, Color::Red, Color::LightBlue];
 
 const PALETTE_SIZE: (u16, u16) = (78, 24);
+const QUICK_OPEN_SIZE: (u16, u16) = (86, 26);
+const PROJECT_SEARCH_SIZE: (u16, u16) = (96, 28);
 const MESSAGE_SIZE: (u16, u16) = (76, 14);
 const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
 const RENAME_TAB_SIZE: (u16, u16) = (80, 6);
@@ -2353,8 +2357,179 @@ impl App {
                     }
                 }
             }
+            Modal::QuickOpen { project, filter, results, selected, loading } => {
+                let rect = centered(area, QUICK_OPEN_SIZE.0, QUICK_OPEN_SIZE.1);
+                self.hit.modal_rect = Some(rect);
+                f.render_widget(Clear, rect);
+                let b = block(i18n::tr("Ouvrir un fichier"), true)
+                    .title_bottom(Line::from(Span::styled(quick_open_footer(self.path_links()), dim())).right_aligned());
+                let inner = b.inner(rect);
+                f.render_widget(b, rect);
+                let [field, list_area] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
+                f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
+                let field_input = Rect::new(field.x + 2, field.y, field.width.saturating_sub(2), 1);
+                if filter.text.is_empty() {
+                    f.buffer_mut().set_string(field_input.x, field_input.y, quick_open_hint(), dim());
+                    f.set_cursor_position(Position::new(field_input.x, field_input.y));
+                } else {
+                    render_input(f, filter, field_input, true);
+                }
+                let height = list_area.height as usize;
+                let width = list_area.width as usize;
+                let mut lines = Vec::new();
+                if *loading {
+                    lines.push(Line::from(Span::styled(i18n::tr("Chargement…"), dim())));
+                } else if results.is_empty() {
+                    lines.push(Line::from(Span::styled(i18n::tr("Aucun fichier ne correspond"), dim())));
+                } else if let Some(proj) = self.projects.iter().find(|p| p.path == *project) {
+                    let files = proj.project_files.as_deref().unwrap_or(&[]);
+                    let selected = (*selected).min(results.len().saturating_sub(1));
+                    let offset = selected.saturating_sub(height.saturating_sub(1));
+                    for (i, &file_idx) in results.iter().enumerate().skip(offset).take(height) {
+                        let Some(rel_path) = files.get(file_idx) else { continue };
+                        let (dir, name) = match rel_path.rfind('/') {
+                            Some(pos) => (&rel_path[..pos], &rel_path[pos + 1..]),
+                            None => ("", rel_path.as_str()),
+                        };
+                        let mut left = vec![Span::styled(name.to_string(), Style::new().add_modifier(Modifier::BOLD))];
+                        if !dir.is_empty() {
+                            left.push(Span::raw("  "));
+                            left.push(Span::styled(dir.to_string(), dim()));
+                        }
+                        let mut right = Vec::new();
+                        if let Some((code, group)) = proj.file_status.get(rel_path) {
+                            right.push(Span::styled(
+                                code.to_string(),
+                                change_code_style(*group, *code).add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                        lines.push(list_line(left, right, width, i == selected));
+                        self.hit.palette_items.push((i, Rect::new(list_area.x, list_area.y + (i - offset) as u16, list_area.width, 1)));
+                    }
+                }
+                f.render_widget(Paragraph::new(lines), list_area);
+            }
+            Modal::ProjectSearch {
+                engine,
+                input,
+                regex,
+                matches,
+                matched_query,
+                matched_regex,
+                truncated,
+                timed_out,
+                error,
+                selected,
+                searching,
+                ..
+            } => {
+                let rect = centered(area, PROJECT_SEARCH_SIZE.0, PROJECT_SEARCH_SIZE.1);
+                self.hit.modal_rect = Some(rect);
+                f.render_widget(Clear, rect);
+                let mode = if *regex { i18n::tr("Expression régulière") } else { i18n::tr("Texte") };
+                let title = format!("{} — {mode}", i18n::tr("Rechercher"));
+                let b = block(&title, true)
+                    .title_bottom(Line::from(Span::styled(project_search_footer(self.path_links()), dim())).right_aligned());
+                let inner = b.inner(rect);
+                f.render_widget(b, rect);
+                if engine.is_none() {
+                    let msg = i18n::tr("Installe ripgrep (rg) pour chercher hors d'un dépôt Git");
+                    f.render_widget(Paragraph::new(Span::styled(msg, Style::new().fg(Color::Yellow))).wrap(Wrap { trim: true }), inner);
+                    return;
+                }
+                let [field, info_area, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+                f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
+                let field_input = Rect::new(field.x + 2, field.y, field.width.saturating_sub(2), 1);
+                if input.text.is_empty() {
+                    f.buffer_mut().set_string(field_input.x, field_input.y, project_search_hint(), dim());
+                    f.set_cursor_position(Position::new(field_input.x, field_input.y));
+                } else {
+                    render_input(f, input, field_input, true);
+                }
+
+                let info_w = info_area.width as usize;
+                let info_line = if let Some(err) = error {
+                    let first = err.lines().find(|l| !l.trim().is_empty()).unwrap_or(err.as_str()).trim();
+                    Line::from(Span::styled(fit(first, info_w), Style::new().fg(Color::Red)))
+                } else if *searching {
+                    Line::from(Span::styled(i18n::tr("Chargement…"), dim()))
+                } else if *timed_out {
+                    let msg = i18n::trf("{label} : délai dépassé ({secs} s).", &[("label", i18n::tr("Rechercher")), ("secs", "10")]);
+                    Line::from(Span::styled(fit(&msg, info_w), Style::new().fg(Color::Yellow)))
+                } else if input.text.chars().count() >= 2 {
+                    if matches.is_empty() {
+                        Line::from(Span::styled(i18n::tr("Aucun résultat"), dim()))
+                    } else {
+                        let count = i18n::tr_n("{n} résultat", "{n} résultats", matches.len() as u64, &[]);
+                        if *truncated {
+                            let trunc = i18n::trf("Résultats tronqués à {n}", &[("n", &matches.len().to_string())]);
+                            Line::from(vec![
+                                Span::styled(count, dim()),
+                                Span::styled(" · ", dim()),
+                                Span::styled(trunc, Style::new().fg(Color::Yellow)),
+                            ])
+                        } else {
+                            Line::from(Span::styled(count, dim()))
+                        }
+                    }
+                } else {
+                    Line::from("")
+                };
+                f.render_widget(Paragraph::new(info_line), info_area);
+
+                let height = list_area.height as usize;
+                let width = list_area.width as usize;
+                let selected = (*selected).min(matches.len().saturating_sub(1));
+                let offset = selected.saturating_sub(height.saturating_sub(1));
+                let mut lines = Vec::new();
+                for (i, m) in matches.iter().enumerate().skip(offset).take(height) {
+                    let show_path = i == offset || i == 0 || matches[i - 1].path != m.path;
+                    let mut left = if show_path {
+                        vec![
+                            Span::styled(m.path.clone(), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                            Span::styled(format!(":{}", m.line), dim()),
+                            Span::raw("  "),
+                        ]
+                    } else {
+                        vec![Span::styled(format!("  :{}", m.line), dim()), Span::raw("  ")]
+                    };
+                    let (snippet, ranges) = search::display_snippet(m, matched_query, *matched_regex);
+                    left.extend(highlighted_spans(&snippet, &ranges));
+                    lines.push(list_line(left, vec![], width, i == selected));
+                    self.hit.palette_items.push((i, Rect::new(list_area.x, list_area.y + (i - offset) as u16, list_area.width, 1)));
+                }
+                f.render_widget(Paragraph::new(lines), list_area);
+            }
         }
     }
+}
+
+fn highlighted_spans(text: &str, ranges: &[(usize, usize)]) -> Vec<Span<'static>> {
+    if ranges.is_empty() {
+        return vec![Span::raw(text.to_string())];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let mut spans = Vec::new();
+    let mut cur = 0usize;
+    let hi = Style::new().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD);
+    for &(s, e) in ranges {
+        let s = s.min(len);
+        let e = e.min(len);
+        if s >= e || e <= cur {
+            continue;
+        }
+        let s = s.max(cur);
+        if s > cur {
+            spans.push(Span::raw(chars[cur..s].iter().collect::<String>()));
+        }
+        spans.push(Span::styled(chars[s..e].iter().collect::<String>(), hi));
+        cur = e;
+    }
+    if cur < len {
+        spans.push(Span::raw(chars[cur..].iter().collect::<String>()));
+    }
+    spans
 }
 
 /// Estime le nombre de lignes nécessaires après retour à la ligne par mots.
@@ -3039,6 +3214,30 @@ fn palette_hint(kind: PaletteKind) -> &'static str {
     }
 }
 
+fn quick_open_hint() -> &'static str {
+    i18n::tr("nom ou chemin du fichier (:ligne)…")
+}
+
+fn quick_open_footer(path_links: PathLinks) -> String {
+    let text = match path_links {
+        PathLinks::Preview => i18n::tr("Entrée aperçu · Alt+Entrée éditeur · Échap fermer"),
+        PathLinks::Editor => i18n::tr("Entrée éditeur · Alt+Entrée aperçu · Échap fermer"),
+    };
+    format!(" {text} ")
+}
+
+fn project_search_hint() -> &'static str {
+    i18n::tr("au moins 2 caractères…")
+}
+
+fn project_search_footer(path_links: PathLinks) -> String {
+    let text = match path_links {
+        PathLinks::Preview => i18n::tr("Entrée aperçu · Alt+Entrée éditeur · Ctrl+R regex · Échap fermer"),
+        PathLinks::Editor => i18n::tr("Entrée éditeur · Alt+Entrée aperçu · Ctrl+R regex · Échap fermer"),
+    };
+    format!(" {text} ")
+}
+
 fn instructions_footer() -> &'static str {
     i18n::tr("c : copier · ↑↓ choisir · Entrée : ajouter · Échap : fermer")
 }
@@ -3107,7 +3306,7 @@ fn help_lines() -> Vec<Line<'static>> {
         key(i18n::tr("Alt+Maj+O"), i18n::tr("ajouter un projet (dossier)")),
         key(i18n::tr("Alt+Maj+A"), i18n::tr("carré des agents (ou historique)")),
         key(i18n::tr("Alt+Maj+G · Alt+Maj+C"), i18n::tr("panneau git · message de commit")),
-        key(i18n::tr("Alt+Maj+F"), i18n::tr("fichiers du projet (arborescence)")),
+        key(i18n::tr("Alt+Maj+F · L · M"), i18n::tr("fichiers du projet · ouvrir un fichier · rechercher")),
         key(i18n::tr("Alt+Maj+B · Alt+Maj+R"), i18n::tr("barre latérale · actualiser git")),
         key(i18n::tr("Alt+Maj+H · Alt+Maj+Q"), i18n::tr("cette aide · quitter")),
         key(i18n::tr("Alt+Maj+U"), i18n::tr("étiqueter les liens, chemins et commits")),
@@ -3122,7 +3321,7 @@ fn help_lines() -> Vec<Line<'static>> {
         key("Tab · ↑ ↓", i18n::tr("section suivante · se déplacer")),
         key("-", i18n::tr("replier ou déplier la carte")),
         key("t · T · ← →", i18n::tr("onglets Modifs/Fichiers/Markdown · replier/déplier")),
-        key(i18n::tr("Entrée"), i18n::tr("ouvrir le projet / le diff du fichier / le commit")),
+        key(i18n::tr("Entrée"), i18n::tr("ouvrir le projet / le diff / le commit (e : dans l'éditeur)")),
         key(i18n::tr("espace (ou s) · u"), i18n::tr("indexer ou retirer de l'index · retirer")),
         key("x · X", i18n::tr("annuler les modifications du fichier · de tous")),
         key("a · A", i18n::tr("tout indexer · tout retirer de l'index")),
@@ -3257,6 +3456,16 @@ mod tests {
                 assert!(palette_footer().width() <= pal_inner_w, "{lang:?} pied de palette trop large");
                 for kind in [PaletteKind::Commands, PaletteKind::Themes, PaletteKind::AgentHistory] {
                     assert!(palette_hint(kind).width() <= pal_inner_w - 2, "{lang:?} indice palette trop large");
+                }
+                let qo_inner_w = (QUICK_OPEN_SIZE.0 - 2) as usize;
+                assert!(quick_open_hint().width() <= qo_inner_w - 2, "{lang:?} indice ouverture rapide trop large");
+                for pl in [PathLinks::Preview, PathLinks::Editor] {
+                    assert!(quick_open_footer(pl).width() <= qo_inner_w, "{lang:?} pied ouverture rapide trop large");
+                }
+                let ps_inner_w = (PROJECT_SEARCH_SIZE.0 - 2) as usize;
+                assert!(project_search_hint().width() <= ps_inner_w - 2, "{lang:?} indice recherche trop large");
+                for pl in [PathLinks::Preview, PathLinks::Editor] {
+                    assert!(project_search_footer(pl).width() <= ps_inner_w, "{lang:?} pied recherche trop large");
                 }
                 let instr_inner_w = (INSTRUCTIONS_SIZE.0 - 2) as usize;
                 assert!(instructions_footer().width() + 2 <= instr_inner_w, "{lang:?} pied instructions trop large");

@@ -113,6 +113,7 @@ class Terminal(Vte.Terminal):
             ("paste", lambda *_: self.paste_clipboard()),
             ("select-all", lambda *_: self.select_all()),
             ("open-link", lambda *_: self._open_link(self._menu_link)),
+            ("open-in-editor", lambda *_: self._open_link(self._menu_link, in_editor=True)),
             ("copy-link", self._copy_link),
         ):
             action = Gio.SimpleAction.new(name, None)
@@ -309,12 +310,12 @@ class Terminal(Vte.Terminal):
             return
         gesture.set_state(Gtk.EventSequenceState.DENIED)
 
-    def _open_link(self, link):
+    def _open_link(self, link, in_editor=None):
         if link is None:
             return
         root = self.get_root()
         if root is not None and hasattr(root, "open_link"):
-            root.open_link(link, cwd=self.current_dir())
+            root.open_link(link, cwd=self.current_dir(), in_editor=in_editor)
         elif link.kind == "url":
             self._open_uri(link.text)
 
@@ -344,6 +345,8 @@ class Terminal(Vte.Terminal):
         if self._menu_link:
             link = Gio.Menu()
             link.append(tr("Ouvrir le lien"), "term.open-link")
+            if self._menu_link.kind == "path":
+                link.append(tr("Ouvrir dans l'éditeur"), "term.open-in-editor")
             link.append(tr("Copier le lien"), "term.copy-link")
             menu.append_section(None, link)
         layout = Gio.Menu()
@@ -780,7 +783,7 @@ class TerminalTab(Gtk.Box):
         "layout-changed": (GObject.SignalFlags.RUN_FIRST, None, ()),
     }
 
-    def __init__(self, factory, cwd=None, custom_name=None, root_spec=None, project_dir=None):
+    def __init__(self, factory, cwd=None, custom_name=None, root_spec=None, project_dir=None, initial_input=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
         self.factory = factory  # callable(cwd, initial_input=None) -> Terminal
         self.active = None
@@ -812,7 +815,7 @@ class TerminalTab(Gtk.Box):
             else:
                 self.append(Pane(self._new_terminal(base_dir)))
         else:
-            self.append(Pane(self._new_terminal(cwd)))
+            self.append(Pane(self._new_terminal(cwd, initial_input=initial_input)))
 
     @classmethod
     def from_session(cls, factory, tab_data, project_dir):
@@ -1011,14 +1014,14 @@ class TerminalTab(Gtk.Box):
             self.emit("layout-changed")
         return False
 
-    def split(self, orientation, terminal=None):
+    def split(self, orientation, terminal=None, cwd=None, initial_input=None):
         if self.zoomed:
             self.unzoom()
         terminal = terminal or self.active
         if terminal is None:
             return None
         pane = self._pane_of(terminal)
-        new_terminal = self._new_terminal(terminal.current_dir())
+        new_terminal = self._new_terminal(cwd or terminal.current_dir(), initial_input=initial_input)
         new_pane = Pane(new_terminal)
         paned = self._make_paned(orientation)
         # Sans cela, GTK rend le focus à l'ancien terminal quand il est réinséré.
