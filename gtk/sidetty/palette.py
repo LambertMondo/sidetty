@@ -100,7 +100,13 @@ class CommandPalette(Adw.Dialog):
         target = rows[max(0, min(len(rows) - 1, index + step))]
         self.list.select_row(target)
         target.grab_focus()
-        self.search.grab_focus_without_selecting()
+        # Gtk.SearchEntry n'a pas grab_focus_without_selecting en GTK 4 : on passe par son
+        # champ de texte interne, pour garder le focus (et la saisie) sans tout sélectionner.
+        text = self.search.get_delegate()
+        if text is not None:
+            text.grab_focus_without_selecting()
+        else:
+            self.search.grab_focus()
 
     def _on_key(self, _controller, keyval, _keycode, _state):
         if keyval in (Gdk.KEY_Down, Gdk.KEY_KP_Down):

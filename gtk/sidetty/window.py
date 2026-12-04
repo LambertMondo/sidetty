@@ -906,8 +906,6 @@ class SidettyWindow(Adw.ApplicationWindow):
             gesture.set_state(Gtk.EventSequenceState.CLAIMED)
             self._exit_pane_mode()
 
-    def open_preview(self, rel_path):
-        self.preview_panel.open_file(rel_path)
     def open_preview(self, rel_path, line=None):
         self.preview_panel.open_file(rel_path, line=line)
 
