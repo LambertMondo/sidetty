@@ -189,3 +189,64 @@ def first_hunk_line(diff: str) -> int | None:
             return None
     return None
 
+
+_KNOWN_DISTROS = frozenset(("ubuntu", "debian", "fedora", "arch"))
+
+
+def _unquote_os_release_value(raw: str) -> str:
+    trimmed = raw.strip()
+    if len(trimmed) >= 2 and (
+        (trimmed[0] == '"' and trimmed[-1] == '"')
+        or (trimmed[0] == "'" and trimmed[-1] == "'")
+    ):
+        return trimmed[1:-1]
+    return trimmed
+
+
+def distro_from_os_release(text: str) -> str | None:
+    """Détecte la distribution Linux depuis `/etc/os-release` (`ID` puis `ID_LIKE`)."""
+    distro_id: str | None = None
+    id_like: str | None = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        parsed = _unquote_os_release_value(val).lower()
+        if key == "ID":
+            distro_id = parsed
+        elif key == "ID_LIKE":
+            id_like = parsed
+
+    if distro_id and distro_id in _KNOWN_DISTROS:
+        return distro_id
+    if id_like:
+        for word in id_like.split():
+            if word in _KNOWN_DISTROS:
+                return word
+    return distro_id or None
+
+
+def distro_from_system() -> str | None:
+    """Lit `/etc/os-release` et renvoie la distribution détectée (`None` si illisible)."""
+    try:
+        with open("/etc/os-release", encoding="utf-8") as handle:
+            return distro_from_os_release(handle.read())
+    except OSError:
+        return None
+
+
+def helix_install_hint(distro: str | None) -> str | None:
+    """Commande d'installation de Helix adaptée à la distribution (`None` si inconnue)."""
+    if distro is None:
+        return None
+    key = distro.strip().lower()
+    if key in ("ubuntu", "debian"):
+        return "sudo apt install hx"
+    if key == "fedora":
+        return "sudo dnf install helix"
+    if key == "arch":
+        return "sudo pacman -S helix"
+    return None

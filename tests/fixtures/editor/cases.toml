@@ -291,3 +291,90 @@ line = 7
 [[hunk]]
 name = "binaire"
 diff = "Binary files a/i.png and b/i.png differ\n"
+
+# --- Détection de la distribution (/etc/os-release) -------------------------
+# `expected` absent = aucune distribution détectée.
+
+[[distro]]
+name = "ubuntu"
+text = "NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n"
+expected = "ubuntu"
+
+[[distro]]
+name = "debian"
+text = "PRETTY_NAME=\"Debian GNU/Linux 13\"\nID=debian\n"
+expected = "debian"
+
+[[distro]]
+name = "dérivée ubuntu via ID_LIKE"
+text = "ID=pop\nID_LIKE=\"ubuntu debian\"\n"
+expected = "ubuntu"
+
+[[distro]]
+name = "dérivée debian via ID_LIKE"
+text = "ID=linuxmint\nID_LIKE=debian\n"
+expected = "debian"
+
+[[distro]]
+name = "fedora"
+text = "NAME=\"Fedora Linux\"\nID=\"fedora\"\n"
+expected = "fedora"
+
+[[distro]]
+name = "dérivée fedora via ID_LIKE"
+text = "ID=nobara\nID_LIKE=\"rhel fedora\"\n"
+expected = "fedora"
+
+[[distro]]
+name = "arch"
+text = "NAME='Arch Linux'\nID='arch'\n"
+expected = "arch"
+
+[[distro]]
+name = "dérivée arch via ID_LIKE"
+text = "ID=endeavouros\nID_LIKE=\"arch\"\n"
+expected = "arch"
+
+[[distro]]
+name = "commentaires et majuscules"
+text = "# ID=fedora\n\nID=\"Ubuntu\"\n"
+expected = "ubuntu"
+
+[[distro]]
+name = "autre distribution"
+text = "ID=nixos\n"
+expected = "nixos"
+
+[[distro]]
+name = "vide"
+text = "# aucun identifiant\n"
+
+# --- Commande d'installation de Helix ---------------------------------------
+# `command` absent = lien de documentation générique.
+
+[[install]]
+name = "ubuntu"
+distro = "ubuntu"
+command = "sudo apt install hx"
+
+[[install]]
+name = "debian"
+distro = "debian"
+command = "sudo apt install hx"
+
+[[install]]
+name = "fedora"
+distro = "fedora"
+command = "sudo dnf install helix"
+
+[[install]]
+name = "arch"
+distro = "arch"
+command = "sudo pacman -S helix"
+
+[[install]]
+name = "autre distribution"
+distro = "nixos"
+
+[[install]]
+name = "absente"

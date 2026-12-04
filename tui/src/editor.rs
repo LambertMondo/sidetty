@@ -166,6 +166,74 @@ pub fn first_hunk_line(diff: &str) -> Option<usize> {
     Some(start.max(1))
 }
 
+fn unquote_os_release_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_known_distro(id: &str) -> bool {
+    matches!(id, "ubuntu" | "debian" | "fedora" | "arch")
+}
+
+/// Détecte la distribution Linux depuis le texte de `/etc/os-release` (`ID` puis `ID_LIKE`).
+/// Renvoie une famille connue (`ubuntu`, `debian`, `fedora`, `arch`) si reconnue, sinon `ID`.
+pub fn distro_from_os_release(text: &str) -> Option<String> {
+    let mut id: Option<String> = None;
+    let mut id_like: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        let val = unquote_os_release_value(val).to_ascii_lowercase();
+        match key {
+            "ID" => id = Some(val),
+            "ID_LIKE" => id_like = Some(val),
+            _ => {}
+        }
+    }
+
+    if let Some(ref d) = id {
+        if is_known_distro(d) {
+            return Some(d.clone());
+        }
+    }
+    if let Some(ref likes) = id_like {
+        for word in likes.split_whitespace() {
+            if is_known_distro(word) {
+                return Some(word.to_string());
+            }
+        }
+    }
+    id.filter(|s| !s.is_empty())
+}
+
+/// Lit `/etc/os-release` et renvoie la distribution détectée (`None` si illisible).
+pub fn distro_from_system() -> Option<String> {
+    let text = std::fs::read_to_string("/etc/os-release").ok()?;
+    distro_from_os_release(&text)
+}
+
+/// Commande d'installation de Helix adaptée à la distribution (`None` si inconnue).
+pub fn helix_install_hint(distro: Option<&str>) -> Option<&'static str> {
+    match distro.map(|d| d.trim().to_ascii_lowercase()).as_deref() {
+        Some("ubuntu" | "debian") => Some("sudo apt install hx"),
+        Some("fedora") => Some("sudo dnf install helix"),
+        Some("arch") => Some("sudo pacman -S helix"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +309,25 @@ mod tests {
             let name = case["name"].as_str().unwrap();
             let expected = case.get("line").and_then(|v| v.as_integer()).map(|n| n as usize);
             assert_eq!(first_hunk_line(case["diff"].as_str().unwrap()), expected, "cas {name}");
+        }
+    }
+
+    #[test]
+    fn shared_fixtures_distro() {
+        for case in cases("distro") {
+            let name = case["name"].as_str().unwrap();
+            let expected = case.get("expected").and_then(|v| v.as_str()).map(String::from);
+            assert_eq!(distro_from_os_release(case["text"].as_str().unwrap()), expected, "cas {name}");
+        }
+    }
+
+    #[test]
+    fn shared_fixtures_install() {
+        for case in cases("install") {
+            let name = case["name"].as_str().unwrap();
+            let distro = case.get("distro").and_then(|v| v.as_str());
+            let expected = case.get("command").and_then(|v| v.as_str());
+            assert_eq!(helix_install_hint(distro), expected, "cas {name}");
         }
     }
 

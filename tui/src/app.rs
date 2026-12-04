@@ -2133,6 +2133,9 @@ impl App {
         let original_lang = i18n::current();
         let current_theme_id = self.theme.as_ref().map(|t| t.id.clone());
         let items = setup::collect_instruction_items(&util::home_dir());
+        let editor_choices = setup::collect_editor_choices(&editor::in_path);
+        let auto_editor = setup::detect_auto_editor_from_env();
+        let distro = editor::distro_from_system();
         let state = SetupState::new(
             first_run,
             self.settings.language.as_deref(),
@@ -2142,6 +2145,10 @@ impl App {
             self.settings.agents,
             themes::all(),
             items,
+            self.settings.editor.as_deref(),
+            editor_choices,
+            auto_editor,
+            distro,
         );
         i18n::init(state.preview_lang());
         self.modal = Modal::Setup(Box::new(state));
@@ -2183,15 +2190,21 @@ impl App {
     fn apply_setup_outcome(&mut self, outcome: SetupOutcome) {
         let config_path = util::config_dir().join("config.toml");
         let agents_toml = if outcome.agents_enabled { "true" } else { "false" };
+        let editor_toml = outcome.editor_toml();
         let mut errors: Vec<String> = Vec::new();
-        if let Err(e) = crate::config::set_config_values(
-            &config_path,
-            &[("language", outcome.language_toml), ("agents", agents_toml)],
-        ) {
+        let mut values = vec![("language", Some(outcome.language_toml)), ("agents", Some(agents_toml))];
+        // « Garder la valeur actuelle » : la clé `editor` n'est ni réécrite ni retirée.
+        if !outcome.editor_keep {
+            values.push(("editor", editor_toml.as_deref()));
+        }
+        if let Err(e) = crate::config::set_config_values(&config_path, &values) {
             errors.push(e);
         }
 
         self.settings.language = outcome.language_setting;
+        if !outcome.editor_keep {
+            self.settings.editor = outcome.editor.map(|cmd| vec![cmd]);
+        }
         i18n::init(outcome.effective_lang);
         self.apply_agents_enabled(outcome.agents_enabled);
         self.theme = outcome.theme_id.as_deref().and_then(themes::find);
@@ -6872,6 +6885,10 @@ pub(crate) mod tests {
             true,
             themes::all(),
             items,
+            None,
+            setup::collect_editor_choices(&|p| p == "nvim"),
+            Some("nvim".into()),
+            Some("ubuntu".into()),
         )));
 
         let press = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
@@ -6907,6 +6924,19 @@ pub(crate) mod tests {
         });
         if let Modal::Setup(ref s) = app.modal {
             assert_eq!(s.step, setup::Step::Agents);
+        }
+
+        // Étape 4 (Éditeur) : sélection au clavier puis passage à Prêt et retour.
+        app.handle_key(press(KeyCode::Enter)); // → Editor
+        app.handle_key(press(KeyCode::Down)); // Helix (absent)
+        if let Modal::Setup(ref s) = app.modal {
+            assert_eq!(s.step, setup::Step::Editor);
+            assert_eq!(s.editor_idx, 1);
+            assert!(s.helix_install_needed());
+        }
+        app.handle_key(press(KeyCode::Enter)); // → Ready
+        if let Modal::Setup(ref s) = app.modal {
+            assert_eq!(s.step, setup::Step::Ready);
         }
 
         // Quitter avec Alt+Maj+Q pendant l'assistant : annule les aperçus sans marquer setup_done.

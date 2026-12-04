@@ -71,6 +71,20 @@ class EditorFixturesTest(unittest.TestCase):
             with self.subTest(case=case["name"]):
                 self.assertEqual(editor.first_hunk_line(case["diff"]), case.get("line"))
 
+    def test_shared_fixtures_distro(self):
+        cases = _load_cases("distro")
+        self.assertGreaterEqual(len(cases), 8)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(editor.distro_from_os_release(case["text"]), case.get("expected"))
+
+    def test_shared_fixtures_install(self):
+        cases = _load_cases("install")
+        self.assertGreaterEqual(len(cases), 5)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                self.assertEqual(editor.helix_install_hint(case.get("distro")), case.get("command"))
+
     def test_in_path_finds_sh_and_rejects_missing(self):
         self.assertTrue(editor.in_path("sh"))
         self.assertFalse(editor.in_path("sidetty-programme-introuvable"))

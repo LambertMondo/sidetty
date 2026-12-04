@@ -1,0 +1,9 @@
+# Commentaire conservé
+scrollback = 10000
+language = "en"
+
+agents = true
+[[commands]]
+name = "Docker"
+run = "lazydocker"
+editor = "ne-pas-toucher"

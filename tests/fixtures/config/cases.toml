@@ -59,3 +59,16 @@ name = "10-commands-tables-preserved"
 input = "10-commands-tables-preserved.input.toml"
 expected = "10-commands-tables-preserved.expected.toml"
 values = [["language", '"en"'], ["agents", "false"]]
+
+[[case]]
+name = "11-remove-key-preserve-commands"
+input = "11-remove-key-preserve-commands.input.toml"
+expected = "11-remove-key-preserve-commands.expected.toml"
+values = [["language", '"en"'], ["agents", "true"]]
+remove = ["editor"]
+
+[[case]]
+name = "12-remove-multiline-and-missing"
+input = "12-remove-multiline-and-missing.input.toml"
+expected = "12-remove-multiline-and-missing.expected.toml"
+remove = ["editor", "absent_key"]

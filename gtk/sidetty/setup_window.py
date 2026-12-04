@@ -1,10 +1,10 @@
-"""Fenêtre GTK de l'assistant de premier lancement (4 étapes, aperçus en direct)."""
+"""Fenêtre GTK de l'assistant de premier lancement (5 étapes, aperçus en direct)."""
 
 import math
 
 from gi.repository import Adw, Gdk, GLib, Gtk, Pango, PangoCairo
 
-from . import first_run, i18n, themes as theme_store
+from . import editor, first_run, i18n, themes as theme_store
 from .config import CONFIG_DIR
 from .i18n import tr
 from .logo import LogoArea
@@ -113,6 +113,7 @@ class SetupWindow(Adw.Window):
             current_agents=app.settings.get("agents", True),
             themes_dict=theme_store.load(),
             instruction_items=items,
+            current_editor=app.settings.get("editor"),
         )
 
         # Premier lancement : anglais par défaut ; relance : langue courante.
@@ -161,7 +162,7 @@ class SetupWindow(Adw.Window):
         self.logo_revealer.set_child(LogoArea(size=52))
         root.append(self.logo_revealer)
 
-        # Progression : « ● ● ○ ○ » et « Étape X sur 4 ».
+        # Progression : « ● ● ○ ○ ○ » et « Étape X sur 5 ».
         progress_row = Gtk.Box(spacing=10, halign=Gtk.Align.CENTER)
         self.dots_label = Gtk.Label()
         self.dots_label.add_css_class("setup-dots")
@@ -172,7 +173,7 @@ class SetupWindow(Adw.Window):
         progress_row.append(self.step_label)
         root.append(progress_row)
 
-        # Pile des 4 étapes avec transition glissée.
+        # Pile des 5 étapes avec transition glissée.
         self.stack = Gtk.Stack(
             transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
             transition_duration=200,
@@ -182,6 +183,7 @@ class SetupWindow(Adw.Window):
         self.stack.add_named(self._build_language_page(), "language")
         self.stack.add_named(self._build_theme_page(), "theme")
         self.stack.add_named(self._build_agents_page(), "agents")
+        self.stack.add_named(self._build_editor_page(), "editor")
         self.stack.add_named(self._build_ready_page(), "ready")
         root.append(self.stack)
 
@@ -340,6 +342,51 @@ class SetupWindow(Adw.Window):
         box.append(self.instructions_box)
         return box
 
+    def _build_editor_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.editor_title = Gtk.Label(xalign=0)
+        self.editor_title.add_css_class("title-2")
+        self.editor_desc = Gtk.Label(xalign=0, wrap=True)
+        self.editor_desc.add_css_class("dim-label")
+        box.append(self.editor_title)
+        box.append(self.editor_desc)
+
+        listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        listbox.add_css_class("boxed-list")
+        self._editor_rows = []
+        group_root = None
+        for idx, choice in enumerate(self.setup.editor_choices):
+            radio = Gtk.CheckButton()
+            if group_root is None:
+                group_root = radio
+            else:
+                radio.set_group(group_root)
+            row = Adw.ActionRow(activatable_widget=radio)
+            row.add_prefix(radio)
+            radio.set_active(self.setup.editor_idx == idx)
+            radio.connect("toggled", self._on_editor_toggled, idx)
+            listbox.append(row)
+            self._editor_rows.append((row, radio, choice))
+
+        scroller = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vexpand=True,
+            min_content_height=160,
+        )
+        scroller.set_child(listbox)
+        box.append(scroller)
+
+        self.editor_install_label = Gtk.Label(
+            xalign=0,
+            wrap=True,
+            selectable=True,
+            margin_top=4,
+            visible=self.setup.helix_install_needed(),
+        )
+        self.editor_install_label.add_css_class("dim-label")
+        box.append(self.editor_install_label)
+        return box
+
     def _build_ready_page(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.ready_title = Gtk.Label(xalign=0)
@@ -442,7 +489,41 @@ class SetupWindow(Adw.Window):
             label = f"{item.label} {tr('(déjà ajouté)')}" if item.already_added else item.label
             row.set_title(label)
 
-        # Étape 4 : Prêt.
+        # Étape 4 : Éditeur.
+        self.editor_title.set_label(tr("Éditeur"))
+        self.editor_desc.set_label(
+            tr("Pour ouvrir un fichier (chemin cliqué, aperçu, panneau Git, recherche) dans un éditeur qui tourne dans un terminal de sidetty.")
+        )
+        for row, _radio, choice in self._editor_rows:
+            if choice.kind == "auto":
+                row.set_title(tr("Automatique"))
+                sub = (
+                    tr("actuellement : {cmd}", cmd=self.setup.auto_editor)
+                    if self.setup.auto_editor
+                    else tr("aucun éditeur trouvé")
+                )
+                row.set_subtitle(sub)
+            elif choice.kind == "current":
+                row.set_title(tr("Garder la valeur actuelle"))
+                row.set_subtitle(choice.command or "")
+            elif choice.kind == "helix":
+                row.set_title(tr("Helix (recommandé)"))
+                status = tr("installé") if choice.installed else tr("non installé")
+                row.set_subtitle(f"{choice.command} · {status}")
+            else:
+                row.set_title(choice.label or "")
+                status = tr("installé") if choice.installed else tr("non installé")
+                row.set_subtitle(f"{choice.command} · {status}")
+        hint = editor.helix_install_hint(self.setup.distro)
+        install_text = (
+            tr("Installer Helix : {cmd}", cmd=hint)
+            if hint is not None
+            else tr("Voir https://docs.helix-editor.com/install.html")
+        )
+        self.editor_install_label.set_label(install_text)
+        self.editor_install_label.set_visible(self.setup.helix_install_needed())
+
+        # Étape 5 : Prêt.
         self.ready_title.set_label(tr("Tout est prêt"))
         self.ready_intro.set_label(tr("Les raccourcis essentiels pour démarrer :"))
         for key_lbl, key_id, desc_lbl, desc_id in self._shortcut_labels:
@@ -462,6 +543,7 @@ class SetupWindow(Adw.Window):
             first_run.Step.LANGUAGE: "language",
             first_run.Step.THEME: "theme",
             first_run.Step.AGENTS: "agents",
+            first_run.Step.EDITOR: "editor",
             first_run.Step.READY: "ready",
         }
         self.stack.set_visible_child_name(page_names[self.setup.step])
@@ -493,6 +575,12 @@ class SetupWindow(Adw.Window):
     def _on_instruction_toggled(self, check, idx):
         self.setup.toggle_instruction(idx, check.get_active())
 
+    def _on_editor_toggled(self, radio, idx):
+        if self._syncing or not radio.get_active():
+            return
+        self.setup.select_editor(idx)
+        self.editor_install_label.set_visible(self.setup.helix_install_needed())
+
     def _on_key_pressed(self, _ctl, keyval, _keycode, _state):
         if keyval == Gdk.KEY_Escape:
             self._skip()
@@ -522,6 +610,8 @@ class SetupWindow(Adw.Window):
         lang_changed = outcome.effective_lang != self.setup.original_lang
         self.app.settings["language"] = outcome.language_setting
         self.app.settings["agents"] = outcome.agents_enabled
+        if not outcome.editor_keep:
+            self.app.settings["editor"] = [outcome.editor] if outcome.editor else None
         # Relancé depuis la palette, la fenêtre principale garde ses libellés : la session reste
         # dans sa langue (pas d'interface à moitié traduite) et la nouvelle langue vaudra au
         # prochain lancement.

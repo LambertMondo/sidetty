@@ -36,52 +36,68 @@ def _resolve_symlink(path: Path) -> Path:
         raise OSError("trop de niveaux de liens symboliques")
 
 
-def _advance_multiline_quote(line: str, state: str | None) -> str | None:
-    """Met à jour l'état d'une chaîne TOML multiligne (\"\"\" ou ''') sur une ligne."""
+def _advance_toml_state(text: str, state: str | None, bracket_depth: int) -> tuple[str | None, int]:
+    """Met à jour l'état d'une chaîne multiligne (\"\"\" ou ''') et la profondeur `[…]`."""
     i = 0
-    n = len(line)
+    n = len(text)
     while i < n:
         if state is not None:
-            if state == '"' and line[i] == "\\":
+            if state == '"' and text[i] == "\\":
                 i += 2
                 continue
-            if i + 2 < n and line[i : i + 3] == state * 3:
+            if i + 2 < n and text[i : i + 3] == state * 3:
                 state = None
                 i += 3
                 continue
             i += 1
             continue
-        ch = line[i]
+        ch = text[i]
         if ch == "#":
             break
         if ch == '"':
-            if i + 2 < n and line[i : i + 3] == '"""':
+            if i + 2 < n and text[i : i + 3] == '"""':
                 state = '"'
                 i += 3
             else:
                 i += 1
                 while i < n:
-                    if line[i] == "\\":
+                    if text[i] == "\\":
                         i += 2
-                    elif line[i] == '"':
+                    elif text[i] == '"':
                         i += 1
                         break
                     else:
                         i += 1
         elif ch == "'":
-            if i + 2 < n and line[i : i + 3] == "'''":
+            if i + 2 < n and text[i : i + 3] == "'''":
                 state = "'"
                 i += 3
             else:
                 i += 1
                 while i < n:
-                    if line[i] == "'":
+                    if text[i] == "'":
                         i += 1
                         break
                     i += 1
+        elif ch == "[":
+            bracket_depth += 1
+            i += 1
+        elif ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            i += 1
         else:
             i += 1
-    return state
+    return state, bracket_depth
+
+
+def _key_value_end_line(lines: list[str], start_idx: int, after_eq: str, limit: int) -> int:
+    """Indice de la dernière ligne appartenant à la valeur d'une clé débutant à `start_idx`."""
+    ml_quote, depth = _advance_toml_state(after_eq, None, 0)
+    end = start_idx
+    while (ml_quote is not None or depth > 0) and end + 1 < limit:
+        end += 1
+        ml_quote, depth = _advance_toml_state(lines[end], ml_quote, depth)
+    return end
 
 
 def _match_key_line(line: str, key: str) -> str | None:
@@ -129,8 +145,11 @@ def _split_trailing_comment(after_eq: str) -> tuple[str, str] | None:
     return None
 
 
-def update_config_text(original: str, values: list[tuple[str, str]] | tuple[tuple[str, str], ...]) -> str:
-    """Met à jour des clés scalaires dans le texte de `config.toml` sans toucher au reste."""
+def update_config_text(
+    original: str,
+    values: list[tuple[str, str | None]] | tuple[tuple[str, str | None], ...],
+) -> str:
+    """Met à jour (ou retire si `None`) des clés racine dans `config.toml` sans toucher au reste."""
     invalid_msg = i18n.tr("config.toml contient une erreur : tes choix n'y ont pas été enregistrés")
     try:
         tomllib.loads(original)
@@ -146,31 +165,48 @@ def update_config_text(original: str, values: list[tuple[str, str]] | tuple[tupl
 
     first_table_idx: int | None = None
     ml_quote: str | None = None
+    bracket_depth = 0
     for idx, line in enumerate(lines):
-        if ml_quote is None and line.lstrip(" \t").startswith("["):
+        if ml_quote is None and bracket_depth == 0 and line.lstrip(" \t").startswith("["):
             first_table_idx = idx
             break
-        ml_quote = _advance_multiline_quote(line, ml_quote)
+        ml_quote, bracket_depth = _advance_toml_state(line, ml_quote, bracket_depth)
 
     inserted_at_end = False
     for key, value in values:
         limit = first_table_idx if first_table_idx is not None else len(lines)
-        found = False
+        found_range: tuple[int, int] | None = None
         q: str | None = None
+        depth = 0
         for idx in range(limit):
-            if q is None:
+            if q is None and depth == 0:
                 after_eq = _match_key_line(lines[idx], key)
                 if after_eq is not None:
-                    comment_info = _split_trailing_comment(after_eq)
-                    if comment_info is not None:
-                        ws, comment = comment_info
-                        lines[idx] = f"{key} = {value}{ws}{comment}"
-                    else:
-                        lines[idx] = f"{key} = {value}"
-                    found = True
+                    end_idx = _key_value_end_line(lines, idx, after_eq, limit)
+                    found_range = (idx, end_idx)
                     break
-            q = _advance_multiline_quote(lines[idx], q)
-        if not found:
+            q, depth = _advance_toml_state(lines[idx], q, depth)
+
+        if found_range is not None:
+            start, end = found_range
+            if value is not None:
+                tail = (_match_key_line(lines[start], key) or "") if start == end else lines[end]
+                comment_info = _split_trailing_comment(tail)
+                if comment_info is not None:
+                    ws, comment = comment_info
+                    lines[start] = f"{key} = {value}{ws}{comment}"
+                else:
+                    lines[start] = f"{key} = {value}"
+                if end > start:
+                    del lines[start + 1 : end + 1]
+                    if first_table_idx is not None:
+                        first_table_idx -= end - start
+            else:
+                removed = end - start + 1
+                del lines[start : end + 1]
+                if first_table_idx is not None:
+                    first_table_idx -= removed
+        elif value is not None:
             new_line = f"{key} = {value}"
             if first_table_idx is not None:
                 lines.insert(first_table_idx, new_line)
@@ -189,9 +225,12 @@ def update_config_text(original: str, values: list[tuple[str, str]] | tuple[tupl
     return out
 
 
-def set_config_values(path: str | Path, values: list[tuple[str, str]] | tuple[tuple[str, str], ...]) -> None:
-    """Met à jour de façon atomique des valeurs scalaires dans `config.toml` (garde commentaires,
-    tables, liens symboliques et permissions)."""
+def set_config_values(
+    path: str | Path,
+    values: list[tuple[str, str | None]] | tuple[tuple[str, str | None], ...],
+) -> None:
+    """Met à jour (ou retire si `None`) de façon atomique des clés racine dans `config.toml`
+    (garde commentaires, tables, liens symboliques et permissions)."""
     global _TMP_SEQ
     target = _resolve_symlink(Path(path))
     try:

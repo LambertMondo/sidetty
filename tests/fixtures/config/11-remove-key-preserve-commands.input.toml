@@ -1,0 +1,9 @@
+# Commentaire conservé
+scrollback = 10000
+editor = "nvim"  # mon éditeur
+language = "fr"
+
+[[commands]]
+name = "Docker"
+run = "lazydocker"
+editor = "ne-pas-toucher"

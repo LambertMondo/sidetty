@@ -621,6 +621,17 @@
 "Tu peux relancer cet assistant à tout moment : palette → Réglages : assistant de configuration…" = "You can run this assistant again at any time: palette → Settings: setup assistant…"
 "Assistant de configuration…" = "Setup assistant…"
 "La langue change au prochain lancement" = "Language changes on next launch"
+"Éditeur" = "Editor"
+"Pour ouvrir un fichier (chemin cliqué, aperçu, panneau Git, recherche) dans un éditeur qui tourne dans un terminal de sidetty." = "Open files (clicked path, preview, Git panel, search) in an editor running inside a sidetty terminal."
+"Automatique" = "Automatic"
+"actuellement : {cmd}" = "currently: {cmd}"
+"aucun éditeur trouvé" = "no editor found"
+"Helix (recommandé)" = "Helix (recommended)"
+"Garder la valeur actuelle" = "Keep the current value"
+"installé" = "installed"
+"non installé" = "not installed"
+"Installer Helix : {cmd}" = "Install Helix: {cmd}"
+"Voir https://docs.helix-editor.com/install.html" = "See https://docs.helix-editor.com/install.html"
 
 # --- Arrêter un agent ---
 "Arrêter l'agent (x)" = "Stop agent (x)"

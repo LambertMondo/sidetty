@@ -17,6 +17,7 @@ use crate::app::{
     PaletteKind, PaneModeKind, RailHit, Section, Tab, TextInput, TreeRowKind, WorktreeField,
 };
 use crate::config::PathLinks;
+use crate::editor;
 use crate::files::{self, PreviewData};
 use crate::git::{Group, RefKind};
 use crate::i18n;
@@ -25,7 +26,7 @@ use crate::logo::{self, Tone};
 use crate::markdown;
 use crate::pane::PaneState;
 use crate::search;
-use crate::setup::{self, SetupAction, SetupState, Step};
+use crate::setup::{self, EditorChoiceKind, SetupAction, SetupState, Step};
 use crate::util;
 
 pub(crate) const ACCENT: Color = Color::Cyan;
@@ -2746,6 +2747,7 @@ pub fn render_setup(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &mut
         Step::Language => render_setup_language(f, body_area, setup, hit),
         Step::Theme => render_setup_theme(f, body_area, setup, hit),
         Step::Agents => render_setup_agents(f, body_area, setup, hit),
+        Step::Editor => render_setup_editor(f, body_area, setup, hit),
         Step::Ready => render_setup_ready(f, body_area),
     }
 
@@ -3067,6 +3069,161 @@ fn render_setup_agents(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut 
             (false, false) => Style::new(),
         };
         y += render_setup_choice(f, area.x, y, area.width, avail, prefix, &label, style, item_idx, hit);
+    }
+}
+
+fn setup_editor_label(setup: &SetupState, idx: usize) -> String {
+    let choice = &setup.editor_choices[idx];
+    match choice.kind {
+        EditorChoiceKind::Auto => {
+            let sub = match setup.auto_editor.as_deref() {
+                Some(cmd) => i18n::trf("actuellement : {cmd}", &[("cmd", cmd)]),
+                None => i18n::tr("aucun éditeur trouvé").to_string(),
+            };
+            format!("{} — {sub}", i18n::tr("Automatique"))
+        }
+        EditorChoiceKind::Helix => {
+            let status = if choice.installed {
+                i18n::tr("installé")
+            } else {
+                i18n::tr("non installé")
+            };
+            let bin = choice.command.as_deref().unwrap_or("hx");
+            format!("{} — {bin} · {status}", i18n::tr("Helix (recommandé)"))
+        }
+        EditorChoiceKind::Current => {
+            format!("{} — {}", i18n::tr("Garder la valeur actuelle"), choice.command.as_deref().unwrap_or(""))
+        }
+        EditorChoiceKind::Other(name) => {
+            let status = if choice.installed {
+                i18n::tr("installé")
+            } else {
+                i18n::tr("non installé")
+            };
+            let bin = choice.command.as_deref().unwrap_or("");
+            format!("{name} — {bin} · {status}")
+        }
+    }
+}
+
+fn setup_helix_install_text(distro: Option<&str>) -> String {
+    match editor::helix_install_hint(distro) {
+        Some(cmd) => i18n::trf("Installer Helix : {cmd}", &[("cmd", cmd)]),
+        None => i18n::tr("Voir https://docs.helix-editor.com/install.html").to_string(),
+    }
+}
+
+fn render_setup_editor(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &mut HitMap) {
+    let w = area.width as usize;
+    let mut y = area.y;
+    let bottom = area.bottom();
+
+    if area.height >= 12 {
+        y += 1;
+    }
+    if y < bottom {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(fit(i18n::tr("Éditeur"), w), Style::new().add_modifier(Modifier::BOLD)))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+
+    let hint_text = if setup.helix_install_needed() {
+        Some(setup_helix_install_text(setup.distro.as_deref()))
+    } else {
+        None
+    };
+    let hint_h: u16 = hint_text
+        .as_deref()
+        .map(|t| wrapped_lines(t, w).min(2))
+        .unwrap_or(0);
+
+    let desc = i18n::tr("Pour ouvrir un fichier (chemin cliqué, aperçu, panneau Git, recherche) dans un éditeur qui tourne dans un terminal de sidetty.");
+    let min_list_h: u16 = 2;
+    let max_desc_h = bottom.saturating_sub(y + hint_h + min_list_h).min(3);
+    let desc_h = wrapped_lines(desc, w).min(max_desc_h);
+    if desc_h > 0 {
+        f.render_widget(Paragraph::new(Span::styled(desc, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
+        y += desc_h;
+    }
+
+    let total = setup.editor_choices.len();
+    let labels: Vec<String> = (0..total).map(|i| setup_editor_label(setup, i)).collect();
+    let heights: Vec<usize> = labels
+        .iter()
+        .map(|l| wrap_setup_choice(" ( ) ", l, w).len().max(1))
+        .collect();
+    let total_list_rows: u16 = heights.iter().sum::<usize>().min(u16::MAX as usize) as u16;
+
+    let remaining = bottom.saturating_sub(y);
+    let top_gap: u16 = if remaining >= total_list_rows + hint_h + 2 { 1 } else { 0 };
+    y += top_gap;
+    let remaining_after_top = bottom.saturating_sub(y);
+    let hint_gap: u16 = if hint_h > 0 && remaining_after_top >= min_list_h + hint_h + 1 { 1 } else { 0 };
+    let list_h = remaining_after_top.saturating_sub(hint_h + hint_gap) as usize;
+
+    if list_h > 0 && total > 0 {
+        if setup.editor_idx < setup.editor_scroll {
+            setup.editor_scroll = setup.editor_idx;
+        } else {
+            while setup.editor_scroll < setup.editor_idx {
+                let needed: usize = heights[setup.editor_scroll..=setup.editor_idx].iter().sum();
+                if needed <= list_h {
+                    break;
+                }
+                setup.editor_scroll += 1;
+            }
+        }
+        if setup.editor_scroll >= total {
+            setup.editor_scroll = total - 1;
+        }
+
+        let mut used_rows = 0usize;
+        for idx in setup.editor_scroll..total {
+            if used_rows >= list_h {
+                break;
+            }
+            let avail = (list_h - used_rows) as u16;
+            let selected = idx == setup.editor_idx;
+            let prefix = if selected { " (●) " } else { " ( ) " };
+            let missing_helix = setup.editor_choices[idx].kind == EditorChoiceKind::Helix && !setup.editor_choices[idx].installed;
+            let style = if selected {
+                Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else if missing_helix {
+                dim()
+            } else {
+                Style::new()
+            };
+            let drawn = render_setup_choice(
+                f,
+                area.x,
+                y + used_rows as u16,
+                area.width,
+                avail,
+                prefix,
+                &labels[idx],
+                style,
+                idx,
+                hit,
+            );
+            used_rows += drawn as usize;
+        }
+        y += used_rows as u16;
+    }
+
+    if let Some(hint) = hint_text {
+        let rem = bottom.saturating_sub(y);
+        if rem > hint_h {
+            y += 1;
+        }
+        let draw_h = bottom.saturating_sub(y).min(hint_h);
+        if draw_h > 0 {
+            f.render_widget(
+                Paragraph::new(Span::styled(hint, Style::new().fg(ACCENT))).wrap(Wrap { trim: true }),
+                Rect::new(area.x, y, area.width, draw_h),
+            );
+        }
     }
 }
 
@@ -3648,6 +3805,42 @@ mod tests {
                 let (badge, _, hints) = status_badge_and_hints(Focus::Main, Section::Changes, GitTab::Changes, false, true);
                 let total = badge.width() + 1 + hints.width();
                 assert!(total <= 110, "{lang:?} barre d'état agent trop large ({total} > 110) : {badge}{hints}");
+
+                // Assistant de configuration : l'étape Éditeur tient dans la taille fixe (72×30)
+                // avec tous les éditeurs et la commande d'installation de Helix.
+                let mut state = SetupState::new(
+                    true,
+                    None,
+                    lang,
+                    lang,
+                    None,
+                    true,
+                    crate::themes::all(),
+                    Vec::new(),
+                    None,
+                    setup::collect_editor_choices(&|p| matches!(p, "nvim" | "vim" | "micro" | "kak" | "emacs" | "nano")),
+                    Some("nvim".into()),
+                    Some("ubuntu".into()),
+                );
+                state.step = Step::Editor;
+                state.editor_idx = 1; // Helix absent → affiche la commande d'installation
+                let mut hit = HitMap::default();
+                let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 30)).unwrap();
+                let now = state.opened_at + setup::LOGO_ANIM_DURATION;
+                let mut card_out = None;
+                terminal
+                    .draw(|f| {
+                        card_out = render_setup(f, f.area(), &mut state, &mut hit, now);
+                    })
+                    .unwrap();
+                let card = card_out.expect("assistant 72×30 doit dessiner la carte");
+                assert_eq!(hit.setup_items.len(), state.editor_choices.len(), "{lang:?} tous les choix d'éditeur doivent tenir dans 72×30");
+                let buf = terminal.backend().buffer();
+                let screen: String = (card.y..card.bottom())
+                    .map(|row| (card.x..card.right()).map(|col| buf[(col, row)].symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(screen.contains("sudo apt install hx"), "{lang:?} la commande d'installation de Helix doit apparaître : {screen}");
             });
         }
     }
@@ -3831,8 +4024,15 @@ mod tests {
                                 true,
                                 crate::themes::all(),
                                 if with_items { items.clone() } else { Vec::new() },
+                                None,
+                                setup::collect_editor_choices(&|p| with_items && matches!(p, "nvim" | "vim" | "micro" | "nano")),
+                                if with_items { Some("nvim".into()) } else { None },
+                                if with_items { Some("ubuntu".into()) } else { None },
                             );
                             state.step = step;
+                            if step == Step::Editor && with_items {
+                                state.editor_idx = 1; // Helix absent → affiche l'indice d'installation
+                            }
                             let mut hit = HitMap::default();
                             let backend = TestBackend::new(w, h);
                             let mut terminal = Terminal::new(backend).unwrap();
@@ -3969,6 +4169,10 @@ mod tests {
                 true,
                 crate::themes::all(),
                 Vec::new(),
+                None,
+                setup::collect_editor_choices(&|_| false),
+                None,
+                None,
             );
             state.step = Step::Agents;
             let mut hit = HitMap::default();

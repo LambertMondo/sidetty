@@ -396,19 +396,20 @@ fn resolve_symlink(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// Met à jour l'état d'une chaîne TOML multiligne (`"""` ou `'''`) en parcourant `line`.
-fn advance_multiline_quote(line: &str, state: &mut Option<char>) {
-    let bytes = line.as_bytes();
+/// Met à jour l'état d'une chaîne multiligne (`"""` / `'''`) et la profondeur de crochets `[…]`
+/// sur un morceau de ligne TOML (hors chaînes et commentaires).
+fn advance_toml_state(slice: &str, ml_quote: &mut Option<char>, bracket_depth: &mut usize) {
+    let bytes = slice.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(q) = *state {
+        if let Some(q) = *ml_quote {
             if q == '"' && bytes[i] == b'\\' {
                 i += 2;
                 continue;
             }
             let qb = q as u8;
             if i + 2 < bytes.len() && bytes[i] == qb && bytes[i + 1] == qb && bytes[i + 2] == qb {
-                *state = None;
+                *ml_quote = None;
                 i += 3;
                 continue;
             }
@@ -419,7 +420,7 @@ fn advance_multiline_quote(line: &str, state: &mut Option<char>) {
             b'#' => break,
             b'"' => {
                 if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-                    *state = Some('"');
+                    *ml_quote = Some('"');
                     i += 3;
                 } else {
                     i += 1;
@@ -437,7 +438,7 @@ fn advance_multiline_quote(line: &str, state: &mut Option<char>) {
             }
             b'\'' => {
                 if i + 2 < bytes.len() && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
-                    *state = Some('\'');
+                    *ml_quote = Some('\'');
                     i += 3;
                 } else {
                     i += 1;
@@ -450,9 +451,30 @@ fn advance_multiline_quote(line: &str, state: &mut Option<char>) {
                     }
                 }
             }
+            b'[' => {
+                *bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                *bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
             _ => i += 1,
         }
     }
+}
+
+/// Indice de la dernière ligne appartenant à la valeur d'une clé débutant à `start_idx`.
+fn key_value_end_line(lines: &[String], start_idx: usize, after_eq: &str, limit: usize) -> usize {
+    let mut ml_quote = None;
+    let mut bracket_depth = 0;
+    advance_toml_state(after_eq, &mut ml_quote, &mut bracket_depth);
+    let mut end = start_idx;
+    while (ml_quote.is_some() || bracket_depth > 0) && end + 1 < limit {
+        end += 1;
+        advance_toml_state(&lines[end], &mut ml_quote, &mut bracket_depth);
+    }
+    end
 }
 
 /// Vérifie si `line` correspond à `^\s*<key>\s*=` et renvoie la partie après `=`.
@@ -506,8 +528,8 @@ fn split_trailing_comment(after_eq: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Met à jour des clés scalaires dans le texte de `config.toml` sans toucher au reste.
-pub fn update_config_text(original: &str, values: &[(&str, &str)]) -> Result<String, String> {
+/// Met à jour (ou retire si `None`) des clés racine dans le texte de `config.toml` sans toucher au reste.
+pub fn update_config_text(original: &str, values: &[(&str, Option<&str>)]) -> Result<String, String> {
     let invalid_msg = || i18n::tr("config.toml contient une erreur : tes choix n'y ont pas été enregistrés").to_string();
     if original.parse::<toml::Table>().is_err() {
         return Err(invalid_msg());
@@ -523,42 +545,69 @@ pub fn update_config_text(original: &str, values: &[(&str, &str)]) -> Result<Str
 
     let mut first_table_idx: Option<usize> = None;
     let mut ml_quote: Option<char> = None;
+    let mut bracket_depth: usize = 0;
     for (idx, line) in lines.iter().enumerate() {
-        if ml_quote.is_none() && line.trim_start_matches([' ', '\t']).starts_with('[') {
+        if ml_quote.is_none() && bracket_depth == 0 && line.trim_start_matches([' ', '\t']).starts_with('[') {
             first_table_idx = Some(idx);
             break;
         }
-        advance_multiline_quote(line, &mut ml_quote);
+        advance_toml_state(line, &mut ml_quote, &mut bracket_depth);
     }
 
     let mut inserted_at_end = false;
-    for &(key, value) in values {
+    for &(key, value_opt) in values {
         let limit = first_table_idx.unwrap_or(lines.len());
-        let mut found = false;
+        let mut found_range: Option<(usize, usize)> = None;
         let mut q: Option<char> = None;
-        for line in lines.iter_mut().take(limit) {
-            if q.is_none() {
+        let mut depth: usize = 0;
+        for (idx, line) in lines.iter().enumerate().take(limit) {
+            if q.is_none() && depth == 0 {
                 if let Some(after_eq) = match_key_line(line, key) {
-                    let replacement = match split_trailing_comment(after_eq) {
-                        Some((ws, comment)) => format!("{key} = {value}{ws}{comment}"),
-                        None => format!("{key} = {value}"),
-                    };
-                    *line = replacement;
-                    found = true;
+                    let end_idx = key_value_end_line(&lines, idx, after_eq, limit);
+                    found_range = Some((idx, end_idx));
                     break;
                 }
             }
-            advance_multiline_quote(line, &mut q);
+            advance_toml_state(line, &mut q, &mut depth);
         }
-        if !found {
-            let new_line = format!("{key} = {value}");
-            if let Some(tidx) = first_table_idx {
-                lines.insert(tidx, new_line);
-                first_table_idx = Some(tidx + 1);
-            } else {
-                lines.push(new_line);
-                inserted_at_end = true;
+
+        match (found_range, value_opt) {
+            (Some((start, end)), Some(value)) => {
+                let tail = if start == end {
+                    match_key_line(&lines[start], key).unwrap_or("")
+                } else {
+                    lines[end].as_str()
+                };
+                let replacement = match split_trailing_comment(tail) {
+                    Some((ws, comment)) => format!("{key} = {value}{ws}{comment}"),
+                    None => format!("{key} = {value}"),
+                };
+                lines[start] = replacement;
+                if end > start {
+                    lines.drain((start + 1)..=end);
+                    if let Some(tidx) = first_table_idx {
+                        first_table_idx = Some(tidx - (end - start));
+                    }
+                }
             }
+            (Some((start, end)), None) => {
+                let removed = end - start + 1;
+                lines.drain(start..=end);
+                if let Some(tidx) = first_table_idx {
+                    first_table_idx = Some(tidx - removed);
+                }
+            }
+            (None, Some(value)) => {
+                let new_line = format!("{key} = {value}");
+                if let Some(tidx) = first_table_idx {
+                    lines.insert(tidx, new_line);
+                    first_table_idx = Some(tidx + 1);
+                } else {
+                    lines.push(new_line);
+                    inserted_at_end = true;
+                }
+            }
+            (None, None) => {}
         }
     }
 
@@ -572,9 +621,9 @@ pub fn update_config_text(original: &str, values: &[(&str, &str)]) -> Result<Str
     Ok(out)
 }
 
-/// Met à jour de façon atomique des valeurs scalaires dans `config.toml` (garde commentaires,
-/// tables, liens symboliques et permissions).
-pub fn set_config_values(path: &Path, values: &[(&str, &str)]) -> Result<(), String> {
+/// Met à jour (ou retire si `None`) de façon atomique des clés racine dans `config.toml`
+/// (garde commentaires, tables, liens symboliques et permissions).
+pub fn set_config_values(path: &Path, values: &[(&str, Option<&str>)]) -> Result<(), String> {
     let target = resolve_symlink(path).map_err(|e| e.to_string())?;
     let (original, mode) = match fs::metadata(&target) {
         Ok(meta) => {
@@ -930,17 +979,24 @@ mod tests {
             let name = tbl.get("name").and_then(|v| v.as_str()).unwrap();
             let missing = tbl.get("missing").and_then(|v| v.as_bool()).unwrap_or(false);
             let expect_error = tbl.get("expect_error").and_then(|v| v.as_bool()).unwrap_or(false);
-            let pairs_owned: Vec<(String, String)> = tbl
+            let mut pairs_owned: Vec<(String, Option<String>)> = tbl
                 .get("values")
                 .and_then(|v| v.as_array())
-                .unwrap()
-                .iter()
-                .map(|pair| {
-                    let arr = pair.as_array().unwrap();
-                    (arr[0].as_str().unwrap().to_string(), arr[1].as_str().unwrap().to_string())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|pair| {
+                            let p = pair.as_array().unwrap();
+                            (p[0].as_str().unwrap().to_string(), Some(p[1].as_str().unwrap().to_string()))
+                        })
+                        .collect()
                 })
-                .collect();
-            let pairs: Vec<(&str, &str)> = pairs_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                .unwrap_or_default();
+            if let Some(rem) = tbl.get("remove").and_then(|v| v.as_array()) {
+                for key in rem {
+                    pairs_owned.push((key.as_str().unwrap().to_string(), None));
+                }
+            }
+            let pairs: Vec<(&str, Option<&str>)> = pairs_owned.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
 
             let tmp = TempDir::new(name);
             let target = tmp.0.join("nested").join("config.toml");
@@ -979,7 +1035,7 @@ mod tests {
 
         // Création : mode 0644.
         let fresh = tmp.0.join("sub").join("config.toml");
-        set_config_values(&fresh, &[("language", "\"en\"")]).unwrap();
+        set_config_values(&fresh, &[("language", Some("\"en\""))]).unwrap();
         let created_mode = fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
         assert_eq!(created_mode, 0o644);
 
@@ -991,7 +1047,7 @@ mod tests {
         let link = tmp.0.join("config.toml");
         std::os::unix::fs::symlink(&real_file, &link).unwrap();
 
-        set_config_values(&link, &[("language", "\"fr\""), ("agents", "false")]).unwrap();
+        set_config_values(&link, &[("language", Some("\"fr\"")), ("agents", Some("false"))]).unwrap();
         assert!(link.is_symlink(), "le lien symbolique doit rester un lien");
         let mode = fs::metadata(&real_file).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

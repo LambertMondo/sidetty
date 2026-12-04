@@ -1,0 +1,6 @@
+# Tableau multiligne et clé absente
+editor = [
+  "hx",
+  "--vsplit",
+]
+language = "fr"

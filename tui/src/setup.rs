@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::agents;
+use crate::editor;
 use crate::i18n::{self, Lang};
 use crate::themes::Theme;
 
-pub const STEP_COUNT: usize = 4;
+pub const STEP_COUNT: usize = 5;
 pub const LOGO_ANIM_DURATION: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -17,12 +18,13 @@ pub enum Step {
     Language = 0,
     Theme = 1,
     Agents = 2,
-    Ready = 3,
+    Editor = 3,
+    Ready = 4,
 }
 
 impl Step {
     #[cfg(test)]
-    pub const ALL: [Step; STEP_COUNT] = [Step::Language, Step::Theme, Step::Agents, Step::Ready];
+    pub const ALL: [Step; STEP_COUNT] = [Step::Language, Step::Theme, Step::Agents, Step::Editor, Step::Ready];
 
     pub fn index(self) -> usize {
         self as usize
@@ -36,7 +38,8 @@ impl Step {
         match self {
             Step::Language => Some(Step::Theme),
             Step::Theme => Some(Step::Agents),
-            Step::Agents => Some(Step::Ready),
+            Step::Agents => Some(Step::Editor),
+            Step::Editor => Some(Step::Ready),
             Step::Ready => None,
         }
     }
@@ -46,11 +49,12 @@ impl Step {
             Step::Language => None,
             Step::Theme => Some(Step::Language),
             Step::Agents => Some(Step::Theme),
-            Step::Ready => Some(Step::Agents),
+            Step::Editor => Some(Step::Agents),
+            Step::Ready => Some(Step::Editor),
         }
     }
 
-    /// Indicateur visuel de progression : « ● ● ○ ○ ».
+    /// Indicateur visuel de progression : « ● ● ○ ○ ○ ».
     pub fn dots(self) -> String {
         let cur = self.index();
         (0..STEP_COUNT)
@@ -170,6 +174,90 @@ pub enum SetupAction {
     Skip,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditorChoiceKind {
+    Auto,
+    Helix,
+    Other(&'static str),
+    /// Valeur actuelle de `editor` qui ne correspond à aucun autre choix (options, modèle,
+    /// éditeur hors liste) : la garder telle quelle, sans réécrire `config.toml`.
+    Current,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorChoice {
+    pub kind: EditorChoiceKind,
+    /// Commande écrite dans `config.toml` (`None` pour Automatique).
+    pub command: Option<String>,
+    /// Vrai si le binaire est trouvé dans le `PATH`.
+    pub installed: bool,
+}
+
+/// Construit la liste des choix d'éditeur : Automatique, Helix (toujours proposé), puis les
+/// éditeurs installés parmi `nvim`, `vim`, `micro`, `kak`, `emacs`, `nano`.
+pub fn collect_editor_choices(in_path: &dyn Fn(&str) -> bool) -> Vec<EditorChoice> {
+    let mut choices = Vec::new();
+    choices.push(EditorChoice {
+        kind: EditorChoiceKind::Auto,
+        command: None,
+        installed: false,
+    });
+    let (helix_cmd, helix_installed) = if in_path("hx") {
+        ("hx", true)
+    } else if in_path("helix") {
+        ("helix", true)
+    } else {
+        ("hx", false)
+    };
+    choices.push(EditorChoice {
+        kind: EditorChoiceKind::Helix,
+        command: Some(helix_cmd.into()),
+        installed: helix_installed,
+    });
+    const OTHERS: [(&str, &str); 6] = [
+        ("nvim", "Neovim"),
+        ("vim", "Vim"),
+        ("micro", "micro"),
+        ("kak", "Kakoune"),
+        ("emacs", "Emacs"),
+        ("nano", "nano"),
+    ];
+    for (bin, label) in OTHERS {
+        if in_path(bin) {
+            choices.push(EditorChoice {
+                kind: EditorChoiceKind::Other(label),
+                command: Some(bin.into()),
+                installed: true,
+            });
+        }
+    }
+    choices
+}
+
+/// Ce que donnerait aujourd'hui la résolution automatique (`$VISUAL`, `$EDITOR`, puis Helix).
+pub fn detect_auto_editor(visual: Option<&str>, env_editor: Option<&str>, in_path: &dyn Fn(&str) -> bool) -> Option<String> {
+    editor::resolve(None, visual, env_editor, in_path).map(|argv| argv.join(" "))
+}
+
+pub fn detect_auto_editor_from_env() -> Option<String> {
+    let visual = std::env::var("VISUAL").ok();
+    let env_editor = std::env::var("EDITOR").ok();
+    detect_auto_editor(visual.as_deref(), env_editor.as_deref(), &editor::in_path)
+}
+
+fn initial_editor_index(choices: &[EditorChoice], current_editor: Option<&[String]>) -> usize {
+    let Some([cmd]) = current_editor else { return 0 };
+    if let Some(pos) = choices.iter().position(|c| c.command.as_deref() == Some(cmd.as_str())) {
+        return pos;
+    }
+    if matches!(cmd.as_str(), "hx" | "helix") {
+        if let Some(pos) = choices.iter().position(|c| c.kind == EditorChoiceKind::Helix) {
+            return pos;
+        }
+    }
+    0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SetupOutcome {
     pub language_setting: Option<String>,
@@ -178,6 +266,16 @@ pub struct SetupOutcome {
     pub theme_id: Option<String>,
     pub agents_enabled: bool,
     pub instruction_files_to_write: Vec<PathBuf>,
+    /// Binaire choisi pour `editor` dans `config.toml`, ou `None` pour Automatique (retire la clé).
+    pub editor: Option<String>,
+    /// Vrai si l'utilisateur garde sa valeur actuelle de `editor` : rien n'est réécrit.
+    pub editor_keep: bool,
+}
+
+impl SetupOutcome {
+    pub fn editor_toml(&self) -> Option<String> {
+        self.editor.as_deref().map(|cmd| format!("\"{cmd}\""))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -213,6 +311,11 @@ pub struct SetupState {
     pub agents_enabled: bool,
     pub instruction_items: Vec<InstructionItem>,
     pub agents_sel: usize,
+    pub editor_choices: Vec<EditorChoice>,
+    pub editor_idx: usize,
+    pub editor_scroll: usize,
+    pub auto_editor: Option<String>,
+    pub distro: Option<String>,
     pub opened_at: Instant,
 }
 
@@ -227,6 +330,10 @@ impl SetupState {
         current_agents: bool,
         themes_list: Vec<Theme>,
         instruction_items: Vec<InstructionItem>,
+        current_editor: Option<&[String]>,
+        editor_choices: Vec<EditorChoice>,
+        auto_editor: Option<String>,
+        distro: Option<String>,
     ) -> SetupState {
         let language_idx = if first_run {
             LanguageChoice::En.index()
@@ -243,6 +350,16 @@ impl SetupState {
             .as_deref()
             .and_then(|id| themes.iter().position(|t| t.id.as_deref() == Some(id)))
             .unwrap_or(0);
+        let mut editor_choices = editor_choices;
+        let mut editor_idx = initial_editor_index(&editor_choices, current_editor);
+        // Valeur actuelle hors liste : proposée (et présélectionnée) pour ne pas l'effacer.
+        if editor_idx == 0 {
+            if let Some(current) = current_editor.filter(|c| c.iter().any(|a| !a.trim().is_empty())) {
+                let command = Some(editor::shell_line(current));
+                editor_choices.insert(1.min(editor_choices.len()), EditorChoice { kind: EditorChoiceKind::Current, command, installed: true });
+                editor_idx = 1.min(editor_choices.len() - 1);
+            }
+        }
 
         SetupState {
             first_run,
@@ -257,6 +374,11 @@ impl SetupState {
             agents_enabled: current_agents,
             instruction_items,
             agents_sel: 0,
+            editor_choices,
+            editor_idx,
+            editor_scroll: 0,
+            auto_editor,
+            distro,
             opened_at: Instant::now(),
         }
     }
@@ -273,6 +395,15 @@ impl SetupState {
         self.themes.get(self.theme_idx).and_then(|t| t.id.as_deref())
     }
 
+    pub fn selected_editor(&self) -> Option<&EditorChoice> {
+        self.editor_choices.get(self.editor_idx)
+    }
+
+    pub fn helix_install_needed(&self) -> bool {
+        self.selected_editor()
+            .is_some_and(|c| c.kind == EditorChoiceKind::Helix && !c.installed)
+    }
+
     pub fn agents_item_count(&self) -> usize {
         if self.agents_enabled {
             1 + self.instruction_items.len()
@@ -286,6 +417,7 @@ impl SetupState {
             Step::Language => self.language_idx = self.language_idx.saturating_sub(1),
             Step::Theme => self.theme_idx = self.theme_idx.saturating_sub(1),
             Step::Agents => self.agents_sel = self.agents_sel.saturating_sub(1),
+            Step::Editor => self.editor_idx = self.editor_idx.saturating_sub(1),
             Step::Ready => {}
         }
     }
@@ -301,6 +433,9 @@ impl SetupState {
             Step::Agents => {
                 let max = self.agents_item_count().saturating_sub(1);
                 self.agents_sel = (self.agents_sel + 1).min(max);
+            }
+            Step::Editor => {
+                self.editor_idx = (self.editor_idx + 1).min(self.editor_choices.len().saturating_sub(1));
             }
             Step::Ready => {}
         }
@@ -341,6 +476,11 @@ impl SetupState {
                     self.toggle_current();
                 }
             }
+            Step::Editor => {
+                if idx < self.editor_choices.len() {
+                    self.editor_idx = idx;
+                }
+            }
             Step::Ready => {}
         }
     }
@@ -375,6 +515,9 @@ impl SetupState {
         } else {
             Vec::new()
         };
+        let selected = self.selected_editor();
+        let editor_keep = selected.is_some_and(|c| c.kind == EditorChoiceKind::Current);
+        let editor = if editor_keep { None } else { selected.and_then(|c| c.command.clone()) };
         SetupOutcome {
             language_setting: lang.setting_value(),
             language_toml: lang.toml_literal(),
@@ -382,6 +525,8 @@ impl SetupState {
             theme_id: self.preview_theme_id().map(String::from),
             agents_enabled: self.agents_enabled,
             instruction_files_to_write,
+            editor,
+            editor_keep,
         }
     }
 
@@ -407,6 +552,7 @@ mod tests {
     use crate::themes;
 
     fn sample_state(first_run: bool, items: Vec<InstructionItem>) -> SetupState {
+        let choices = collect_editor_choices(&|p| matches!(p, "nvim" | "nano"));
         SetupState::new(
             first_run,
             Some("fr"),
@@ -416,6 +562,10 @@ mod tests {
             true,
             themes::all(),
             items,
+            None,
+            choices,
+            Some("nvim".into()),
+            Some("ubuntu".into()),
         )
     }
 
@@ -438,7 +588,20 @@ mod tests {
         assert_eq!(relaunch.language_choice(), LanguageChoice::Fr);
         assert_eq!(relaunch.preview_lang(), Lang::Fr);
 
-        let relaunch_auto = SetupState::new(false, None, Lang::En, Lang::Fr, None, true, themes::all(), vec![]);
+        let relaunch_auto = SetupState::new(
+            false,
+            None,
+            Lang::En,
+            Lang::Fr,
+            None,
+            true,
+            themes::all(),
+            vec![],
+            None,
+            collect_editor_choices(&|_| false),
+            None,
+            None,
+        );
         assert_eq!(relaunch_auto.language_choice(), LanguageChoice::Auto);
         assert_eq!(relaunch_auto.preview_lang(), Lang::Fr);
     }
@@ -447,27 +610,136 @@ mod tests {
     fn step_navigation_and_back_noop_on_step_one() {
         let mut s = sample_state(true, vec![]);
         assert_eq!(s.step, Step::Language);
-        assert_eq!(s.step.dots(), "● ○ ○ ○");
+        assert_eq!(s.step.dots(), "● ○ ○ ○ ○");
         assert!(!s.back());
         assert_eq!(s.step, Step::Language);
 
         assert!(s.next().is_none());
         assert_eq!(s.step, Step::Theme);
-        assert_eq!(s.step.dots(), "● ● ○ ○");
+        assert_eq!(s.step.dots(), "● ● ○ ○ ○");
 
         assert!(s.next().is_none());
         assert_eq!(s.step, Step::Agents);
-        assert_eq!(s.step.dots(), "● ● ● ○");
+        assert_eq!(s.step.dots(), "● ● ● ○ ○");
+
+        assert!(s.next().is_none());
+        assert_eq!(s.step, Step::Editor);
+        assert_eq!(s.step.dots(), "● ● ● ● ○");
 
         assert!(s.next().is_none());
         assert_eq!(s.step, Step::Ready);
-        assert_eq!(s.step.dots(), "● ● ● ●");
+        assert_eq!(s.step.dots(), "● ● ● ● ●");
 
         assert!(s.back());
+        assert_eq!(s.step, Step::Editor);
+        assert!(s.back());
         assert_eq!(s.step, Step::Agents);
-        assert!(s.next().is_none());
+        assert!(s.next().is_none()); // Editor
+        assert!(s.next().is_none()); // Ready
         let outcome = s.next().expect("dernière étape doit renvoyer SetupOutcome");
         assert_eq!(outcome.language_toml, "\"en\"");
+        assert_eq!(outcome.editor, None);
+    }
+
+    #[test]
+    fn editor_choices_order_and_helix_detection() {
+        // Aucun éditeur : seulement Automatique + Helix (absent → "hx").
+        let empty = collect_editor_choices(&|_| false);
+        assert_eq!(empty.len(), 2);
+        assert_eq!(empty[0].kind, EditorChoiceKind::Auto);
+        assert_eq!(empty[0].command, None);
+        assert_eq!(empty[1].kind, EditorChoiceKind::Helix);
+        assert_eq!(empty[1].command.as_deref(), Some("hx"));
+        assert!(!empty[1].installed);
+
+        // Nom Arch (`helix`) + quelques éditeurs installés, ordre conservé.
+        let arch = collect_editor_choices(&|p| matches!(p, "helix" | "nano" | "nvim" | "micro"));
+        let cmds: Vec<Option<&str>> = arch.iter().map(|c| c.command.as_deref()).collect();
+        assert_eq!(cmds, vec![None, Some("helix"), Some("nvim"), Some("micro"), Some("nano")]);
+        assert!(arch[1].installed);
+        assert!(arch[2].installed);
+
+        // `hx` prioritaire sur `helix` si les deux existent.
+        let both = collect_editor_choices(&|p| matches!(p, "hx" | "helix" | "vim" | "kak" | "emacs"));
+        let cmds: Vec<Option<&str>> = both.iter().map(|c| c.command.as_deref()).collect();
+        assert_eq!(cmds, vec![None, Some("hx"), Some("vim"), Some("kak"), Some("emacs")]);
+        assert!(both[1].installed);
+    }
+
+    #[test]
+    fn custom_editor_value_is_kept_not_erased() {
+        let choices = collect_editor_choices(&|p| p == "hx");
+        for current in [vec!["hx".to_string(), "--vsplit".to_string()], vec!["code".to_string()], vec!["hx".to_string(), "{file}:{line}".to_string()]] {
+            let s = SetupState::new(false, Some("fr"), Lang::Fr, Lang::Fr, None, true, Vec::new(), Vec::new(), Some(current.as_slice()), choices.clone(), None, None);
+            assert_eq!(s.editor_choices[1].kind, EditorChoiceKind::Current, "{current:?}");
+            assert_eq!(s.editor_idx, 1, "{current:?}");
+            let out = s.finish();
+            assert!(out.editor_keep, "{current:?}");
+            assert_eq!(out.editor, None);
+        }
+        // Valeur reconnue ou absente : pas de choix « actuel ».
+        for current in [Some(vec!["hx".to_string()]), None] {
+            let s = SetupState::new(false, Some("fr"), Lang::Fr, Lang::Fr, None, true, Vec::new(), Vec::new(), current.as_deref(), choices.clone(), None, None);
+            assert!(s.editor_choices.iter().all(|c| c.kind != EditorChoiceKind::Current));
+            assert!(!s.finish().editor_keep);
+        }
+    }
+
+    #[test]
+    fn editor_preselection_and_outcome_values() {
+        let choices = collect_editor_choices(&|p| matches!(p, "helix" | "nvim" | "vim"));
+        let make = |cur: Option<&[String]>, ch: Vec<EditorChoice>| {
+            SetupState::new(false, Some("fr"), Lang::Fr, Lang::Fr, None, true, themes::all(), vec![], cur, ch, None, Some("arch".into()))
+        };
+
+        // Aucun réglage → Automatique.
+        let s = make(None, choices.clone());
+        assert_eq!(s.editor_idx, 0);
+        assert_eq!(s.finish().editor, None);
+        assert_eq!(s.finish().editor_toml(), None);
+
+        // Valeur correspondant à un éditeur installé → présélectionné.
+        let nvim = vec!["nvim".to_string()];
+        let s = make(Some(&nvim), choices.clone());
+        assert_eq!(s.editor_idx, 2);
+        assert_eq!(s.finish().editor.as_deref(), Some("nvim"));
+        assert_eq!(s.finish().editor_toml().as_deref(), Some("\"nvim\""));
+
+        // Helix trouvé sous le nom `helix` : `editor = "hx"` ou `editor = "helix"` présélectionne Helix
+        // et écrit le binaire réellement trouvé (`helix`).
+        let hx = vec!["hx".to_string()];
+        let s = make(Some(&hx), choices.clone());
+        assert_eq!(s.editor_idx, 1);
+        assert!(!s.helix_install_needed());
+        assert_eq!(s.finish().editor.as_deref(), Some("helix"));
+        assert_eq!(s.finish().editor_toml().as_deref(), Some("\"helix\""));
+
+        // Helix absent : choix disponible, `helix_install_needed()` vrai, écrit `hx`.
+        let no_hx = collect_editor_choices(&|p| p == "vim");
+        let mut s = make(None, no_hx);
+        s.step = Step::Editor;
+        assert!(!s.helix_install_needed());
+        s.move_down(); // Helix (absent)
+        assert_eq!(s.editor_idx, 1);
+        assert!(s.helix_install_needed());
+        assert_eq!(s.finish().editor.as_deref(), Some("hx"));
+        assert_eq!(s.finish().editor_toml().as_deref(), Some("\"hx\""));
+        s.move_down(); // vim
+        assert!(!s.helix_install_needed());
+        assert_eq!(s.finish().editor.as_deref(), Some("vim"));
+        s.click_item(0); // retour sur Automatique
+        assert_eq!(s.finish().editor, None);
+
+        // Valeur absente de la liste (éditeur non installé ou commande avec options) → choix
+        // « Garder la valeur actuelle » présélectionné, qui ne réécrit rien.
+        let custom = vec!["hx".to_string(), "--vsplit".to_string()];
+        let s = make(Some(&custom), choices.clone());
+        assert_eq!((s.editor_idx, s.editor_choices[1].kind.clone()), (1, EditorChoiceKind::Current));
+        assert!(s.finish().editor_keep);
+        let missing = vec!["nano".to_string()];
+        let s = make(Some(&missing), choices);
+        assert_eq!((s.editor_idx, s.editor_choices[1].kind.clone()), (1, EditorChoiceKind::Current));
+        assert_eq!(s.editor_choices[1].command.as_deref(), Some("nano"));
     }
 
     #[test]
@@ -515,17 +787,20 @@ mod tests {
         s.click_item(2);
         assert!(s.instruction_items[1].checked);
 
+        s.next(); // Editor
         s.next(); // Ready
         let outcome = s.next().unwrap();
         assert_eq!(outcome.instruction_files_to_write, vec![PathBuf::from("/tmp/AGENTS.md")]);
         assert!(outcome.agents_enabled);
 
         // Désactiver le carré Agents empêche l'écriture des instructions.
+        s.back(); // Editor
         s.back(); // Agents
         s.click_item(0);
         assert!(!s.agents_enabled);
         assert_eq!(s.agents_item_count(), 1);
-        s.next();
+        s.next(); // Editor
+        s.next(); // Ready
         let outcome2 = s.next().unwrap();
         assert!(!outcome2.agents_enabled);
         assert!(outcome2.instruction_files_to_write.is_empty());

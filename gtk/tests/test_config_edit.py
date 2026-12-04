@@ -17,11 +17,12 @@ class ConfigWriterTest(unittest.TestCase):
     def test_shared_fixtures_and_idempotence(self):
         cases_data = tomllib.loads((CONFIG_FIXTURES / "cases.toml").read_text(encoding="utf-8"))
         cases = cases_data["case"]
-        self.assertGreaterEqual(len(cases), 9)
+        self.assertGreaterEqual(len(cases), 10)
 
         for case in cases:
             name = case["name"]
-            values = [(pair[0], pair[1]) for pair in case["values"]]
+            values = [(pair[0], pair[1]) for pair in case.get("values", [])]
+            values.extend((key, None) for key in case.get("remove", []))
             with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
                 target = Path(tmp) / "nested" / "config.toml"
                 original = None

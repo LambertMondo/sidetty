@@ -5,15 +5,17 @@ Ce module n'importe jamais `gi` : il reste testable en CI avec la bibliothèque 
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 import os
 from pathlib import Path
 
-from . import agents, i18n, themes as theme_store
+from . import agents, editor, i18n, themes as theme_store
 from .config_edit import set_config_values
 
-STEP_COUNT = 4
+STEP_COUNT = 5
+_UNSET = object()
 
 
 # ------------------------------------------------------------------ #
@@ -25,7 +27,8 @@ class Step(IntEnum):
     LANGUAGE = 0
     THEME = 1
     AGENTS = 2
-    READY = 3
+    EDITOR = 3
+    READY = 4
 
     @property
     def number(self) -> int:
@@ -105,6 +108,67 @@ def collect_instruction_items(home: str | Path | None = None) -> list[Instructio
     return items
 
 
+@dataclass(frozen=True)
+class EditorChoice:
+    kind: str  # "auto", "helix", "other", "current"
+    label: str | None
+    command: str | None
+    installed: bool
+
+
+def collect_editor_choices(in_path_fn: Callable[[str], bool] | None = None) -> list[EditorChoice]:
+    """Construit la liste des choix d'éditeur : Automatique, Helix (toujours proposé), puis les
+    éditeurs installés parmi `nvim`, `vim`, `micro`, `kak`, `emacs`, `nano`."""
+    check = editor.in_path if in_path_fn is None else in_path_fn
+    choices = [EditorChoice(kind="auto", label=None, command=None, installed=False)]
+    if check("hx"):
+        choices.append(EditorChoice(kind="helix", label=None, command="hx", installed=True))
+    elif check("helix"):
+        choices.append(EditorChoice(kind="helix", label=None, command="helix", installed=True))
+    else:
+        choices.append(EditorChoice(kind="helix", label=None, command="hx", installed=False))
+    for binary, name in (
+        ("nvim", "Neovim"),
+        ("vim", "Vim"),
+        ("micro", "micro"),
+        ("kak", "Kakoune"),
+        ("emacs", "Emacs"),
+        ("nano", "nano"),
+    ):
+        if check(binary):
+            choices.append(EditorChoice(kind="other", label=name, command=binary, installed=True))
+    return choices
+
+
+def detect_auto_editor(
+    visual: str | None = None,
+    env_editor: str | None = None,
+    in_path_fn: Callable[[str], bool] | None = None,
+) -> str | None:
+    """Ce que donnerait la résolution automatique (`$VISUAL`, `$EDITOR`, puis Helix)."""
+    resolved = editor.resolve(None, visual, env_editor, in_path_fn)
+    return " ".join(resolved) if resolved else None
+
+
+def detect_auto_editor_from_env() -> str | None:
+    resolved = editor.resolve_from_env(None)
+    return " ".join(resolved) if resolved else None
+
+
+def _initial_editor_index(choices: Sequence[EditorChoice], current_editor: Sequence[str] | None) -> int:
+    if not current_editor or len(current_editor) != 1:
+        return 0
+    cmd = current_editor[0]
+    for idx, choice in enumerate(choices):
+        if choice.command == cmd:
+            return idx
+    if cmd in ("hx", "helix"):
+        for idx, choice in enumerate(choices):
+            if choice.kind == "helix":
+                return idx
+    return 0
+
+
 @dataclass
 class SetupOutcome:
     language_setting: str
@@ -113,6 +177,12 @@ class SetupOutcome:
     theme_id: str
     agents_enabled: bool
     instruction_files_to_write: list[Path]
+    editor: str | None = None
+    # Vrai si l'utilisateur garde sa valeur actuelle de `editor` : rien n'est réécrit.
+    editor_keep: bool = False
+
+    def editor_toml(self) -> str | None:
+        return f'"{self.editor}"' if self.editor else None
 
 
 @dataclass
@@ -135,6 +205,10 @@ class SetupState:
         current_agents: bool,
         themes_dict: dict | None = None,
         instruction_items: list[InstructionItem] | None = None,
+        current_editor: Sequence[str] | None = None,
+        editor_choices: list[EditorChoice] | None = None,
+        auto_editor: str | None | object = _UNSET,
+        distro: str | None | object = _UNSET,
     ):
         self.first_run = first_run
         self.step = Step.LANGUAGE
@@ -152,6 +226,20 @@ class SetupState:
         self.theme_id = self.original_theme_id
         self.agents_enabled = bool(current_agents)
         self.instruction_items = list(instruction_items) if instruction_items is not None else []
+        self.editor_choices = list(editor_choices) if editor_choices is not None else collect_editor_choices()
+        self.editor_idx = _initial_editor_index(self.editor_choices, current_editor)
+        # Valeur actuelle hors liste (options, modèle, éditeur hors liste) : proposée et
+        # présélectionnée pour ne pas l'effacer.
+        if self.editor_idx == 0 and current_editor and any(a.strip() for a in current_editor):
+            current = EditorChoice(kind="current", label=None, command=editor.shell_line(list(current_editor)), installed=True)
+            self.editor_choices.insert(min(1, len(self.editor_choices)), current)
+            self.editor_idx = min(1, len(self.editor_choices) - 1)
+        self.auto_editor: str | None = (
+            detect_auto_editor_from_env() if auto_editor is _UNSET else auto_editor  # type: ignore[assignment]
+        )
+        self.distro: str | None = (
+            editor.distro_from_system() if distro is _UNSET else distro  # type: ignore[assignment]
+        )
 
     def preview_lang(self) -> str:
         return resolve_language(self.language_choice, self.system_lang)
@@ -176,6 +264,18 @@ class SetupState:
         item.checked = (not item.checked) if checked is None else bool(checked)
         return item.checked
 
+    def selected_editor(self) -> EditorChoice:
+        return self.editor_choices[self.editor_idx]
+
+    def select_editor(self, index: int) -> EditorChoice:
+        if 0 <= index < len(self.editor_choices):
+            self.editor_idx = index
+        return self.selected_editor()
+
+    def helix_install_needed(self) -> bool:
+        choice = self.selected_editor()
+        return choice.kind == "helix" and not choice.installed
+
     def back(self) -> bool:
         if self.step == Step.LANGUAGE:
             return False
@@ -194,6 +294,9 @@ class SetupState:
             if self.agents_enabled
             else []
         )
+        selected = self.selected_editor() if self.editor_choices else None
+        editor_keep = selected is not None and selected.kind == "current"
+        selected_ed = None if editor_keep or selected is None else selected.command
         return SetupOutcome(
             language_setting=self.language_choice,
             language_toml=language_toml_literal(self.language_choice),
@@ -201,6 +304,8 @@ class SetupState:
             theme_id=self.theme_id,
             agents_enabled=self.agents_enabled,
             instruction_files_to_write=to_write,
+            editor=selected_ed,
+            editor_keep=editor_keep,
         )
 
     def cancel(self) -> SetupCancel:
@@ -224,6 +329,8 @@ def apply_setup_outcome(
             [
                 ("language", outcome.language_toml),
                 ("agents", "true" if outcome.agents_enabled else "false"),
+                # « Garder la valeur actuelle » : la clé `editor` n'est ni réécrite ni retirée.
+                *([] if outcome.editor_keep else [("editor", outcome.editor_toml())]),
             ],
         )
     except (ValueError, OSError) as exc:
