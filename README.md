@@ -102,6 +102,7 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 | **Navigate panes / tabs** | `Alt+Shift+Arrows` / `Alt+Shift+N` · `P` |
 | **Label links, paths & commits** | `Alt+Shift+U` (`Ctrl+click` with mouse) |
 | **Agents / Git / Files / Sidebar** | `Alt+Shift+A` / `G` / `F` / `B` |
+| **Quick open / search project** | `Alt+Shift+L` / `Alt+Shift+M` |
 | **Help / quit** | `Alt+Shift+H` / `Alt+Shift+Q` |
 
 <details>
@@ -111,20 +112,22 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 | Action | Input |
 | :--- | :--- |
 | Search terminal history | `Alt+Shift+S` |
+| Quick open file (`:line`) / search in project | `Alt+Shift+L` / `Alt+Shift+M` (`Enter` / `Alt+Enter` via `path_links`, `Ctrl+R` regex) |
 | Scroll history | `Shift+PgUp` / `Shift+PgDn` · `Shift+Home` / `Shift+End` · Wheel |
 | New line in Claude Code (while running) | `Shift+Enter` (or `Alt+Enter`) |
 | Next / previous project / add project | `Alt+Shift+PgDn` / `Alt+Shift+PgUp` / `Alt+Shift+O` |
 | Focus commit message / refresh git | `Alt+Shift+C` / `Alt+Shift+R` |
 | Select text / word / line / extend | Drag / Double-click / Triple-click / `Shift+click` |
 | Select inside mouse-aware apps (`vim`, `claude`) | `Shift+drag` |
-| Open URL, file path (`:line:col`), or commit | `Ctrl+click` |
-| Terminal menu / paste last selection | Right-click (`Shift+right-click` in mouse apps) / Middle-click |
+| Open URL, file path (`:line:col`), or commit | `Ctrl+click` (preview or editor via `path_links`) |
+| Terminal menu (incl. *Open in editor* on paths) / paste selection | Right-click (`Shift+right-click` in mouse apps) / Middle-click |
 | Rename / reorder a tab | Double-click / Drag the tab |
 
 #### Git panel (`Alt+Shift+G`, `Esc` to return to terminal)
 | Key | Action |
 | :--- | :--- |
 | `Tab` · `↑` `↓` · `Enter` | Next section · move · open (project, diff, file, commit) |
+| `e` | Open the selected file or diff in your editor (first changed line for Git changes) |
 | `-` | Collapse or expand the focused card |
 | `t` · `T` · `←` `→` | Switch tab (Changes / Files / Markdown) · collapse / expand folder |
 | `Space` (or `s`) · `u` · `a` · `A` | Stage / unstage · unstage · stage all · unstage all |
@@ -138,6 +141,7 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 | :--- | :--- |
 | `↑` `↓` · `j` `k` · `PgUp` `PgDn` · `Space` | Scroll line / page |
 | `Home` · `End` · `g` `G` | Top / bottom (follows end as file grows) |
+| `e` | Open the displayed file in your editor (visible or targeted line for plain text) |
 | `Esc` · `q` · `Alt+Shift+←` | Close preview · back to terminal |
 
 </details>
@@ -156,6 +160,12 @@ Optional settings live in `~/.config/sidetty/config.toml` (shared by both flavou
 | `agents_retention_days` | Both | Days to keep finished generic agent logs (min `1`) | `7` |
 | `restore_session` | Both | Restore terminal tabs, splits, and folders on restart | `true` |
 | `commit_message_command` | Both | Command (string or list) receiving prompt + diff on stdin | Claude Haiku / unset |
+| `editor` | Both | Editor command (string, list, or `{file}:{line}:{col}` template) | `$VISUAL` › `$EDITOR` › `hx` |
+| `editor_placement` | Both | Where to open the editor: `"split"` (right) or `"tab"` (new tab) | `"split"` |
+| `editor_reuse` | Both | Reuse the project's running editor instead of opening a new pane | `true` |
+| `path_links` | Both | Action for `Ctrl+click`, lowercase hints, quick open and search: `"preview"` or `"editor"` | `"preview"` |
+| `[[commands]]` | Both | Custom commands for the palette (`name`, `run`, optional `placement`: `"tab"` or `"split"`) | None |
+| `worktree_prefill` | Both | Command pre-filled without Enter in the first terminal of a newly created worktree (e.g. `"claude"`) | Unset |
 | `font` | Desktop | Monospace font (e.g. `"JetBrains Mono 12"`) | System monospace |
 | `theme` | Desktop | Window theme: `"system"`, `"dark"`, or `"light"` | `"system"` |
 | `SIDETTY_NO_SETUP` | Both (env) | Any non-empty value skips the first-run setup assistant | Unset |
@@ -175,12 +185,29 @@ agents_retention_days = 7      # both flavours (min: 1)
 restore_session = true         # both flavours
 # commit_message_command = "codex exec -"
 # commit_message_command = ["codex", "exec", "-"]
+# editor = "hx"                  # both flavours: string, list, or template with {file}/{line}/{col}
+editor_placement = "split"     # both flavours: "split" or "tab"
+editor_reuse = true            # both flavours
+path_links = "preview"         # both flavours: "preview" or "editor"
+# worktree_prefill = "claude"  # both flavours: pre-filled without Enter in a new worktree
+
+# [[commands]]
+# name = "Docker"
+# run = "lazydocker"
+#
+# [[commands]]
+# name = "Watch tests"
+# run = "bacon test"
+# placement = "split"          # "tab" (default) or "split"
 ```
 
 </details>
 
 ## Good to Know
 
+- **Editor & Helix:** Opening a file passes `file:line:col` to Helix (and `+line` to Vim/Neovim, Kakoune, micro, Emacs, nano, or your `{file}:{line}:{col}` template) in a fresh shell pane, and reuses the project's running editor when `editor_reuse = true`. While Helix (`hx`/`helix`) is in the foreground, `Alt+Shift+U` and `Alt+Shift+C` are passed through to it (use the palette, `Ctrl+click`, or `c` in the Git panel instead).
+- **Project search (`rg`):** Project-wide search (`Alt+Shift+M`) uses [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) if it is in your `PATH`, and falls back to `git grep` inside Git repositories. Outside a Git repository, install `rg` to search file contents.
+- **Worktrees:** Each Git worktree opens as a sidetty project, indented with `⎇` under its main repository when open. Create, open, or remove a worktree from the palette (`Project: new / open / remove the worktree…`) or with `Ctrl+W` in the branches window (`Enter` on a branch checked out elsewhere opens its worktree). The default folder follows `<repo>.<branch>`, removal runs `git worktree remove` without `--force` and keeps the branch.
 - **Agents & docs:** Full agent launcher and file protocol specification in [docs/agents.md](docs/agents.md) ([français](docs/agents.fr.md)).
 - **Preview limits:** Read-only CommonMark/GFM (tables, task lists, strikethrough, YAML front matter); files over 2 MiB and binary files are skipped.
 - **Host terminal tips:** Some terminals intercept `Shift+PgUp/PgDn` (use mouse wheel or `Alt+Shift+S` search); `Shift+Enter` inside TUI panes requires kitty keyboard protocol support (otherwise use `Alt+Enter`).
@@ -198,7 +225,7 @@ gtk/      desktop app (Python, GTK 4, libadwaita, VTE)
 tui/      terminal flavour (Rust, ratatui, alacritty_terminal)
 themes/   colour themes shared by both
 i18n/     translations shared by both
-tests/    shared parity test fixtures (agents, Markdown, config.toml, links)
+tests/    shared parity test fixtures (agents, Markdown, config.toml, links, editor, fuzzy, search, worktrees)
 docs/     build guides, agents protocol, screenshots, logo
 ```
 

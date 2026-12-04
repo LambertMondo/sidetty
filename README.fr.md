@@ -102,6 +102,7 @@ sidetty-tui agent --name "Relecture" -- <cmd> # suit un outil en arrière-plan d
 | **Panneau voisin / onglet suivant · précédent** | `Alt+Maj+Flèches` / `Alt+Maj+N` · `P` |
 | **Étiqueter liens, chemins et commits** | `Alt+Maj+U` (`Ctrl+clic` à la souris) |
 | **Agents / Git / Fichiers / Barre latérale** | `Alt+Maj+A` / `G` / `F` / `B` |
+| **Ouvrir un fichier / rechercher** | `Alt+Maj+L` / `Alt+Maj+M` |
 | **Aide / quitter** | `Alt+Maj+H` / `Alt+Maj+Q` |
 
 <details>
@@ -111,20 +112,22 @@ sidetty-tui agent --name "Relecture" -- <cmd> # suit un outil en arrière-plan d
 | Action | Touches / Souris |
 | :--- | :--- |
 | Rechercher dans l'historique | `Alt+Maj+S` |
+| Ouverture rapide (`:ligne`) / recherche dans le projet | `Alt+Maj+L` / `Alt+Maj+M` (`Entrée` / `Alt+Entrée` selon `path_links`, `Ctrl+R` regex) |
 | Faire défiler l'historique | `Maj+PgPréc` / `Maj+PgSuiv` · `Maj+Début` / `Maj+Fin` · Molette |
 | Saut de ligne dans Claude Code (pendant qu'il tourne) | `Maj+Entrée` (ou `Alt+Entrée`) |
 | Projet suivant / précédent / ajouter un projet | `Alt+Maj+PgSuiv` / `Alt+Maj+PgPréc` / `Alt+Maj+O` |
 | Message de commit / actualiser git | `Alt+Maj+C` / `Alt+Maj+R` |
 | Sélectionner texte / mot / ligne / étendre | Glisser / Double-clic / Triple-clic / `Maj+clic` |
 | Sélectionner dans un programme utilisant la souris (`vim`, `claude`) | `Maj+glisser` |
-| Ouvrir une URL, un chemin (`:ligne:col`) ou un commit | `Ctrl+clic` |
-| Menu du terminal / coller la dernière sélection | Clic droit (`Maj+clic droit` si souris captée) / Clic milieu |
+| Ouvrir une URL, un chemin (`:ligne:col`) ou un commit | `Ctrl+clic` (aperçu ou éditeur selon `path_links`) |
+| Menu du terminal (dont *Ouvrir dans l'éditeur* sur un chemin) / coller la sélection | Clic droit (`Maj+clic droit` si souris captée) / Clic milieu |
 | Renommer / réordonner un onglet | Double-clic / Glisser l'onglet |
 
 #### Panneau Git (`Alt+Maj+G`, `Échap` pour revenir au terminal)
 | Touche | Action |
 | :--- | :--- |
 | `Tab` · `↑` `↓` · `Entrée` | Section suivante · se déplacer · ouvrir (projet, diff, fichier, commit) |
+| `e` | Ouvrir le fichier ou le diff sélectionné dans l'éditeur (premier bloc modifié pour Git) |
 | `-` | Replier ou déplier la carte active |
 | `t` · `T` · `←` `→` | Changer d'onglet (Modifs / Fichiers / Markdown) · replier / déplier un dossier |
 | `Espace` (ou `s`) · `u` · `a` · `A` | Indexer / retirer · retirer · tout indexer · tout retirer |
@@ -138,6 +141,7 @@ sidetty-tui agent --name "Relecture" -- <cmd> # suit un outil en arrière-plan d
 | :--- | :--- |
 | `↑` `↓` · `j` `k` · `PgPréc` `PgSuiv` · `Espace` | Défiler d'une ligne / d'une page |
 | `Début` · `Fin` · `g` `G` | Haut / bas (suit la fin quand le fichier grandit) |
+| `e` | Ouvrir le fichier affiché dans l'éditeur (ligne visible ou ciblée pour du texte brut) |
 | `Échap` · `q` · `Alt+Maj+←` | Fermer l'aperçu · revenir au terminal |
 
 </details>
@@ -156,6 +160,12 @@ Facultatif : `~/.config/sidetty/config.toml` (partagé par les deux versions), a
 | `agents_retention_days` | Les deux | Jours de rétention des journaux d'agents terminés (min `1`) | `7` |
 | `restore_session` | Les deux | Restaure les onglets, divisions et dossiers au redémarrage | `true` |
 | `commit_message_command` | Les deux | Commande (chaîne ou liste) recevant consigne + diff sur stdin | Claude Haiku / non défini |
+| `editor` | Les deux | Commande d'éditeur (chaîne, liste ou modèle `{file}:{line}:{col}`) | `$VISUAL` › `$EDITOR` › `hx` |
+| `editor_placement` | Les deux | Où ouvrir l'éditeur : `"split"` (division à droite) ou `"tab"` (nouvel onglet) | `"split"` |
+| `editor_reuse` | Les deux | Réutilise l'éditeur déjà ouvert dans le projet au lieu d'ouvrir un panneau | `true` |
+| `path_links` | Les deux | Action de `Ctrl+clic`, étiquettes, ouverture rapide et recherche : `"preview"` ou `"editor"` | `"preview"` |
+| `[[commands]]` | Les deux | Commandes personnalisées dans la palette (`name`, `run`, `placement` facultatif : `"tab"` ou `"split"`) | Aucune |
+| `worktree_prefill` | Les deux | Commande préremplie sans Entrée dans le premier terminal d'un worktree créé (ex. `"claude"`) | Non défini |
 | `font` | Bureau | Police à chasse fixe (ex. `"JetBrains Mono 12"`) | Police système |
 | `theme` | Bureau | Thème de fenêtre : `"system"`, `"dark"` ou `"light"` | `"system"` |
 | `SIDETTY_NO_SETUP` | Les deux (env) | Toute valeur non vide saute l'assistant de premier lancement | Non définie |
@@ -175,12 +185,29 @@ agents_retention_days = 7      # les deux versions (min : 1)
 restore_session = true         # les deux versions
 # commit_message_command = "codex exec -"
 # commit_message_command = ["codex", "exec", "-"]
+# editor = "hx"                  # les deux versions : chaîne, liste ou modèle avec {file}/{line}/{col}
+editor_placement = "split"     # les deux versions : "split" ou "tab"
+editor_reuse = true            # les deux versions
+path_links = "preview"         # les deux versions : "preview" ou "editor"
+# worktree_prefill = "claude"  # les deux versions : prérempli sans Entrée dans un nouveau worktree
+
+# [[commands]]
+# name = "Docker"
+# run = "lazydocker"
+#
+# [[commands]]
+# name = "Tests en continu"
+# run = "bacon test"
+# placement = "split"          # "tab" (défaut) ou "split"
 ```
 
 </details>
 
 ## À savoir
 
+- **Éditeur et Helix :** l'ouverture transmet `fichier:ligne:col` à Helix (et `+ligne` à Vim/Neovim, Kakoune, micro, Emacs, nano, ou ton modèle `{file}:{line}:{col}`) dans un shell neuf, et réutilise l'éditeur déjà ouvert dans le projet quand `editor_reuse = true`. Tant que Helix (`hx`/`helix`) est au premier plan, `Alt+Maj+U` et `Alt+Maj+C` lui sont laissés (les étiquettes et le message de commit restent accessibles via la palette, `Ctrl+clic` ou `c` dans le panneau Git).
+- **Recherche dans le projet (`rg`) :** la recherche dans le contenu (`Alt+Maj+M`) utilise [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) s'il est dans le `PATH`, sinon `git grep` dans les dépôts Git. Hors d'un dépôt Git, installe `rg` pour chercher dans les fichiers.
+- **Worktrees :** chaque worktree Git s'ouvre comme un projet sidetty, indenté avec `⎇` sous son dépôt principal s'il est ouvert. Crée, ouvre ou supprime un worktree depuis la palette (`Projet : nouveau / ouvrir / supprimer le worktree…`) ou avec `Ctrl+W` dans la fenêtre des branches (`Entrée` sur une branche active ailleurs ouvre son worktree). Le dossier par défaut suit `<dépôt>.<branche>`, la suppression passe par `git worktree remove` sans `--force` et conserve la branche.
 - **Agents et protocole :** spécification complète du lanceur et du protocole fichiers dans [docs/agents.fr.md](docs/agents.fr.md) ([english](docs/agents.md)).
 - **Limites de l'aperçu :** Markdown CommonMark/GFM en lecture seule (tables, cases à cocher, texte barré, métadonnées YAML) ; les fichiers de plus de 2 Mio et les binaires ne sont pas affichés.
 - **Terminaux hôtes :** certains terminaux gardent `Maj+PgPréc/PgSuiv` pour eux (utilise la molette ou la recherche `Alt+Maj+S`) ; `Maj+Entrée` dans les panneaux TUI demande le protocole clavier de kitty (sinon `Alt+Entrée`).
@@ -198,7 +225,7 @@ gtk/      application de bureau (Python, GTK 4, libadwaita, VTE)
 tui/      version terminal (Rust, ratatui, alacritty_terminal)
 themes/   thèmes de couleurs partagés par les deux
 i18n/     traductions partagées par les deux
-tests/    données de test partagées (agents, Markdown, config.toml, liens)
+tests/    données de test partagées (agents, Markdown, config.toml, liens, éditeur, fuzzy, recherche, worktrees)
 docs/     guides de compilation, protocole des agents, captures, logo
 ```
 
