@@ -1199,6 +1199,27 @@ impl App {
                     Line::from(Span::styled(i18n::tr("Entrée ou Alt+Maj+T : nouveau terminal"), dim())),
                 ];
                 f.render_widget(Paragraph::new(text).centered(), Rect::new(content.x, y, content.width, 2.min(content.bottom().saturating_sub(y))));
+                // Boutons : rouvrir un terminal, ou quitter sidetty (sa fenêtre peut être un onglet
+                // parmi d'autres du terminal hôte, qu'on ne veut pas fermer pour autant).
+                let by = y + 3;
+                if by < content.bottom() {
+                    let buttons = [
+                        (Action::NewTab, format!(" {} ", i18n::tr("Nouveau terminal (Entrée)")), Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)),
+                        (Action::Quit, format!(" {} ", i18n::tr("Quitter sidetty (Alt+Maj+Q)")), Style::new().fg(Color::Black).bg(Color::Gray).add_modifier(Modifier::BOLD)),
+                    ];
+                    let gap = 3u16;
+                    let total: u16 = buttons.iter().map(|(_, l, _)| l.width() as u16).sum::<u16>() + gap;
+                    let mut x = content.x + content.width.saturating_sub(total) / 2;
+                    for (action, label, style) in buttons {
+                        let w = (label.width() as u16).min(content.right().saturating_sub(x));
+                        if w == 0 {
+                            break;
+                        }
+                        f.buffer_mut().set_stringn(x, by, &label, w as usize, style);
+                        self.hit.buttons.push((action, Rect::new(x, by, w, 1)));
+                        x += w + gap;
+                    }
+                }
             }
             Some(Tab::Doc { subtitle, lines, scroll, loading, .. }) => {
                 let [head, text] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);

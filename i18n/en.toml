@@ -768,6 +768,8 @@
 "fermer" = "close"
 "Masquer" = "Hide"
 "Réessayer" = "Retry"
+"Nouveau terminal (Entrée)" = "New terminal (Enter)"
+"Quitter sidetty (Alt+Maj+Q)" = "Quit sidetty (Alt+Shift+Q)"
 "editor ignoré : {err}" = "editor ignored: {err}"
 "editor invalide : utilisation de l'éditeur par défaut" = "invalid editor: using the default editor"
 "editor_placement inconnu (« {val} ») : utilisation de « split »" = "unknown editor_placement (\"{val}\"): using \"split\""

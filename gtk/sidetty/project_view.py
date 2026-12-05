@@ -68,7 +68,14 @@ class ProjectView(Gtk.Box):
         button.add_css_class("pill")
         button.add_css_class("suggested-action")
         button.connect("clicked", lambda *_: self.new_tab())
-        for widget in (title, hint, button):
+        # Quitter sidetty sans avoir à connaître le raccourci (comme la version terminal).
+        quit_button = Gtk.Button(label=tr("Quitter sidetty"), tooltip_text=tr("Alt+Maj+Q"))
+        quit_button.add_css_class("pill")
+        quit_button.connect("clicked", lambda *_: self.window.close())
+        buttons = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        buttons.append(button)
+        buttons.append(quit_button)
+        for widget in (title, hint, buttons):
             empty.append(widget)
 
         # État des onglets (repos, programme lancé, au travail) et fin des commandes longues :
