@@ -1596,6 +1596,11 @@ impl App {
         editor::passthrough_keys(pane.foreground_cached().as_deref()).contains(c.to_ascii_uppercase())
     }
 
+    /// Coloration syntaxique de l'aperçu (réglage `syntax_highlight`).
+    pub fn syntax_highlight(&self) -> bool {
+        self.settings.syntax_highlight
+    }
+
     /// Onglet « Installer Helix » avec la commande d'installation de la distribution déjà tapée,
     /// sans Entrée : il reste à appuyer sur Entrée et à donner son mot de passe. `missing` : on y
     /// arrive parce qu'aucun éditeur n'a été trouvé.

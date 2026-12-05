@@ -9,6 +9,7 @@ from gi.repository import Gdk, GLib, Gtk, Pango
 
 from . import editor as editor_mod
 from . import files as files_mod
+from . import highlight as highlight_mod
 from . import markdown as md_mod
 from .i18n import tr
 from .util import run_async
@@ -500,12 +501,19 @@ class PreviewPanel(Gtk.Box):
         close_btn.add_css_class("flat")
         close_btn.add_css_class("mini-button")
         close_btn.connect("clicked", lambda *_: self.close_preview())
+        # Bouton « ouvrir dans l'éditeur » : visible pour qu'on n'ait pas à deviner la touche `e`.
+        self.edit_btn = Gtk.Button(label=tr("✎ éditeur (e)"), tooltip_text=tr("Éditeur : ouvrir le fichier affiché"), valign=Gtk.Align.CENTER)
+        self.edit_btn.add_css_class("flat")
+        self.edit_btn.add_css_class("mini-button")
+        self.edit_btn.set_action_name("win.editor-open-viewed")
         header.append(self.path_label)
         header.append(self.deleted_label)
+        header.append(self.edit_btn)
         header.append(close_btn)
 
         self.buffer = Gtk.TextBuffer()
         self._install_tags()
+        self._highlight_tags = {}
 
         self.view = Gtk.TextView(
             buffer=self.buffer,
@@ -539,6 +547,30 @@ class PreviewPanel(Gtk.Box):
     def apply_theme(self, dark: bool) -> None:
         """Adapte les couleurs des tags au thème clair ou sombre actif."""
         apply_markdown_theme(self.buffer, dark)
+        for index, tag in self._highlight_tags.items():
+            tag.set_property("foreground", self._highlight_color(index))
+
+    def _highlight_color(self, index: int) -> str:
+        """Couleur d'un indice de la palette du thème ; `highlight.DIM` : texte atténué (mélange
+        du texte et du fond, comme le rendu « atténué » d'un terminal)."""
+        colors = self.window.terminal_colors()
+        if index != highlight_mod.DIM:
+            return colors["palette"][index]
+        fg = Gdk.RGBA()
+        bg = Gdk.RGBA()
+        if not (fg.parse(colors["foreground"]) and bg.parse(colors["background"])):
+            return colors["foreground"]
+        mix = [round(255 * (0.6 * a + 0.4 * b)) for a, b in ((fg.red, bg.red), (fg.green, bg.green), (fg.blue, bg.blue))]
+        return "#{:02x}{:02x}{:02x}".format(*mix)
+
+    def _highlight_tag(self, index: int) -> Gtk.TextTag:
+        """Tag de coloration pour un indice de la palette du thème (créé à la première demande)."""
+        tag = self._highlight_tags.get(index)
+        if tag is None:
+            name = "hl-dim" if index == highlight_mod.DIM else f"hl-{index}"
+            tag = self.buffer.create_tag(name, foreground=self._highlight_color(index))
+            self._highlight_tags[index] = tag
+        return tag
 
     # -- gestion par projet -------------------------------------------------- #
 
@@ -594,6 +626,7 @@ class PreviewPanel(Gtk.Box):
         self.path_label.set_label(rel_path)
         self.path_label.set_tooltip_text(rel_path)
         self.deleted_label.set_visible(False)
+        self.edit_btn.set_visible(True)
         self.set_visible(True)
         if not was_visible:
             self.window.on_preview_shown()
@@ -684,11 +717,17 @@ class PreviewPanel(Gtk.Box):
         self._token = token
         self._inflight = True
 
+        highlight_on = bool(self.window.settings.get("syntax_highlight", True))
+
         def work():
             stamp = files_mod.file_stamp(full_path)
             data = files_mod.read_preview(full_path)
             blocks = md_mod.parse(data.text) if data.kind == "text" and data.is_markdown else None
-            return data, blocks, stamp
+            # Coloration calculée ici, hors du fil de l'interface (même texte que celui affiché).
+            spans = None
+            if highlight_on and data.kind == "text" and not data.is_markdown:
+                spans = highlight_mod.spans(data.text.replace("\t", "    "), full_path)
+            return data, blocks, stamp, spans
 
         def done(result, error):
             if self._token is not token:
@@ -696,11 +735,12 @@ class PreviewPanel(Gtk.Box):
             self._inflight = False
             if error is not None or result is None:
                 return
-            data, blocks, stamp = result
+            data, blocks, stamp, spans = result
             self._stamp = stamp
             self._deleted = False
             self.deleted_label.set_visible(False)
-            self._render_data(data, blocks)
+            self.edit_btn.set_visible(True)
+            self._render_data(data, blocks, spans)
             if self._scroll_to_target:
                 self._scroll_to_target = False
                 target = self._target_line
@@ -721,7 +761,7 @@ class PreviewPanel(Gtk.Box):
 
         run_async(work, done)
 
-    def _render_data(self, data: files_mod.PreviewData, blocks: list[dict] | None) -> None:
+    def _render_data(self, data: files_mod.PreviewData, blocks: list[dict] | None, spans=None) -> None:
         if data.kind == "text":
             self._is_markdown = data.is_markdown
             self._is_plain_text = not data.is_markdown
@@ -733,6 +773,12 @@ class PreviewPanel(Gtk.Box):
                 self._last_blocks = None
                 self.view.set_monospace(True)
                 self.buffer.set_text(data.text.replace("\t", "    "))
+                for start, end, index in spans or ():
+                    self.buffer.apply_tag(
+                        self._highlight_tag(index),
+                        self.buffer.get_iter_at_offset(start),
+                        self.buffer.get_iter_at_offset(end),
+                    )
                 target = self._target_line
                 if target is not None and 1 <= target <= len(data.text.splitlines()):
                     ok, start_it = self.buffer.get_iter_at_line(target - 1)
@@ -783,6 +829,7 @@ class PreviewPanel(Gtk.Box):
             if not self._deleted:
                 self._deleted = True
                 self.deleted_label.set_visible(True)
+                self.edit_btn.set_visible(False)
             return True
         if self._deleted or stamp != self._stamp:
             adj = self.scroller.get_vadjustment()

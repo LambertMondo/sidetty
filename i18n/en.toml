@@ -731,6 +731,7 @@
 "Ouvrir dans l'éditeur" = "Open in editor"
 "Éditeur introuvable : {name}" = "Editor not found: {name}"
 "Éditeur : ouvrir le fichier affiché" = "Editor: open the displayed file"
+"✎ éditeur (e)" = "✎ editor (e)"
 "Éditeur : ouvrir le projet" = "Editor: open the project"
 "Éditeur : installer Helix…" = "Editor: install Helix…"
 "Installer Helix" = "Install Helix"

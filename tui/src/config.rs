@@ -31,6 +31,8 @@ pub struct Settings {
     pub editor_placement: Placement,
     pub editor_reuse: bool,
     pub path_links: PathLinks,
+    /// Coloration syntaxique de l'aperçu (moteur de bat) ; `false` = texte brut.
+    pub syntax_highlight: bool,
     pub commands: Vec<UserCommand>,
     pub worktree_prefill: Option<String>,
 }
@@ -91,6 +93,7 @@ impl Default for Settings {
             editor_placement: Placement::Split,
             editor_reuse: true,
             path_links: PathLinks::Preview,
+            syntax_highlight: true,
             commands: Vec::new(),
             worktree_prefill: None,
         }
@@ -271,6 +274,9 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
 
     if let Some(b) = table.get("editor_reuse").and_then(|v| v.as_bool()) {
         settings.editor_reuse = b;
+    }
+    if let Some(b) = table.get("syntax_highlight").and_then(|v| v.as_bool()) {
+        settings.syntax_highlight = b;
     }
 
     settings.path_links = parse_choice(
@@ -682,6 +688,7 @@ mod tests {
             editor_placement = "Tab"
             editor_reuse = false
             path_links = "editor"
+            syntax_highlight = false
             "#,
         )
         .unwrap();
@@ -690,6 +697,7 @@ mod tests {
         assert_eq!(s.editor_placement, Placement::Tab);
         assert!(!s.editor_reuse);
         assert_eq!(s.path_links, PathLinks::Editor);
+        assert!(!s.syntax_highlight);
 
         let s = parse(r#"editor = ["hx", "{file}:{line}"]"#).unwrap().0;
         assert_eq!(s.editor, Some(vec!["hx".into(), "{file}:{line}".into()]));

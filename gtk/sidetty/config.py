@@ -76,6 +76,8 @@ DEFAULT_SETTINGS = {
     "editor_reuse": True,
     # Action sur Ctrl+clic et étiquettes sur un chemin : "preview" ou "editor".
     "path_links": "preview",
+    # Coloration syntaxique de l'aperçu (texte brut si faux).
+    "syntax_highlight": True,
     # Commandes personnalisées (tables [[commands]] : name, run, placement).
     "commands": [],
     # Commande préremplie (sans Entrée) dans le premier terminal d'un worktree créé.
@@ -170,6 +172,8 @@ def load_settings(config_dir=None):
     )
     if not isinstance(settings.get("editor_reuse"), bool):
         settings["editor_reuse"] = DEFAULT_SETTINGS["editor_reuse"]
+    if not isinstance(settings.get("syntax_highlight"), bool):
+        settings["syntax_highlight"] = DEFAULT_SETTINGS["syntax_highlight"]
     settings["path_links"] = _parse_choice(
         settings.get("path_links"),
         ("preview", "editor"),

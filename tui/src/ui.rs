@@ -20,6 +20,7 @@ use crate::config::PathLinks;
 use crate::editor;
 use crate::files::{self, PreviewData};
 use crate::git::{Group, RefKind};
+use crate::highlight;
 use crate::i18n;
 use crate::layout::Dir;
 use crate::logo::{self, Tone};
@@ -1255,8 +1256,11 @@ impl App {
         let buf = f.buffer_mut();
         buf.set_string(head.x, head.y, " ".repeat(head.width as usize), header_bg);
         let close_w: u16 = 3;
+        // Bouton « ouvrir dans l'éditeur » : visible pour qu'on n'ait pas à deviner la touche `e`.
+        let edit_label = format!(" {} ", i18n::tr("✎ éditeur (e)"));
+        let edit_w = if deleted || (head.width as usize) < edit_label.width() + 24 { 0 } else { edit_label.width() as u16 };
         let suffix = if deleted { format!(" {}", i18n::tr("(supprimé)")) } else { String::new() };
-        let path_budget = (head.width as usize).saturating_sub(close_w as usize + 2 + suffix.width());
+        let path_budget = (head.width as usize).saturating_sub(close_w as usize + edit_w as usize + 2 + suffix.width());
         let shown_path = fit_start(&rel_path, path_budget);
         if head.width > close_w + 1 {
             buf.set_string(head.x + 1, head.y, &shown_path, header_bg);
@@ -1270,6 +1274,12 @@ impl App {
             let cx = head.right() - close_w;
             buf.set_string(cx, head.y, " × ", header_bg);
             self.hit.viewer_close = Some(Rect::new(cx, head.y, close_w, 1));
+            if edit_w > 0 {
+                let ex = cx - edit_w;
+                let edit_style = if focused { header_bg } else { header_bg.fg(ACCENT) };
+                buf.set_string(ex, head.y, &edit_label, edit_style);
+                self.hit.buttons.push((Action::EditorOpenViewed, Rect::new(ex, head.y, edit_w, 1)));
+            }
         }
 
         if body.height == 0 || body.width == 0 {
@@ -1280,6 +1290,7 @@ impl App {
         let useful_w = inner.width as usize;
         let height = inner.height as usize;
 
+        let highlight_on = self.syntax_highlight();
         let Some(viewer) = self.projects[index].viewer.as_mut() else { return };
         if viewer.cache_width != useful_w || viewer.cache_version != viewer.content_version {
             viewer.line_starts.clear();
@@ -1293,7 +1304,11 @@ impl App {
                     }
                 }
                 Some(PreviewData::Text { text, is_markdown: false, .. }) => {
-                    let (mut lines, starts) = markdown::render_plain_indexed(text, useful_w);
+                    // Coloration (moteur de bat) si le langage est reconnu, sinon texte brut.
+                    let (mut lines, starts) = highlight_on
+                        .then(|| highlight::render_indexed(text, &viewer.rel_path, useful_w))
+                        .flatten()
+                        .unwrap_or_else(|| markdown::render_plain_indexed(text, useful_w));
                     let source_count = text.lines().count();
                     if let Some(target) = viewer.target_line {
                         if target >= 1 && target <= source_count && target <= starts.len() {

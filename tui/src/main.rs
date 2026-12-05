@@ -9,6 +9,7 @@ mod editor;
 mod files;
 mod fuzzy;
 mod git;
+mod highlight;
 mod graph;
 mod i18n;
 mod keys;
