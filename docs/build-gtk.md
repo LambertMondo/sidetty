@@ -23,19 +23,19 @@ distribution provides.
 **Ubuntu 24.04+ / Debian 13+** (tested on Ubuntu 26.04):
 
 ```sh
-sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91
+sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91 python3-pygments
 ```
 
 **Fedora 40+** (not tested by the author):
 
 ```sh
-sudo dnf install git python3-gobject python3-cairo gtk4 libadwaita vte291-gtk4
+sudo dnf install git python3-gobject python3-cairo gtk4 libadwaita vte291-gtk4 python3-pygments
 ```
 
 **Arch Linux** (not tested by the author):
 
 ```sh
-sudo pacman -S git python-gobject python-cairo gtk4 libadwaita vte4
+sudo pacman -S git python-gobject python-cairo gtk4 libadwaita vte4 python-pygments
 ```
 
 Check that everything is found:
@@ -87,7 +87,7 @@ gtk/
     window.py        main window, projects, git refresh, palette, themes
     first_run.py     first-run assistant logic (no gi)
     config_edit.py   targeted config.toml writer (no gi)
-    setup_window.py  first-run assistant GTK window (5 steps, live previews)
+    setup_window.py  first-run assistant GTK window (6 steps, live previews)
     project_view.py  tabs of a project (terminals, diffs)
     terminal.py      VTE terminal, splits, full-screen pane
     git_panel.py     source control: branch, sync, commit, changes, tabs

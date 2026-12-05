@@ -28,6 +28,7 @@
 - [Réglages](#réglages)
 - [À savoir](#à-savoir)
 - [Contribuer](#contribuer)
+- [Remerciements](#remerciements)
 - [Licence](#licence)
 
 ## Fonctions
@@ -79,7 +80,7 @@ sidetty-tui --version
 
 **Application de bureau (`sidetty`)** - Ubuntu 24.04+ / Debian 13+ ([guide Fedora & Arch](docs/build-gtk.fr.md) · [english](docs/build-gtk.md)) :
 ```sh
-sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91
+sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91 python3-pygments
 git clone https://github.com/LambertMondo/sidetty.git
 cd sidetty/gtk && ./install.sh
 ```
@@ -165,6 +166,8 @@ Facultatif : `~/.config/sidetty/config.toml` (partagé par les deux versions), a
 | `editor_placement` | Les deux | Où ouvrir l'éditeur : `"split"` (division à droite) ou `"tab"` (nouvel onglet) | `"split"` |
 | `editor_reuse` | Les deux | Réutilise l'éditeur déjà ouvert dans le projet au lieu d'ouvrir un panneau | `true` |
 | `path_links` | Les deux | Action de `Ctrl+clic`, étiquettes, ouverture rapide et recherche : `"preview"` ou `"editor"` | `"preview"` |
+| `syntax_highlight` | Les deux | Coloration syntaxique de l'aperçu (`false` = texte brut) | `true` |
+| `helix_download` | Les deux | Télécharger le Helix officiel quand aucun éditeur n'est trouvé (`false` = ouvrir un terminal avec la commande d'installation du système) | `true` |
 | `[[commands]]` | Les deux | Commandes personnalisées dans la palette (`name`, `run`, `placement` facultatif : `"tab"` ou `"split"`) | Aucune |
 | `worktree_prefill` | Les deux | Commande préremplie sans Entrée dans le premier terminal d'un worktree créé (ex. `"claude"`) | Non défini |
 | `font` | Bureau | Police à chasse fixe (ex. `"JetBrains Mono 12"`) | Police système |
@@ -190,6 +193,8 @@ restore_session = true         # les deux versions
 editor_placement = "split"     # les deux versions : "split" ou "tab"
 editor_reuse = true            # les deux versions
 path_links = "preview"         # les deux versions : "preview" ou "editor"
+syntax_highlight = true        # les deux versions
+helix_download = true          # les deux versions
 # worktree_prefill = "claude"  # les deux versions : prérempli sans Entrée dans un nouveau worktree
 
 # [[commands]]
@@ -206,11 +211,11 @@ path_links = "preview"         # les deux versions : "preview" ou "editor"
 
 ## À savoir
 
-- **Éditeur et Helix :** l'ouverture transmet `fichier:ligne:col` à Helix (et `+ligne` à Vim/Neovim, Kakoune, micro, Emacs, nano, ou ton modèle `{file}:{line}:{col}`) dans un shell neuf, et réutilise l'éditeur déjà ouvert dans le projet quand `editor_reuse = true`. Tant que Helix (`hx`/`helix`) est au premier plan, `Alt+Maj+U` et `Alt+Maj+C` lui sont laissés (les étiquettes et le message de commit restent accessibles via la palette, `Ctrl+clic` ou `c` dans le panneau Git). Si aucun éditeur n'est installé, sidetty ouvre un terminal avec la commande d'installation de Helix pour ta distribution déjà tapée : appuie sur `Entrée` pour la lancer (aussi depuis l'assistant de configuration et la palette, `Éditeur : installer Helix…`).
+- **Éditeur et Helix :** l'ouverture transmet `fichier:ligne:col` à Helix (et `+ligne` à Vim/Neovim, Kakoune, micro, Emacs, nano, ou ton modèle `{file}:{line}:{col}`) dans un shell neuf, et réutilise l'éditeur déjà ouvert dans le projet quand `editor_reuse = true`. Tant que Helix (`hx`/`helix`) est au premier plan, `Alt+Maj+U` et `Alt+Maj+C` lui sont laissés (les étiquettes et le message de commit restent accessibles via la palette, `Ctrl+clic` ou `c` dans le panneau Git). Si aucun éditeur n'est trouvé, sidetty télécharge la version officielle de Helix (17 Mo environ, empreinte vérifiée) dans `~/.local/share/sidetty/helix`, sans `sudo`, puis ouvre le fichier ; une fenêtre montre la progression (`Masquer` laisse le téléchargement continuer, `Annuler` l'arrête). L'assistant de configuration et la palette (`Éditeur : installer Helix…`) font de même. Ce Helix prend un thème qui suit celui de sidetty, clair ou sombre, avec les mêmes couleurs que l'aperçu ([`themes/helix.toml`](themes/helix.toml)) ; crée `~/.config/helix/config.toml` pour utiliser tes propres réglages de Helix. Avec `helix_download = false`, un terminal s'ouvre à la place avec la commande d'installation de ta distribution déjà tapée. Un Helix dans ton `PATH`, `$VISUAL`, `$EDITOR` ou `editor` passe toujours en premier.
 - **Recherche dans le projet (`rg`) :** la recherche dans le contenu (`Alt+Maj+M`) utilise [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) s'il est dans le `PATH`, sinon `git grep` dans les dépôts Git. Hors d'un dépôt Git, installe `rg` pour chercher dans les fichiers.
 - **Worktrees :** un worktree est une deuxième copie du projet sur une autre branche, pour travailler (ou lancer un agent) sans toucher à tes fichiers en cours. Chaque worktree Git s'ouvre comme un projet sidetty, indenté avec `⎇` sous son dépôt principal s'il est ouvert. Crée, ouvre ou supprime un worktree par un clic droit sur le projet, depuis la palette (`Projet : nouveau / ouvrir / supprimer le worktree…`) ou avec `Ctrl+W` dans la fenêtre des branches (`Entrée` sur une branche active ailleurs ouvre son worktree). Le dossier par défaut suit `<dépôt>.<branche>`, la suppression passe par `git worktree remove` sans `--force` et conserve la branche.
 - **Agents et protocole :** spécification complète du lanceur et du protocole fichiers dans [docs/agents.fr.md](docs/agents.fr.md) ([english](docs/agents.md)).
-- **Limites de l'aperçu :** Markdown CommonMark/GFM en lecture seule (tables, cases à cocher, texte barré, métadonnées YAML) ; les fichiers de plus de 2 Mio et les binaires ne sont pas affichés.
+- **Aperçu :** Markdown CommonMark/GFM en lecture seule (tables, cases à cocher, texte barré, métadonnées YAML) et code coloré (moteur de bat dans la version terminal, Pygments dans l'application de bureau, couleurs de ton thème ; `syntax_highlight = false` la coupe). Le bouton `✎ éditeur (e)` ouvre le fichier dans ton éditeur, à la place de l'aperçu : quand tu quittes l'éditeur, l'aperçu revient, rechargé. Les fichiers de plus de 2 Mio et les binaires ne sont pas affichés.
 - **Terminaux hôtes :** certains terminaux gardent `Maj+PgPréc/PgSuiv` pour eux (utilise la molette ou la recherche `Alt+Maj+S`) ; `Maj+Entrée` dans les panneaux TUI demande le protocole clavier de kitty (sinon `Alt+Entrée`).
 - **Identifiants Git :** push et pull utilisent ton agent SSH ou ton gestionnaire d'identifiants git existant - sidetty ne demande jamais de mot de passe.
 
@@ -231,6 +236,20 @@ docs/     guides de compilation, protocole des agents, captures, logo
 ```
 
 </details>
+
+## Remerciements
+
+sidetty s'appuie sur ces projets. Merci à leurs auteurs.
+
+| Projet | Sert à | Licence |
+| :--- | :--- | :--- |
+| [Helix](https://helix-editor.com) | Éditeur par défaut, téléchargé à la demande (version officielle) | MPL-2.0 |
+| [bat](https://github.com/sharkdp/bat), via [syntect](https://github.com/trishume/syntect) et [two-face](https://github.com/CosmicHorrorDev/two-face) | Coloration de l'aperçu (version terminal) : moteur, langages et thème `ansi` de bat ([licences des définitions de langages](https://github.com/CosmicHorrorDev/two-face/blob/main/generated/acknowledgements_full.md)) | MIT / Apache-2.0 |
+| [Pygments](https://pygments.org) | Coloration de l'aperçu (application de bureau) | BSD-2-Clause |
+| [ripgrep](https://github.com/BurntSushi/ripgrep) | Recherche dans le projet, s'il est installé | Unlicense / MIT |
+| [ratatui](https://ratatui.rs) et [alacritty_terminal](https://github.com/alacritty/alacritty) | Interface et terminaux de la version terminal | MIT / Apache-2.0 |
+| [GTK](https://gtk.org), [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/) et [VTE](https://gitlab.gnome.org/GNOME/vte) | Interface et terminaux de l'application de bureau | LGPL |
+| [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) | Aperçu Markdown | MIT |
 
 ## Licence
 

@@ -23,19 +23,19 @@ distribution fournit.
 **Ubuntu 24.04+ / Debian 13+** (testé sur Ubuntu 26.04) :
 
 ```sh
-sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91
+sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91 python3-pygments
 ```
 
 **Fedora 40+** (non testé par l'auteur) :
 
 ```sh
-sudo dnf install git python3-gobject python3-cairo gtk4 libadwaita vte291-gtk4
+sudo dnf install git python3-gobject python3-cairo gtk4 libadwaita vte291-gtk4 python3-pygments
 ```
 
 **Arch Linux** (non testé par l'auteur) :
 
 ```sh
-sudo pacman -S git python-gobject python-cairo gtk4 libadwaita vte4
+sudo pacman -S git python-gobject python-cairo gtk4 libadwaita vte4 python-pygments
 ```
 
 Vérifier que tout est trouvé :
@@ -88,7 +88,7 @@ gtk/
     window.py        fenêtre, projets, rafraîchissement git, palette, thèmes
     first_run.py     logique de l'assistant de premier lancement (sans gi)
     config_edit.py   écriture ciblée de config.toml (sans gi)
-    setup_window.py  fenêtre GTK de l'assistant de premier lancement (5 étapes, aperçus en direct)
+    setup_window.py  fenêtre GTK de l'assistant de premier lancement (6 étapes, aperçus en direct)
     project_view.py  onglets d'un projet (terminaux, diffs)
     terminal.py      terminal VTE, divisions, plein écran d'un panneau
     git_panel.py     contrôle de source : branche, synchro, commit, modifications, onglets

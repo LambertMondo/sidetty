@@ -12,8 +12,8 @@ Thanks for your interest! Issues and pull requests are welcome.
    only do one side, say so in the pull request and someone can pick up the other.
 2. **Stay light.** No heavy dependency, no background service. Git is always called
    through its command line, off the UI thread.
-3. **Shared themes and translations** live in `themes/themes.toml` and `i18n/`.
-   Both flavours read those files. Every user-visible string must go through `tr`
+3. **Shared themes and translations** live in `themes/themes.toml` (plus the Helix theme,
+   `themes/helix.toml`) and `i18n/`. Both flavours read those files. Every user-visible string must go through `tr`
    (`i18n::tr` / `trf` / `tr_n` / `n_` in Rust, `i18n.tr` / `tr_n` / `N_` in Python).
 
 ## Shared test data (parity)
@@ -101,8 +101,8 @@ Merci de ton intérêt ! Les tickets et les pull requests sont les bienvenus.
    request : quelqu'un pourra reprendre l'autre.
 2. **Rester léger.** Pas de dépendance lourde, pas de service en arrière-plan. Git
    est toujours appelé en ligne de commande, hors du fil de l'interface.
-3. **Thèmes et traductions partagés** sont dans `themes/themes.toml` et `i18n/`,
-   lus par les deux versions. Tout texte visible par l'utilisateur passe par `tr`
+3. **Thèmes et traductions partagés** sont dans `themes/themes.toml` (avec le thème de
+   Helix, `themes/helix.toml`) et `i18n/`, lus par les deux versions. Tout texte visible par l'utilisateur passe par `tr`
    (`i18n::tr` / `trf` / `tr_n` / `n_` en Rust, `i18n.tr` / `tr_n` / `N_` en Python).
 
 ## Données de test partagées (parité)
