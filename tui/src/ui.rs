@@ -1188,6 +1188,17 @@ impl App {
             return;
         }
 
+        // Diff : lignes recalculées selon la largeur (une colonne, ou côte à côte s'il y a la place).
+        let dark = self.theme.as_ref().map_or(true, |t| t.is_dark());
+        let want_split = self.diff_split;
+        let active_tab = self.projects[index].active_tab;
+        if let Some(Tab::Doc { lines, scroll, diff: Some(doc), .. }) = self.projects[index].tabs.get_mut(active_tab) {
+            if let Some(fresh) = doc.layout(content.width, want_split, dark) {
+                *lines = fresh;
+                *scroll = (*scroll).min(lines.len().saturating_sub(1));
+            }
+        }
+
         let project = &self.projects[index];
         match project.tabs.get(project.active_tab) {
             None => {
@@ -1221,12 +1232,36 @@ impl App {
                     }
                 }
             }
-            Some(Tab::Doc { subtitle, lines, scroll, loading, .. }) => {
+            Some(Tab::Doc { subtitle, lines, scroll, loading, diff, .. }) => {
                 let [head, text] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);
-                let info = if *loading { i18n::trf("{subtitle}  (chargement…)", &[("subtitle", subtitle)]) } else { subtitle.clone() };
+                let mut info = if *loading { i18n::trf("{subtitle}  (chargement…)", &[("subtitle", subtitle)]) } else { subtitle.clone() };
+                // Boutons à droite : bloc précédent, suivant, côte à côte ou une colonne.
+                let mut buttons: Vec<(Action, String)> = Vec::new();
+                if let Some(doc) = diff.as_ref().filter(|_| !*loading) {
+                    if want_split && !doc.side_by_side {
+                        info = format!("{info}  · {}", i18n::tr("trop étroit pour deux colonnes"));
+                    }
+                    if !doc.starts.is_empty() {
+                        buttons.push((Action::DiffPrev, format!(" {} ", i18n::tr("◂ précédent (p)"))));
+                        buttons.push((Action::DiffNext, format!(" {} ", i18n::tr("suivant (n) ▸"))));
+                    }
+                    let toggle = if want_split { i18n::tr("▤ une colonne (v)") } else { i18n::tr("◫ côte à côte (v)") };
+                    buttons.push((Action::DiffToggleSplit, format!(" {toggle} ")));
+                }
+                let buttons_w: usize = buttons.iter().map(|(_, l)| l.width() + 1).sum();
+                let buttons_w = if buttons_w + 20 <= head.width as usize { buttons_w } else { 0 };
                 if head.width > 1 {
-                    let max_w = (head.width as usize).saturating_sub(1);
+                    let max_w = (head.width as usize).saturating_sub(1 + buttons_w);
                     f.buffer_mut().set_stringn(head.x + 1, head.y, fit(&info, max_w), max_w, dim());
+                }
+                if buttons_w > 0 {
+                    let mut x = head.right() - buttons_w as u16;
+                    for (action, label) in buttons {
+                        let w = label.width() as u16;
+                        f.buffer_mut().set_string(x, head.y, &label, Style::new().fg(ACCENT));
+                        self.hit.buttons.push((action, Rect::new(x, head.y, w, 1)));
+                        x += w + 1;
+                    }
                 }
                 let visible: Vec<Line> = lines.iter().skip(*scroll).take(text.height as usize).cloned().collect();
                 f.render_widget(Paragraph::new(visible), text);
@@ -3664,7 +3699,7 @@ fn status_badge_and_hints(focus: Focus, section: Section, git_tab: GitTab, in_do
         return (" GIT ", Color::Magenta, hints);
     }
     if in_doc {
-        (" DIFF ", Color::Blue, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Alt+Maj+X : commandes"))
+        (" DIFF ", Color::Blue, i18n::tr("↑↓ PgPréc PgSuiv : défiler · n p : bloc suivant, précédent · v : côte à côte · e : éditeur · q : fermer"))
     } else if in_agent {
         (" AGENT ", ACCENT, i18n::tr("↑↓ défiler · e consigne · c compact · n/N repères · x arrêter · q fermer · Alt+Maj+X commandes"))
     } else {
@@ -3841,87 +3876,9 @@ fn help_lines() -> Vec<Line<'static>> {
         .collect()
 }
 
-/// Diff → lignes colorées avec numéros de ligne (ancien / nouveau).
-pub fn render_diff(text: &str) -> Vec<Line<'static>> {
-    const META: [&str; 14] = [
-        "index ", "--- ", "+++ ", "new file mode", "deleted file mode", "similarity index", "dissimilarity index",
-        "rename from", "rename to", "copy from", "copy to", "old mode", "new mode", "Binary files",
-    ];
-    let mut out = Vec::new();
-    let (mut old, mut new) = (0usize, 0usize);
-    let mut in_hunk = false;
-    let gutter = |a: Option<usize>, b: Option<usize>| {
-        let f = |n: Option<usize>| n.map(|v| format!("{v:>5}")).unwrap_or_else(|| " ".repeat(5));
-        Span::styled(format!("{} {} ", f(a), f(b)), dim())
-    };
-    for line in text.lines().take(40_000) {
-        let owned = line.replace('\t', "    ");
-        if line.starts_with("diff --git") || line.starts_with("diff --cc") {
-            in_hunk = false;
-            out.push(Line::from(""));
-            out.push(Line::from(Span::styled(owned, Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD))));
-        } else if !in_hunk && META.iter().any(|m| line.starts_with(m)) {
-            out.push(Line::from(Span::styled(owned, dim())));
-        } else if line.starts_with("@@") {
-            let nums: Vec<usize> = line
-                .split(' ')
-                .filter(|p| p.starts_with('-') || p.starts_with('+'))
-                .filter_map(|p| p[1..].split(',').next().and_then(|n| n.parse().ok()))
-                .collect();
-            if nums.len() >= 2 {
-                old = nums[0];
-                new = nums[1];
-            }
-            in_hunk = true;
-            out.push(Line::from(Span::styled(owned, Style::new().fg(Color::Cyan))));
-        } else if in_hunk && line.starts_with('+') {
-            out.push(Line::from(vec![gutter(None, Some(new)), Span::styled(owned, Style::new().fg(Color::Green))]));
-            new += 1;
-        } else if in_hunk && line.starts_with('-') {
-            out.push(Line::from(vec![gutter(Some(old), None), Span::styled(owned, Style::new().fg(Color::Red))]));
-            old += 1;
-        } else if in_hunk && line.starts_with(' ') {
-            out.push(Line::from(vec![gutter(Some(old), Some(new)), Span::raw(owned)]));
-            old += 1;
-            new += 1;
-        } else if in_hunk && line.starts_with('\\') {
-            out.push(Line::from(Span::styled(owned, dim())));
-        } else {
-            in_hunk = false;
-            let style = if line.starts_with("commit ") { Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::new() };
-            out.push(Line::from(Span::styled(owned, style)));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn render_diff_empty_and_styles() {
-        assert!(render_diff("").is_empty());
-
-        let diff = "\
-@@ -1,3 +1,3 @@
- contexte
--ancien
-+nouveau
-";
-        let lines = render_diff(diff);
-        assert_eq!(lines.len(), 4);
-
-        let hunk_style = lines[0].spans[0].style;
-        let ctx_style = lines[1].spans.last().unwrap().style;
-        let del_style = lines[2].spans.last().unwrap().style;
-        let add_style = lines[3].spans.last().unwrap().style;
-
-        assert_ne!(hunk_style, ctx_style);
-        assert_ne!(del_style, ctx_style);
-        assert_ne!(add_style, ctx_style);
-        assert_ne!(add_style, del_style);
-    }
 
     #[test]
     fn fixed_modals_fit_in_both_languages() {

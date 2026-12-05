@@ -24,6 +24,7 @@ use ratatui::text::Line;
 
 use crate::agents::{self, Agent, InstructionTarget, LogEntry, LogTailer};
 use crate::config::{PathLinks, Placement, Settings};
+use crate::diff_view::{self, DiffDoc};
 use crate::editor;
 use crate::files::{self, DirEntryItem, DirListing, FileStamp, MdFile, PreviewData};
 use crate::fuzzy;
@@ -213,7 +214,7 @@ pub enum GitMsg {
     Log { project: PathBuf, key: GraphKey, rows: Vec<GraphRow>, lanes: usize, count: usize },
     Done { project: PathBuf, desc: String, result: Result<String, String>, success: Option<String>, commit: bool },
     Branches { project: PathBuf, result: Result<Vec<Branch>, String> },
-    Document { project: PathBuf, key: String, result: Result<String, String> },
+    Document { project: PathBuf, key: String, result: Result<Box<DiffDoc>, String> },
     AiMessage { project: PathBuf, result: Result<String, String> },
     CommitLookup { project: PathBuf, sha: String, commit: Option<Commit> },
     Worktrees { project: PathBuf, main_repo: PathBuf, result: Result<Vec<Worktree>, String> },
@@ -241,7 +242,8 @@ pub enum Activity {
 
 pub enum Tab {
     Term { root: Node, active: PaneId, zoomed: bool, done: bool, name: Option<String> },
-    Doc { key: String, title: String, subtitle: String, lines: Vec<Line<'static>>, scroll: usize, loading: bool },
+    /// Diff ou commit : `diff` prépare les lignes (une colonne ou côte à côte), copiées dans `lines`.
+    Doc { key: String, title: String, subtitle: String, lines: Vec<Line<'static>>, scroll: usize, loading: bool, diff: Option<Box<DiffDoc>> },
     Agent {
         key: String,
         agent: Agent,
@@ -757,6 +759,10 @@ pub enum Action {
     ResizePaneMode,
     Hints,
     EditorOpenViewed,
+    /// Diff affiché : bloc modifié suivant, précédent ; côte à côte ou une colonne.
+    DiffNext,
+    DiffPrev,
+    DiffToggleSplit,
     EditorOpenProject,
     InstallHelix,
     RunCommand(usize),
@@ -942,6 +948,8 @@ pub struct App {
     /// Téléchargement de Helix en cours, et fichier à ouvrir dès qu'il est prêt (avec la
     /// largeur de la colonne d'aperçu quand l'éditeur doit prendre sa place).
     pub helix_dl: Option<HelixDownload>,
+    /// Diffs côte à côte quand la place le permet (réglage `diff_side_by_side`, touche `v`).
+    pub diff_split: bool,
     pending_editor_target: Option<(editor::Target, Option<u16>)>,
     pub ai_busy: bool,
     pub ai_available: bool,
@@ -991,6 +999,7 @@ impl App {
         let ai_available = settings.commit_message_command.is_some() || git::claude_available();
         let agents_enabled = settings.agents;
         let retention = settings.agents_retention_days;
+        let diff_split = settings.diff_side_by_side;
         let now = Instant::now();
         let mut app = App {
             tx,
@@ -1024,6 +1033,7 @@ impl App {
             all_branches: state.graph_all_branches.unwrap_or(true),
             busy: 0,
             helix_dl: None,
+            diff_split,
             pending_editor_target: None,
             ai_busy: false,
             ai_available,
@@ -2912,14 +2922,16 @@ impl App {
                 }
             }
             None => {
-                project.tabs.push(Tab::Doc { key: key.clone(), title, subtitle, lines: Vec::new(), scroll: 0, loading: true });
+                project.tabs.push(Tab::Doc { key: key.clone(), title, subtitle, lines: Vec::new(), scroll: 0, loading: true, diff: None });
                 project.active_tab = project.tabs.len() - 1;
             }
         }
         let path = project.path.clone();
         let tx = self.tx.clone();
+        let highlight = self.settings.syntax_highlight;
         thread::spawn(move || {
-            let result = load();
+            // Analyse et coloration hors du fil de l'interface.
+            let result = load().map(|text| Box::new(DiffDoc::new(&text, highlight)));
             let _ = tx.send(AppEvent::Git(GitMsg::Document { project: path, key, result }));
         });
         self.focus = Focus::Main;
@@ -4091,17 +4103,19 @@ impl App {
             }
             GitMsg::Document { project, key, result } => {
                 let Some(index) = self.project_index(&project) else { return };
-                for tab in &mut self.projects[index].tabs {
-                    if let Tab::Doc { key: k, lines, loading, scroll, .. } = tab {
-                        if *k == key {
-                            *loading = false;
-                            *lines = match &result {
-                                Ok(text) => ui::render_diff(text),
-                                Err(e) => vec![Line::from(i18n::trf("Impossible d'afficher le diff : {err}", &[("err", e)]))],
-                            };
-                            if *scroll >= lines.len() {
-                                *scroll = 0;
-                            }
+                let tab = self.projects[index].tabs.iter_mut().find(|t| matches!(t, Tab::Doc { key: k, .. } if *k == key));
+                if let Some(Tab::Doc { lines, loading, scroll, diff, .. }) = tab {
+                    *loading = false;
+                    match result {
+                        // Les lignes sont calculées à l'affichage, selon la largeur.
+                        Ok(doc) => {
+                            *diff = Some(doc);
+                            lines.clear();
+                        }
+                        Err(e) => {
+                            *diff = None;
+                            *lines = vec![Line::from(i18n::trf("Impossible d'afficher le diff : {err}", &[("err", &e)]))];
+                            *scroll = 0;
                         }
                     }
                 }
@@ -4741,6 +4755,9 @@ impl App {
         match action {
             Action::NewTab => self.new_tab(None),
             Action::EditorOpenViewed => self.open_viewer_in_editor(),
+            Action::DiffNext => self.diff_jump(true),
+            Action::DiffPrev => self.diff_jump(false),
+            Action::DiffToggleSplit => self.toggle_diff_split(),
             Action::InstallHelix => self.open_helix_install(false),
             Action::EditorOpenProject => {
                 if let Some(path) = self.project().map(|p| p.path.to_string_lossy().into_owned()) {
@@ -5115,6 +5132,12 @@ impl App {
             }
             return;
         }
+        match key.code {
+            KeyCode::Char('n' | '}') => return self.diff_jump(true),
+            KeyCode::Char('p' | '{') => return self.diff_jump(false),
+            KeyCode::Char('v') => return self.toggle_diff_split(),
+            _ => {}
+        }
         let height = self.hit.doc_area.map(|r| r.height as usize).unwrap_or(20);
         let Some(project) = self.project_mut() else { return };
         let Some(Tab::Doc { lines, scroll, .. }) = project.tabs.get_mut(project.active_tab) else { return };
@@ -5129,6 +5152,32 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') => self.close_doc_tab(),
             _ => {}
         }
+    }
+
+    /// Fait défiler le diff affiché jusqu'au bloc modifié suivant (ou précédent).
+    fn diff_jump(&mut self, forward: bool) {
+        let height = self.hit.doc_area.map(|r| r.height as usize).unwrap_or(20);
+        let Some(project) = self.project_mut() else { return };
+        let Some(Tab::Doc { lines, scroll, diff: Some(doc), .. }) = project.tabs.get_mut(project.active_tab) else { return };
+        let max = lines.len().saturating_sub(height);
+        let target = if forward { diff_view::next_start(&doc.starts, *scroll) } else { diff_view::prev_start(&doc.starts, *scroll) };
+        let moved = match target.map(|t| t.min(max)).filter(|t| *t != *scroll) {
+            Some(t) => {
+                *scroll = t;
+                true
+            }
+            None => false,
+        };
+        if !moved {
+            self.toast(if forward { i18n::tr("Pas d'autre bloc modifié plus bas") } else { i18n::tr("Pas d'autre bloc modifié plus haut") });
+        }
+        self.dirty = true;
+    }
+
+    /// Diffs côte à côte, ou en une colonne.
+    fn toggle_diff_split(&mut self) {
+        self.diff_split = !self.diff_split;
+        self.dirty = true;
     }
 
     fn handle_agent_tab_key(&mut self, key: KeyEvent) {
@@ -7203,6 +7252,7 @@ pub(crate) mod tests {
             all_branches: true,
             busy: 0,
             helix_dl: None,
+            diff_split: true,
             pending_editor_target: None,
             ai_busy: false,
             ai_available: false,
@@ -7428,6 +7478,7 @@ pub(crate) mod tests {
             all_branches: true,
             busy: 0,
             helix_dl: None,
+            diff_split: true,
             pending_editor_target: None,
             ai_busy: false,
             ai_available: false,
@@ -7687,6 +7738,7 @@ pub(crate) mod tests {
             lines: Vec::new(),
             scroll: 0,
             loading: false,
+            diff: None,
         });
         app.projects[0].active_tab = 1;
         assert_eq!(app.focused_pane(), None);
@@ -7859,6 +7911,7 @@ pub(crate) mod tests {
             lines: Vec::new(),
             scroll: 0,
             loading: false,
+            diff: None,
         });
         app.run_action(Action::SearchTerminal);
         assert!(matches!(app.modal, Modal::None));
@@ -7905,6 +7958,7 @@ pub(crate) mod tests {
             lines: Vec::new(),
             scroll: 0,
             loading: false,
+            diff: None,
         }
     }
 

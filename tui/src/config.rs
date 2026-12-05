@@ -35,6 +35,8 @@ pub struct Settings {
     pub syntax_highlight: bool,
     /// sidetty télécharge Helix quand il manque ; `false` = commande d'installation du système.
     pub helix_download: bool,
+    /// Diffs côte à côte (avant | après) quand la place le permet ; `false` = une colonne.
+    pub diff_side_by_side: bool,
     pub commands: Vec<UserCommand>,
     pub worktree_prefill: Option<String>,
 }
@@ -97,6 +99,7 @@ impl Default for Settings {
             path_links: PathLinks::Preview,
             syntax_highlight: true,
             helix_download: true,
+            diff_side_by_side: true,
             commands: Vec::new(),
             worktree_prefill: None,
         }
@@ -283,6 +286,9 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
     }
     if let Some(b) = table.get("helix_download").and_then(|v| v.as_bool()) {
         settings.helix_download = b;
+    }
+    if let Some(b) = table.get("diff_side_by_side").and_then(|v| v.as_bool()) {
+        settings.diff_side_by_side = b;
     }
 
     settings.path_links = parse_choice(
@@ -696,6 +702,7 @@ mod tests {
             path_links = "editor"
             syntax_highlight = false
             helix_download = false
+            diff_side_by_side = false
             "#,
         )
         .unwrap();
@@ -706,6 +713,7 @@ mod tests {
         assert_eq!(s.path_links, PathLinks::Editor);
         assert!(!s.syntax_highlight);
         assert!(!s.helix_download);
+        assert!(!s.diff_side_by_side);
 
         let s = parse(r#"editor = ["hx", "{file}:{line}"]"#).unwrap().0;
         assert_eq!(s.editor, Some(vec!["hx".into(), "{file}:{line}".into()]));

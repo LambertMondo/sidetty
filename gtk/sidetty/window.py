@@ -299,6 +299,8 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._project_popover = None
         # Téléchargement de Helix en cours (`HelixDownload`, avec sa fenêtre de progression).
         self._helix_download = None
+        # Diffs côte à côte quand la place le permet (réglage `diff_side_by_side`, touche `v`).
+        self.diff_split = bool(self.settings.get("diff_side_by_side", True))
         # Fichier à ouvrir dès que Helix est prêt, avec la largeur de l'aperçu si l'éditeur
         # doit prendre sa place.
         self._pending_editor_target = None

@@ -80,6 +80,8 @@ DEFAULT_SETTINGS = {
     "syntax_highlight": True,
     # sidetty télécharge Helix quand il manque (sinon : commande d'installation du système).
     "helix_download": True,
+    # Diffs côte à côte (avant | après) quand la place le permet ; faux = une colonne.
+    "diff_side_by_side": True,
     # Commandes personnalisées (tables [[commands]] : name, run, placement).
     "commands": [],
     # Commande préremplie (sans Entrée) dans le premier terminal d'un worktree créé.
@@ -178,6 +180,8 @@ def load_settings(config_dir=None):
         settings["syntax_highlight"] = DEFAULT_SETTINGS["syntax_highlight"]
     if not isinstance(settings.get("helix_download"), bool):
         settings["helix_download"] = DEFAULT_SETTINGS["helix_download"]
+    if not isinstance(settings.get("diff_side_by_side"), bool):
+        settings["diff_side_by_side"] = DEFAULT_SETTINGS["diff_side_by_side"]
     settings["path_links"] = _parse_choice(
         settings.get("path_links"),
         ("preview", "editor"),

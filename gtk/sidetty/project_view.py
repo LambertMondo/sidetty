@@ -445,7 +445,7 @@ class ProjectView(Gtk.Box):
             child.reload()
             self.tab_view.set_selected_page(page)
             return
-        view = DiffView(loader, subtitle, on_edit=on_edit)
+        view = DiffView(loader, subtitle, on_edit=on_edit, window=self.window)
         page = self.tab_view.append(view)
         page.set_title(title)
         page.set_tooltip(subtitle)
@@ -474,7 +474,7 @@ class ProjectView(Gtk.Box):
     def apply_theme(self, dark):
         for page in list(self.special_pages.values()):
             child = page.get_child()
-            if isinstance(child, AgentView):
+            if isinstance(child, (AgentView, DiffView)):
                 child.apply_theme(dark)
 
     def refresh_agents(self, agents_list):

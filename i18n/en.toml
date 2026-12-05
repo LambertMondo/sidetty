@@ -341,7 +341,7 @@
 "⏎ ouvrir · espace menu · x retirer · o ajouter · Tab section · Échap terminal · Alt+Maj+X commandes" = "⏎ open · space menu · x remove · o add · Tab section · Esc terminal · Alt+Shift+X commands"
 "⏎ diff · espace indexer · x annuler · a tout indexer · c message · p push · b branches · Échap terminal" = "⏎ diff · space stage · x discard · a stage all · c message · p push · b branches · Esc terminal"
 "⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Alt+Maj+X commandes" = "⏎ view commit · v all/current · Tab section · Esc terminal · Alt+Shift+X commands"
-"↑↓ PgPréc PgSuiv : défiler · q : fermer · Alt+Maj+X : commandes" = "↑↓ PgUp PgDn: scroll · q: close · Alt+Shift+X: commands"
+"↑↓ PgPréc PgSuiv : défiler · n p : bloc suivant, précédent · v : côte à côte · e : éditeur · q : fermer" = "↑↓ PgUp PgDn: scroll · n p: next, previous block · v: side by side · e: editor · q: close"
 "Alt+Maj+X commandes · Alt+Maj+D/E diviser · Alt+Maj+T onglet · Alt+Maj+←↑↓→ panneau · Alt+Maj+G git · Alt+Maj+H aide" = "Alt+Shift+X commands · Alt+Shift+D/E split · Alt+Shift+T tab · Alt+Shift+←↑↓→ pane · Alt+Shift+G git · Alt+Shift+H help"
 
 # Raccourcis
@@ -770,6 +770,13 @@
 "Réessayer" = "Retry"
 "Nouveau terminal (Entrée)" = "New terminal (Enter)"
 "Quitter sidetty (Alt+Maj+Q)" = "Quit sidetty (Alt+Shift+Q)"
+"◂ précédent (p)" = "◂ previous (p)"
+"suivant (n) ▸" = "next (n) ▸"
+"▤ une colonne (v)" = "▤ one column (v)"
+"◫ côte à côte (v)" = "◫ side by side (v)"
+"trop étroit pour deux colonnes" = "too narrow for two columns"
+"Pas d'autre bloc modifié plus bas" = "No other change further down"
+"Pas d'autre bloc modifié plus haut" = "No other change further up"
 "editor ignoré : {err}" = "editor ignored: {err}"
 "editor invalide : utilisation de l'éditeur par défaut" = "invalid editor: using the default editor"
 "editor_placement inconnu (« {val} ») : utilisation de « split »" = "unknown editor_placement (\"{val}\"): using \"split\""

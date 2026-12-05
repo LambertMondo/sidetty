@@ -5,6 +5,8 @@ mod agent_cli;
 mod agents;
 mod app;
 mod config;
+mod diff;
+mod diff_view;
 mod editor;
 mod files;
 mod fuzzy;

@@ -67,6 +67,40 @@ fn color_style(c: SynColor) -> Style {
     }
 }
 
+/// Style ratatui d'un morceau coloré par le moteur.
+fn piece_style(style: syntect::highlighting::Style) -> Style {
+    let mut st = color_style(style.foreground);
+    if style.font_style.contains(FontStyle::BOLD) {
+        st = st.add_modifier(Modifier::BOLD);
+    }
+    if style.font_style.contains(FontStyle::ITALIC) {
+        st = st.add_modifier(Modifier::ITALIC);
+    }
+    st
+}
+
+/// Morceaux colorés de chaque ligne de `lines`, lues comme un texte suivi (les commentaires et
+/// chaînes sur plusieurs lignes restent justes), sans couper les lignes. Sert aux diffs. `None`
+/// si le langage de `path` n'est pas reconnu.
+pub fn highlight_lines(lines: &[&str], path: &str) -> Option<Vec<Vec<(Style, String)>>> {
+    let set = syntaxes();
+    let syntax = syntax_for(set, path, lines.first().copied().unwrap_or(""))?;
+    let mut highlighter = HighlightLines::new(syntax, theme());
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let with_nl = format!("{line}\n");
+        let ranges = highlighter.highlight_line(&with_nl, set).ok()?;
+        out.push(
+            ranges
+                .into_iter()
+                .map(|(style, piece)| (piece_style(style), piece.trim_end_matches('\n').to_string()))
+                .filter(|(_, piece)| !piece.is_empty())
+                .collect(),
+        );
+    }
+    Some(out)
+}
+
 /// Lignes colorées, coupées à `width` colonnes (tabulations → 4 espaces), avec l'indice de la
 /// première ligne affichée de chaque ligne du fichier. `None` si le langage n'est pas reconnu
 /// ou si le fichier est trop gros : l'appelant affiche alors le texte brut.
@@ -88,13 +122,7 @@ pub fn render_indexed(text: &str, path: &str, width: usize) -> Option<(Vec<Line<
         let mut current: Vec<Span<'static>> = Vec::new();
         let mut cur_w = 0;
         for (style, piece) in ranges {
-            let mut st = color_style(style.foreground);
-            if style.font_style.contains(FontStyle::BOLD) {
-                st = st.add_modifier(Modifier::BOLD);
-            }
-            if style.font_style.contains(FontStyle::ITALIC) {
-                st = st.add_modifier(Modifier::ITALIC);
-            }
+            let st = piece_style(style);
             let mut chunk = String::new();
             for ch in piece.trim_end_matches('\n').replace('\t', "    ").chars() {
                 let cw = ch.width().unwrap_or(0);
@@ -149,6 +177,20 @@ mod tests {
         assert!(render_indexed("sans extension\n", "LISEZMOI", 80).is_none());
         let big = "a".repeat(MAX_BYTES + 1);
         assert!(render_indexed(&big, "gros.rs", 80).is_none());
+    }
+
+    #[test]
+    fn highlight_lines_keeps_lines_whole_and_follows_multiline_comments() {
+        let lines = ["/* début", "fin */ let x = \"y\";", "fn f() {}"];
+        let got = highlight_lines(&lines, "a.rs").expect("Rust reconnu");
+        assert_eq!(got.len(), 3);
+        for (pieces, line) in got.iter().zip(lines) {
+            assert_eq!(pieces.iter().map(|(_, t)| t.as_str()).collect::<String>(), line);
+        }
+        let style_of = |row: usize, word: &str| got[row].iter().find(|(_, t)| t.contains(word)).map(|(s, _)| *s).unwrap();
+        assert!(style_of(1, "fin").add_modifier.contains(Modifier::DIM), "suite du commentaire atténuée");
+        assert_eq!(style_of(2, "fn").fg, Some(Color::Indexed(5)));
+        assert!(highlight_lines(&["texte"], "notes.txt").is_none());
     }
 
     #[test]

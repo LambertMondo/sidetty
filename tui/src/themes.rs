@@ -60,6 +60,12 @@ impl Theme {
         Self::rgb(self.palette[index])
     }
 
+    /// Vrai pour un thème sombre (luminance du fond sous 0,5, comme `themes.is_dark` côté bureau).
+    pub fn is_dark(&self) -> bool {
+        let (r, g, b) = self.background;
+        0.2126 * r as f64 / 255.0 + 0.7152 * g as f64 / 255.0 + 0.0722 * b as f64 / 255.0 < 0.5
+    }
+
     /// Couleur RGB d'un index de palette (pour répondre aux requêtes OSC des programmes).
     pub fn color_for_index(&self, index: usize) -> Option<(u8, u8, u8)> {
         match index {
