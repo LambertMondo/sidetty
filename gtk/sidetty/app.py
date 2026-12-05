@@ -12,7 +12,7 @@ from .window import SidettyWindow
 # Mêmes lettres que la version terminal : Alt+Maj partout, Ctrl+Maj en plus ici
 # (Ptyxis et les autres terminaux gardent Ctrl+Maj pour eux, pas une fenêtre à nous).
 ACCELS = {
-    "win.palette": ["<Ctrl>space", "<Ctrl><Shift>p"],
+    "win.palette": ["<Ctrl>space", "<Ctrl><Shift>p", "<Alt><Shift>x"],
     "win.new-tab": ["<Ctrl><Shift>t", "<Alt><Shift>t"],
     "win.close-pane": ["<Ctrl><Shift>w", "<Alt><Shift>w"],
     "win.split-right": ["<Ctrl><Shift>d", "<Alt><Shift>d"],

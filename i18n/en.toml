@@ -2,12 +2,12 @@
 # Clé = texte source français exact ; valeur = traduction anglaise.
 
 # Général et démarrage
-"sidetty-tui — projets, arbre git et terminaux intégrés, dans le terminal\n\nUsage : sidetty-tui [DOSSIER…]\n\nSans argument, le dossier courant devient le projet actif (tes autres projets restent listés).\nDans l'application : Ctrl+Espace ouvre la palette de commandes, Alt+Maj+H l'aide." = "sidetty-tui — projects, git tree and embedded terminals, in the terminal\n\nUsage: sidetty-tui [FOLDER…]\n\nWithout arguments, the current folder becomes the active project (your other projects stay listed).\nInside the app: Ctrl+Space opens the command palette, Alt+Shift+H opens help."
+"sidetty-tui — projets, arbre git et terminaux intégrés, dans le terminal\n\nUsage : sidetty-tui [DOSSIER…]\n\nSans argument, le dossier courant devient le projet actif (tes autres projets restent listés).\nDans l'application : Ctrl+Espace ou Alt+Maj+X ouvre la palette de commandes, Alt+Maj+H l'aide." = "sidetty-tui — projects, git tree and embedded terminals, in the terminal\n\nUsage: sidetty-tui [FOLDER…]\n\nWithout arguments, the current folder becomes the active project (your other projects stay listed).\nInside the app: Ctrl+Space or Alt+Shift+X opens the command palette, Alt+Shift+H opens help."
 "sidetty : dépendance manquante ({err}).\nSur Ubuntu/Debian : sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91\n" = "sidetty: missing dependency ({err}).\nOn Ubuntu/Debian: sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91\n"
 "Le terminal au centre, git à côté." = "The terminal in the middle, git on the side."
 "Un terminal léger avec tes projets et leur arbre git à côté." = "A lightweight terminal with your projects and their git tree on the side."
 "Ajoute un dossier de projet : ses terminaux s'ouvrent ici, son arbre git à gauche." = "Add a project folder: its terminals open here, its git tree on the left."
-"Alt+Maj+O : ajouter un projet  ·  Ctrl+Espace : commandes" = "Alt+Shift+O: add a project  ·  Ctrl+Space: commands"
+"Alt+Maj+O : ajouter un projet  ·  Ctrl+Espace ou Alt+Maj+X : commandes" = "Alt+Shift+O: add a project  ·  Ctrl+Space or Alt+Shift+X: commands"
 "À propos de Sidetty" = "About Sidetty"
 "Menu" = "Menu"
 "Quitter" = "Quit"
@@ -73,10 +73,11 @@
 "« {name} » est encore en cours d'exécution dans ce terminal." = "\"{name}\" is still running in this terminal."
 "Toujours en cours d'exécution : {list}." = "Still running: {list}."
 "Aucun terminal ouvert dans {name}" = "No terminal open in {name}"
-"Alt+Maj+T : nouveau terminal  ·  Ctrl+Espace : commandes" = "Alt+Shift+T: new terminal  ·  Ctrl+Space: commands"
+"Alt+Maj+T : nouveau terminal  ·  Ctrl+Espace ou Alt+Maj+X : commandes" = "Alt+Shift+T: new terminal  ·  Ctrl+Space or Alt+Shift+X: commands"
 "Entrée ou Alt+Maj+T : nouveau terminal" = "Enter or Alt+Shift+T: new terminal"
 "Barre latérale (Alt+Maj+B)" = "Sidebar (Alt+Shift+B)"
-"Commandes (Ctrl+Espace)" = "Commands (Ctrl+Space)"
+"Commandes (Ctrl+Espace ou Alt+Maj+X)" = "Commands (Ctrl+Space or Alt+Shift+X)"
+"Rechercher dans le projet (Alt+Maj+M)" = "Search in project (Alt+Shift+M)"
 "Commandes…" = "Commands…"
 "Thème du terminal" = "Terminal theme"
 "Thème" = "Theme"
@@ -101,6 +102,7 @@
 "◫ droite" = "◫ right"
 "⊟ bas" = "⊟ below"
 "☰ commandes" = "☰ commands"
+"⌕ rechercher" = "⌕ search"
 
 # Panneau git
 "CONTRÔLE DE SOURCE" = "SOURCE CONTROL"
@@ -336,11 +338,11 @@
 "Aide : raccourcis clavier" = "Help: keyboard shortcuts"
 
 # Barre d'état (TUI)
-"⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Ctrl+Espace commandes" = "⏎ open · x remove · o add · Tab section · Esc terminal · Ctrl+Space commands"
+"⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Alt+Maj+X commandes" = "⏎ open · x remove · o add · Tab section · Esc terminal · Alt+Shift+X commands"
 "⏎ diff · espace indexer · x annuler · a tout indexer · c message · p push · b branches · Échap terminal" = "⏎ diff · space stage · x discard · a stage all · c message · p push · b branches · Esc terminal"
-"⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Ctrl+Espace commandes" = "⏎ view commit · v all/current · Tab section · Esc terminal · Ctrl+Space commands"
-"↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes" = "↑↓ PgUp PgDn: scroll · q: close · Ctrl+Space: commands"
-"Ctrl+Espace commandes · Alt+Maj+D/E diviser · Alt+Maj+T onglet · Alt+Maj+←↑↓→ panneau · Alt+Maj+G git · Alt+Maj+H aide" = "Ctrl+Space commands · Alt+Shift+D/E split · Alt+Shift+T tab · Alt+Shift+←↑↓→ pane · Alt+Shift+G git · Alt+Shift+H help"
+"⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Alt+Maj+X commandes" = "⏎ view commit · v all/current · Tab section · Esc terminal · Alt+Shift+X commands"
+"↑↓ PgPréc PgSuiv : défiler · q : fermer · Alt+Maj+X : commandes" = "↑↓ PgUp PgDn: scroll · q: close · Alt+Shift+X: commands"
+"Alt+Maj+X commandes · Alt+Maj+D/E diviser · Alt+Maj+T onglet · Alt+Maj+←↑↓→ panneau · Alt+Maj+G git · Alt+Maj+H aide" = "Alt+Shift+X commands · Alt+Shift+D/E split · Alt+Shift+T tab · Alt+Shift+←↑↓→ pane · Alt+Shift+G git · Alt+Shift+H help"
 
 # Raccourcis
 "Alt+Maj+T" = "Alt+Shift+T"
@@ -359,7 +361,7 @@
 "Alt+Maj+B" = "Alt+Shift+B"
 "Alt+Maj+H" = "Alt+Shift+H"
 "Alt+Maj+Q" = "Alt+Shift+Q"
-"Ctrl+Espace" = "Ctrl+Space"
+"Ctrl+Espace · Alt+Maj+X" = "Ctrl+Space · Alt+Shift+X"
 "Alt+Maj+D · Alt+Maj+E" = "Alt+Shift+D · Alt+Shift+E"
 "Alt+Maj+T · Alt+Maj+W" = "Alt+Shift+T · Alt+Shift+W"
 "Alt+Maj+← ↑ ↓ →" = "Alt+Shift+← ↑ ↓ →"
@@ -487,7 +489,7 @@
 "Alt+Maj+A" = "Alt+Shift+A"
 "carré des agents (ou historique)" = "agents panel (or history)"
 "Carré des agents (ou historique)" = "Agents panel (or history)"
-"⏎ ouvrir · Tab section · Échap terminal · Alt+Maj+A historique · Ctrl+Espace commandes" = "⏎ open · Tab section · Esc terminal · Alt+Shift+A history · Ctrl+Space commands"
+"⏎ ouvrir · Tab section · Échap terminal · Alt+Maj+A historique · Alt+Maj+X commandes" = "⏎ open · Tab section · Esc terminal · Alt+Shift+A history · Alt+Shift+X commands"
 "{n} agent actif" = "{n} active agent"
 "{n} agents actifs" = "{n} active agents"
 "{n} s" = "{n} s"
@@ -573,7 +575,7 @@
 "Résultats tronqués à {n}" = "Results truncated at {n}"
 "Installe ripgrep (rg) pour chercher hors d'un dépôt Git" = "Install ripgrep (rg) to search outside a Git repository"
 "onglets Modifs/Fichiers/Markdown · replier/déplier" = "Changes/Files/Markdown tabs · collapse/expand"
-"↑↓ PgPréc PgSuiv : défiler · q : fermer · Alt+Maj+← : terminal · Ctrl+Espace : commandes" = "↑↓ PgUp PgDn: scroll · q: close · Alt+Shift+←: terminal · Ctrl+Space: commands"
+"↑↓ PgPréc PgSuiv : défiler · q : fermer · Alt+Maj+← : terminal · Alt+Maj+X : commandes" = "↑↓ PgUp PgDn: scroll · q: close · Alt+Shift+←: terminal · Alt+Shift+X: commands"
 "⏎ ouvrir/déplier · ←→ replier/déplier · t onglet · r actualiser · Échap terminal" = "⏎ open/expand · ←→ collapse/expand · t tab · r refresh · Esc terminal"
 "⏎ ouvrir · t onglet · r actualiser · Tab section · Échap terminal" = "⏎ open · t tab · r refresh · Tab section · Esc terminal"
 
@@ -585,7 +587,7 @@
 "e : replier" = "e: collapse"
 "Afficher toute la consigne" = "Show full prompt"
 "Replier la consigne" = "Collapse prompt"
-"↑↓ défiler · e consigne · c compact · n/N repères · x arrêter · q fermer · Ctrl+Espace commandes" = "↑↓ scroll · e prompt · c compact · n/N landmarks · x stop · q close · Ctrl+Space commands"
+"↑↓ défiler · e consigne · c compact · n/N repères · x arrêter · q fermer · Alt+Maj+X commandes" = "↑↓ scroll · e prompt · c compact · n/N landmarks · x stop · q close · Alt+Shift+X commands"
 "déplier ou replier la consigne" = "expand or collapse prompt"
 
 # --- Assistant de configuration ---

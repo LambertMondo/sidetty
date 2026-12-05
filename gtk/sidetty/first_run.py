@@ -76,7 +76,7 @@ def essential_shortcuts() -> list[tuple[str, str]]:
     """Raccourcis essentiels affichés à la dernière étape (clés françaises à traduire)."""
     N_ = i18n.N_
     return [
-        (N_("Ctrl+Espace"), N_("Palette de commandes")),
+        (N_("Ctrl+Espace · Alt+Maj+X"), N_("Palette de commandes")),
         (N_("Alt+Maj+O"), N_("Ajouter un projet")),
         (N_("Alt+Maj+T"), N_("Nouveau terminal")),
         (N_("Alt+Maj+D / Alt+Maj+E"), N_("Diviser à droite / en bas")),

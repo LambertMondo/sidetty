@@ -62,7 +62,7 @@ class ProjectView(Gtk.Box):
         empty.append(LogoArea(size=72))
         title = Gtk.Label(label=tr("Aucun terminal ouvert dans {name}", name=project.name))
         title.add_css_class("title-3")
-        hint = Gtk.Label(label=tr("Alt+Maj+T : nouveau terminal  ·  Ctrl+Espace : commandes"))
+        hint = Gtk.Label(label=tr("Alt+Maj+T : nouveau terminal  ·  Ctrl+Espace ou Alt+Maj+X : commandes"))
         hint.add_css_class("dim-label")
         button = Gtk.Button(label=tr("Nouveau terminal"), halign=Gtk.Align.CENTER)
         button.add_css_class("pill")

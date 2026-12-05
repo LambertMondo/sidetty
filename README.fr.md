@@ -35,7 +35,7 @@
 - **De vrais terminaux au centre :** onglets, divisions à droite ou en bas à volonté, plein écran d'un panneau, recherche dans l'historique, liens/chemins/commits cliquables, étiquettes clavier (`Alt+Maj+U`) et restauration par projet (`claude --continue` prérempli là où Claude Code tournait).
 - **Arbre Git et graphe des commits en direct :** rafraîchissement automatique, indexation/annulation, diffs avec numéros de ligne, sélecteur de branches, fusion/rebase/remise, graphe des commits et rédaction facultative du message de commit par IA.
 - **Panneau Agents et aperçu Markdown en direct :** détection automatique sans réglage des sous-agents Claude Code, lanceur intégré (`sidetty-tui agent`) pour tout autre outil (`agy`, `codex exec`…), et colonne d'aperçu en lecture seule qui se recharge pendant que les agents écrivent.
-- **Mêmes fonctions, deux versions :** raccourcis `Alt+Maj`, palette de commandes (`Ctrl+Espace`), thèmes partagés, traductions FR/EN et fichier `~/.config/sidetty/config.toml` commun.
+- **Mêmes fonctions, deux versions :** raccourcis `Alt+Maj`, palette de commandes (`Ctrl+Espace` ou `Alt+Maj+X`), thèmes partagés, traductions FR/EN et fichier `~/.config/sidetty/config.toml` commun.
 
 | | **sidetty** (application de bureau) | **sidetty-tui** (100 % terminal) |
 | :--- | :--- | :--- |
@@ -96,7 +96,7 @@ sidetty-tui agent --name "Relecture" -- <cmd> # suit un outil en arrière-plan d
 
 | Action | Raccourci |
 | :--- | :--- |
-| **Palette de commandes** | `Ctrl+Espace` |
+| **Palette de commandes** | `Ctrl+Espace` / `Alt+Maj+X` |
 | **Diviser à droite / en bas** | `Alt+Maj+D` / `Alt+Maj+E` |
 | **Nouvel onglet / fermer / plein écran** | `Alt+Maj+T` / `Alt+Maj+W` / `Alt+Maj+Z` |
 | **Panneau voisin / onglet suivant · précédent** | `Alt+Maj+Flèches` / `Alt+Maj+N` · `P` |

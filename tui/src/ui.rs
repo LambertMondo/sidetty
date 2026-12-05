@@ -966,6 +966,7 @@ impl App {
         for (label, action) in [
             (i18n::tr("◫ droite"), Action::SplitRight),
             (i18n::tr("⊟ bas"), Action::SplitDown),
+            (i18n::tr("⌕ rechercher"), Action::SearchProject),
             (i18n::tr("☰ commandes"), Action::OpenPalette),
         ]
             .into_iter()
@@ -988,7 +989,7 @@ impl App {
             let y = drawn.map(|r| r.bottom() + 1).unwrap_or(content.y + 1);
             let text = vec![
                 Line::from(Span::styled(i18n::tr("Le terminal au centre, git à côté."), Style::new().add_modifier(Modifier::BOLD))),
-                Line::from(Span::styled(i18n::tr("Alt+Maj+O : ajouter un projet  ·  Ctrl+Espace : commandes"), dim())),
+                Line::from(Span::styled(i18n::tr("Alt+Maj+O : ajouter un projet  ·  Ctrl+Espace ou Alt+Maj+X : commandes"), dim())),
             ];
             f.render_widget(Paragraph::new(text).centered(), Rect::new(content.x, y, content.width, 2.min(content.bottom().saturating_sub(y))));
             return;
@@ -3451,31 +3452,31 @@ fn status_badge_and_hints(focus: Focus, section: Section, git_tab: GitTab, in_do
         return (
             i18n::tr(" APERÇU "),
             ACCENT,
-            i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Alt+Maj+← : terminal · Ctrl+Espace : commandes"),
+            i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Alt+Maj+← : terminal · Alt+Maj+X : commandes"),
         );
     }
     if focus == Focus::Sidebar {
         let hints = match section {
-            Section::Projects => i18n::tr("⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Ctrl+Espace commandes"),
-            Section::Agents => i18n::tr("⏎ ouvrir · Tab section · Échap terminal · Alt+Maj+A historique · Ctrl+Espace commandes"),
+            Section::Projects => i18n::tr("⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Alt+Maj+X commandes"),
+            Section::Agents => i18n::tr("⏎ ouvrir · Tab section · Échap terminal · Alt+Maj+A historique · Alt+Maj+X commandes"),
             Section::Changes => match git_tab {
                 GitTab::Changes => i18n::tr("⏎ diff · espace indexer · x annuler · a tout indexer · c message · p push · b branches · Échap terminal"),
                 GitTab::Files => i18n::tr("⏎ ouvrir/déplier · ←→ replier/déplier · t onglet · r actualiser · Échap terminal"),
                 GitTab::Markdown => i18n::tr("⏎ ouvrir · t onglet · r actualiser · Tab section · Échap terminal"),
             },
-            Section::Graph => i18n::tr("⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Ctrl+Espace commandes"),
+            Section::Graph => i18n::tr("⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Alt+Maj+X commandes"),
         };
         return (" GIT ", Color::Magenta, hints);
     }
     if in_doc {
-        (" DIFF ", Color::Blue, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Ctrl+Espace : commandes"))
+        (" DIFF ", Color::Blue, i18n::tr("↑↓ PgPréc PgSuiv : défiler · q : fermer · Alt+Maj+X : commandes"))
     } else if in_agent {
-        (" AGENT ", ACCENT, i18n::tr("↑↓ défiler · e consigne · c compact · n/N repères · x arrêter · q fermer · Ctrl+Espace commandes"))
+        (" AGENT ", ACCENT, i18n::tr("↑↓ défiler · e consigne · c compact · n/N repères · x arrêter · q fermer · Alt+Maj+X commandes"))
     } else {
         (
             " TERMINAL ",
             Color::Green,
-            i18n::tr("Ctrl+Espace commandes · Alt+Maj+D/E diviser · Alt+Maj+T onglet · Alt+Maj+←↑↓→ panneau · Alt+Maj+G git · Alt+Maj+H aide"),
+            i18n::tr("Alt+Maj+X commandes · Alt+Maj+D/E diviser · Alt+Maj+T onglet · Alt+Maj+←↑↓→ panneau · Alt+Maj+G git · Alt+Maj+H aide"),
         )
     }
 }
@@ -3580,7 +3581,7 @@ fn help_lines() -> Vec<Line<'static>> {
     let head = Row::Head;
     let rows = [
         head(i18n::tr("Partout")),
-        key(i18n::tr("Ctrl+Espace"), i18n::tr("palette de commandes : toutes les actions, avec recherche")),
+        key(i18n::tr("Ctrl+Espace · Alt+Maj+X"), i18n::tr("palette de commandes : toutes les actions, avec recherche")),
         key(i18n::tr("Alt+Maj+D · Alt+Maj+E"), i18n::tr("diviser à droite · en bas (autant de fois que voulu)")),
         key(i18n::tr("Alt+Maj+T · Alt+Maj+W"), i18n::tr("nouvel onglet · fermer le panneau")),
         key(i18n::tr("Alt+Maj+Z"), i18n::tr("plein écran du panneau (et retour)")),

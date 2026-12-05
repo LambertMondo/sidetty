@@ -371,8 +371,9 @@ class SidettyWindow(Adw.ApplicationWindow):
         menu.append_section(None, about)
         menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, primary=True, tooltip_text=tr("Menu"))
         header.pack_end(menu_button)
+        header.pack_end(Gtk.Button(label=tr("Commandes"), action_name="win.palette", tooltip_text=tr("Commandes (Ctrl+Espace ou Alt+Maj+X)")))
         for icon, action, tip in (
-            ("system-search-symbolic", "win.palette", tr("Commandes (Ctrl+Espace)")),
+            ("system-search-symbolic", "win.search-project", tr("Rechercher dans le projet (Alt+Maj+M)")),
             ("sidetty-split-down-symbolic", "win.split-down", tr("Diviser en bas (Alt+Maj+E)")),
             ("sidetty-split-right-symbolic", "win.split-right", tr("Diviser à droite (Alt+Maj+D)")),
             ("tab-new-symbolic", "win.new-tab", tr("Nouveau terminal (Alt+Maj+T)")),
@@ -2113,7 +2114,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         dialog = Adw.ShortcutsDialog()
         sections = {
             tr("Partout (mêmes touches que la version terminal)"): [
-                (tr("Palette de commandes"), "<Ctrl>space"),
+                (tr("Palette de commandes"), "<Ctrl>space <Alt><Shift>x"),
                 (tr("Diviser à droite / en bas"), "<Alt><Shift>d <Alt><Shift>e"),
                 (tr("Nouvel onglet / fermer le panneau"), "<Alt><Shift>t <Alt><Shift>w"),
                 (tr("Plein écran du panneau"), "<Alt><Shift>z"),

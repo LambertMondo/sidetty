@@ -46,7 +46,7 @@ const IDLE_TICK: Duration = Duration::from_millis(250);
 const USAGE: &str = i18n::n_("sidetty-tui — projets, arbre git et terminaux intégrés, dans le terminal\n\n\
 Usage : sidetty-tui [DOSSIER…]\n\n\
 Sans argument, le dossier courant devient le projet actif (tes autres projets restent listés).\n\
-Dans l'application : Ctrl+Espace ouvre la palette de commandes, Alt+Maj+H l'aide.");
+Dans l'application : Ctrl+Espace ou Alt+Maj+X ouvre la palette de commandes, Alt+Maj+H l'aide.");
 
 fn main() -> std::io::Result<()> {
     let env = |k: &str| std::env::var(k).ok();

@@ -747,6 +747,7 @@ fn shortcut_action(key: &KeyEvent) -> Option<Action> {
                 'F' => Action::FilesTree,
                 'L' => Action::QuickOpen,
                 'M' => Action::SearchProject,
+                'X' => Action::OpenPalette,
                 'C' => Action::CommitMessage,
                 'B' => Action::ToggleSidebar,
                 'R' => Action::Refresh,
@@ -7350,6 +7351,11 @@ pub(crate) mod tests {
         assert!(matches!(
             shortcut_action(&key(KeyCode::Char('H'), KeyModifiers::ALT)),
             Some(Action::Help)
+        ));
+        // Alt+Maj+X : second raccourci de la palette, quand le bureau garde Ctrl+Espace pour lui.
+        assert!(matches!(
+            shortcut_action(&key(KeyCode::Char('X'), KeyModifiers::ALT | KeyModifiers::SHIFT)),
+            Some(Action::OpenPalette)
         ));
         assert!(shortcut_action(&key(KeyCode::Char('t'), KeyModifiers::ALT)).is_none());
         assert!(shortcut_action(&key(KeyCode::Char('t'), KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::CONTROL)).is_none());

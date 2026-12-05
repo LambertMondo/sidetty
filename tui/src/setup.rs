@@ -287,7 +287,7 @@ pub struct SetupCancel {
 /// Liste des raccourcis essentiels affichés à la dernière étape (clés françaises à traduire).
 pub fn essential_shortcuts() -> [(&'static str, &'static str); 8] {
     [
-        (i18n::n_("Ctrl+Espace"), i18n::n_("Palette de commandes")),
+        (i18n::n_("Ctrl+Espace · Alt+Maj+X"), i18n::n_("Palette de commandes")),
         (i18n::n_("Alt+Maj+O"), i18n::n_("Ajouter un projet")),
         (i18n::n_("Alt+Maj+T"), i18n::n_("Nouveau terminal")),
         (i18n::n_("Alt+Maj+D / Alt+Maj+E"), i18n::n_("Diviser à droite / en bas")),

@@ -35,7 +35,7 @@
 - **Real terminals at the centre:** Tabs, unlimited right/down splits, zoomed panes, history search, clickable URLs/file paths/commit ids, keyboard link hints (`Alt+Shift+U`), and per-project session restore (`claude --continue` pre-filled where Claude Code was running).
 - **Live Git tree & commit graph:** Auto-refreshing status, staging/discarding, inline diffs with line numbers, branch picker, merge/rebase/stash, commit graph, and optional AI-drafted commit messages.
 - **Agents panel & live Markdown preview:** Automatic zero-setup tracking for Claude Code sub-agents, a built-in launcher (`sidetty-tui agent`) for other CLIs (`agy`, `codex exec`…), and a read-only preview column that live-reloads Markdown and files as agents write them.
-- **One feature set, two flavours:** Shared `Alt+Shift` shortcuts, command palette (`Ctrl+Space`), themes, EN/FR translations, and `~/.config/sidetty/config.toml`.
+- **One feature set, two flavours:** Shared `Alt+Shift` shortcuts, command palette (`Ctrl+Space` or `Alt+Shift+X`), themes, EN/FR translations, and `~/.config/sidetty/config.toml`.
 
 | | **sidetty** (desktop app) | **sidetty-tui** (100% terminal) |
 | :--- | :--- | :--- |
@@ -96,7 +96,7 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 
 | Action | Shortcut |
 | :--- | :--- |
-| **Command palette** | `Ctrl+Space` |
+| **Command palette** | `Ctrl+Space` / `Alt+Shift+X` |
 | **Split right / below** | `Alt+Shift+D` / `Alt+Shift+E` |
 | **New tab / close pane / zoom** | `Alt+Shift+T` / `Alt+Shift+W` / `Alt+Shift+Z` |
 | **Navigate panes / tabs** | `Alt+Shift+Arrows` / `Alt+Shift+N` · `P` |
