@@ -26,7 +26,7 @@ use crate::agents::{self, Agent, InstructionTarget, LogEntry, LogTailer};
 use crate::config::{PathLinks, Placement, Settings};
 use crate::diff_view::{self, DiffDoc};
 use crate::editor;
-use crate::files::{self, DirEntryItem, DirListing, FileStamp, MdFile, PreviewData};
+use crate::files::{self, DirEntryItem, DirListing, FileStamp, MdFile, MdRow, PreviewData};
 use crate::fuzzy;
 use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
 use crate::graph::{self, GraphRow};
@@ -283,6 +283,8 @@ pub struct Project {
     pub dir_cache: HashMap<String, DirListing>,
     pub ignored: HashSet<String>,
     pub md_files: Vec<MdFile>,
+    /// Dossiers ouverts de l'onglet Markdown (fichiers groupés par dossier).
+    pub md_expanded: HashSet<String>,
     pub md_loaded: bool,
     pub viewer: Option<ViewerState>,
     /// Dernier terminal où sidetty a lancé l'éditeur (réutilisé s'il y tourne encore).
@@ -310,6 +312,11 @@ pub struct Project {
 }
 
 impl Project {
+    /// Lignes de l'onglet Markdown : dossiers, et fichiers des dossiers ouverts.
+    pub fn md_rows(&self) -> Vec<MdRow> {
+        files::md_rows(&self.md_files, &self.md_expanded)
+    }
+
     fn new(path: PathBuf) -> Project {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         let now = Instant::now();
@@ -336,6 +343,7 @@ impl Project {
             dir_cache: HashMap::new(),
             ignored: HashSet::new(),
             md_files: Vec::new(),
+            md_expanded: HashSet::new(),
             md_loaded: false,
             viewer: None,
             editor_pane: None,
@@ -3730,20 +3738,51 @@ impl App {
     }
 
     fn sync_md_selection(&mut self) {
-        let len = self.project().map(|p| p.md_files.len()).unwrap_or(0);
-        if len == 0 {
+        let Some(project) = self.project() else { return };
+        let rows = project.md_rows();
+        if rows.is_empty() {
             self.sel_md = 0;
             self.sel_md_path = None;
             return;
         }
-        if let Some(target) = self.sel_md_path.as_deref() {
-            if let Some(pos) = self.project().and_then(|p| p.md_files.iter().position(|m| m.rel_path == target)) {
-                self.sel_md = pos;
-                return;
+        let keys: Vec<String> = rows.iter().map(|r| r.key(&project.md_files)).collect();
+        let found = self.sel_md_path.as_deref().and_then(|target| {
+            keys.iter().position(|k| k == target).or_else(|| {
+                // Fichier d'un dossier fermé : on garde son dossier.
+                let dir = format!("{}/", target.rsplit_once('/').map(|(d, _)| d).unwrap_or(""));
+                keys.iter().position(|k| *k == dir)
+            })
+        });
+        self.sel_md = found.unwrap_or(self.sel_md).min(rows.len() - 1);
+        self.sel_md_path = Some(keys[self.sel_md].clone());
+    }
+
+    /// Ouvre ou ferme un dossier de l'onglet Markdown (et le sélectionne).
+    fn set_md_dir_expanded(&mut self, dir: &str, open: bool) {
+        if let Some(project) = self.project_mut() {
+            if open {
+                project.md_expanded.insert(dir.to_string());
+            } else {
+                project.md_expanded.remove(dir);
             }
         }
-        self.sel_md = self.sel_md.min(len - 1);
-        self.sel_md_path = self.project().and_then(|p| p.md_files.get(self.sel_md)).map(|m| m.rel_path.clone());
+        self.sel_md_path = Some(format!("{dir}/"));
+        self.sync_md_selection();
+        self.dirty = true;
+    }
+
+    /// Flèches droite / gauche dans l'onglet Markdown : ouvrir le dossier, le fermer, ou
+    /// remonter d'un fichier à son dossier fermé.
+    fn md_expand_or_collapse(&mut self, open: bool) {
+        let Some(project) = self.project() else { return };
+        let target = match project.md_rows().get(self.sel_md) {
+            Some(MdRow::Dir { dir, expanded, .. }) if *expanded != open => Some(dir.clone()),
+            Some(MdRow::File(i)) if !open => Some(project.md_files[*i].dir.clone()),
+            _ => None,
+        };
+        if let Some(dir) = target {
+            self.set_md_dir_expanded(&dir, open);
+        }
     }
 
     fn activate_file_row(&mut self, idx: usize) {
@@ -3821,10 +3860,28 @@ impl App {
         }
     }
 
+    /// Ligne de l'onglet Markdown : un dossier s'ouvre ou se ferme, un fichier s'affiche.
     fn activate_md_row(&mut self, idx: usize) {
-        let rel = self.project().and_then(|p| p.md_files.get(idx)).map(|m| m.rel_path.clone());
-        if let Some(rel_path) = rel {
-            self.open_preview(rel_path);
+        let Some(project) = self.project() else { return };
+        match project.md_rows().get(idx) {
+            Some(MdRow::Dir { dir, expanded, .. }) => {
+                let (dir, open) = (dir.clone(), !*expanded);
+                self.set_md_dir_expanded(&dir, open);
+            }
+            Some(MdRow::File(i)) => {
+                let rel_path = project.md_files[*i].rel_path.clone();
+                self.open_preview(rel_path);
+            }
+            None => {}
+        }
+    }
+
+    /// Fichier de la ligne `idx` de l'onglet Markdown (rien pour un dossier).
+    fn md_file_at(&self, idx: usize) -> Option<PathBuf> {
+        let project = self.project()?;
+        match project.md_rows().get(idx)? {
+            MdRow::File(i) => Some(project.path.join(&project.md_files[*i].rel_path)),
+            MdRow::Dir { .. } => None,
         }
     }
 
@@ -5431,11 +5488,12 @@ impl App {
                     GitTab::Markdown => match key.code {
                         KeyCode::Enter => self.activate_md_row(self.sel_md),
                         KeyCode::Char('e') => {
-                            let file = self.project().and_then(|p| p.md_files.get(self.sel_md).map(|m| p.path.join(&m.rel_path)));
-                            if let Some(file) = file {
+                            if let Some(file) = self.md_file_at(self.sel_md) {
                                 self.open_in_editor(editor::Target { file: file.to_string_lossy().into_owned(), line: None, col: None });
                             }
                         }
+                        KeyCode::Right | KeyCode::Char('l') => self.md_expand_or_collapse(true),
+                        KeyCode::Left | KeyCode::Char('h') => self.md_expand_or_collapse(false),
                         _ => {}
                     },
                 }
@@ -5479,9 +5537,9 @@ impl App {
                     self.sel_file_path = rows.get(self.sel_file).and_then(|r| r.key_path()).map(String::from);
                 }
                 GitTab::Markdown => {
-                    let n = self.project().map(|p| p.md_files.len()).unwrap_or(0);
-                    self.sel_md = clamp(self.sel_md, n);
-                    self.sel_md_path = self.project().and_then(|p| p.md_files.get(self.sel_md)).map(|m| m.rel_path.clone());
+                    let keys: Vec<String> = self.project().map(|p| p.md_rows().iter().map(|r| r.key(&p.md_files)).collect()).unwrap_or_default();
+                    self.sel_md = clamp(self.sel_md, keys.len());
+                    self.sel_md_path = keys.get(self.sel_md).cloned();
                 }
             },
             Section::Graph => {
@@ -6712,7 +6770,7 @@ impl App {
                     self.focus = Focus::Sidebar;
                     self.section = Section::Changes;
                     self.sel_md = i;
-                    self.sel_md_path = self.project().and_then(|p| p.md_files.get(i)).map(|m| m.rel_path.clone());
+                    self.sel_md_path = self.project().and_then(|p| p.md_rows().get(i).map(|r| r.key(&p.md_files)));
                     self.activate_md_row(i);
                     return;
                 }

@@ -247,6 +247,50 @@ pub fn git_status_maps(project_root: &Path, repo_root: &Path, status: &Status) -
     (files, dirty_dirs)
 }
 
+/// Ligne de l'onglet Markdown : un dossier (avec ses fichiers, indices dans la liste), ou un
+/// fichier d'un dossier ouvert.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MdRow {
+    Dir { dir: String, files: Vec<usize>, expanded: bool },
+    File(usize),
+}
+
+impl MdRow {
+    /// Clé stable de la ligne (sélection) : chemin du fichier, ou dossier suivi de `/`.
+    pub fn key(&self, files: &[MdFile]) -> String {
+        match self {
+            MdRow::Dir { dir, .. } => format!("{dir}/"),
+            MdRow::File(i) => files[*i].rel_path.clone(),
+        }
+    }
+}
+
+/// Fichiers Markdown groupés par dossier : racine du projet d'abord, puis les dossiers par ordre
+/// alphabétique (sans tenir compte des majuscules) ; dans un dossier ouvert, les fichiers par
+/// nom. Un dossier est ouvert s'il est dans `expanded`, ou s'il est le seul. Même calcul dans
+/// `gtk/sidetty/files.py` (`tests/fixtures/md_groups/cases.toml`).
+pub fn md_rows(files: &[MdFile], expanded: &HashSet<String>) -> Vec<MdRow> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, md) in files.iter().enumerate() {
+        match groups.iter_mut().find(|(d, _)| *d == md.dir) {
+            Some((_, list)) => list.push(i),
+            None => groups.push((md.dir.clone(), vec![i])),
+        }
+    }
+    groups.sort_by(|a, b| (!a.0.is_empty(), a.0.to_lowercase(), &a.0).cmp(&(!b.0.is_empty(), b.0.to_lowercase(), &b.0)));
+    let single = groups.len() == 1;
+    let mut rows = Vec::new();
+    for (dir, mut list) in groups {
+        list.sort_by(|&a, &b| (files[a].name.to_lowercase(), &files[a].name).cmp(&(files[b].name.to_lowercase(), &files[b].name)));
+        let open = single || expanded.contains(&dir);
+        rows.push(MdRow::Dir { dir, files: list.clone(), expanded: open });
+        if open {
+            rows.extend(list.into_iter().map(MdRow::File));
+        }
+    }
+    rows
+}
+
 fn split_rel_dir_name(rel: &str) -> (String, String) {
     match rel.rfind('/') {
         Some(pos) => (rel[..pos].to_string(), rel[pos + 1..].to_string()),
@@ -628,6 +672,42 @@ mod tests {
         let (fmap2, ddirs2) = git_status_maps(&sub, &repo.root, &st2);
         assert_eq!(fmap2.get("pkg/new.rs").map(|(c, _)| *c), Some('U'));
         assert!(ddirs2.contains("pkg"));
+    }
+
+    #[test]
+    fn shared_fixtures_md_groups() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/md_groups/cases.toml");
+        let table: toml::Table = fs::read_to_string(path).unwrap().parse().unwrap();
+        for case in table["case"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let files: Vec<MdFile> = case["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| make_md_file(f.as_str().unwrap().to_string(), UNIX_EPOCH))
+                .collect();
+            let expanded: HashSet<String> = case["expanded"].as_array().unwrap().iter().map(|d| d.as_str().unwrap().to_string()).collect();
+            let got: Vec<String> = md_rows(&files, &expanded)
+                .iter()
+                .map(|r| match r {
+                    MdRow::Dir { dir, files, expanded } => format!("dir|{dir}|{}|{expanded}", files.len()),
+                    MdRow::File(i) => format!("file|{}", files[*i].rel_path),
+                })
+                .collect();
+            let expected: Vec<String> = case["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let r = r.as_array().unwrap();
+                    match r[0].as_str().unwrap() {
+                        "dir" => format!("dir|{}|{}|{}", r[1].as_str().unwrap(), r[2].as_integer().unwrap(), r[3].as_bool().unwrap()),
+                        _ => format!("file|{}", r[1].as_str().unwrap()),
+                    }
+                })
+                .collect();
+            assert_eq!(got, expected, "cas {name}");
+        }
     }
 
     #[test]

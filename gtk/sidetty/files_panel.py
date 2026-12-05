@@ -419,6 +419,33 @@ class FilesTreeView(Gtk.Box):
         return False
 
 
+class MarkdownDirRow(Gtk.ListBoxRow):
+    """Dossier de l'onglet Markdown : flèche, nom, nombre de fichiers (pastille verte si un
+    fichier récent est caché dans le dossier fermé)."""
+
+    __gtype_name__ = "SidettyMarkdownDirRow"
+
+    def __init__(self, directory: str, label: str, count: int, expanded: bool, fresh: bool):
+        super().__init__()
+        self.directory = directory
+        self.expanded = expanded
+        self.add_css_class("change-row")
+        box = Gtk.Box(spacing=6, margin_start=6, margin_end=6, margin_top=3, margin_bottom=3)
+        arrow = Gtk.Image.new_from_icon_name("pan-down-symbolic" if expanded else "pan-end-symbolic")
+        name = Gtk.Label(label=safe_text(label), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.START)
+        name.add_css_class("heading")
+        dot = Gtk.Label(label="●" if fresh else "", width_chars=1)
+        if fresh:
+            dot.add_css_class("md-fresh-dot")
+        count_label = Gtk.Label(label=str(count), xalign=1)
+        count_label.add_css_class("dim-label")
+        count_label.add_css_class("caption")
+        for widget in (arrow, name, dot, count_label):
+            box.append(widget)
+        self.set_child(box)
+        self.set_tooltip_text(safe_text(label))
+
+
 class MarkdownRow(Gtk.ListBoxRow):
     __gtype_name__ = "SidettyMarkdownRow"
 
@@ -426,29 +453,28 @@ class MarkdownRow(Gtk.ListBoxRow):
         super().__init__()
         self.md = md
         self.add_css_class("change-row")
-        box = Gtk.Box(spacing=6, margin_start=8, margin_end=6, margin_top=2, margin_bottom=2)
+        # Décalé sous la flèche de son dossier.
+        box = Gtk.Box(spacing=6, margin_start=26, margin_end=6, margin_top=2, margin_bottom=2)
 
         fresh = (now - md.mtime) < files_mod.FRESH_SECS
         dot = Gtk.Label(label="●" if fresh else " ", width_chars=1)
         if fresh:
             dot.add_css_class("md-fresh-dot")
 
-        name = Gtk.Label(label=safe_text(md.name), xalign=0, ellipsize=Pango.EllipsizeMode.END)
-        dir_label = Gtk.Label(label=safe_text(md.directory), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.START)
-        dir_label.add_css_class("dim-label")
-        dir_label.add_css_class("caption")
+        name = Gtk.Label(label=safe_text(md.name), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         date_label = Gtk.Label(label=relative_time(md.mtime, short=True), xalign=1)
         date_label.add_css_class("dim-label")
         date_label.add_css_class("caption")
 
-        for widget in (dot, name, dir_label, date_label):
+        for widget in (dot, name, date_label):
             box.append(widget)
         self.set_child(box)
         self.set_tooltip_text(safe_text(md.rel_path))
 
 
 class MarkdownListView(Gtk.Box):
-    """Liste à plat des fichiers Markdown du projet, triés du plus récent au plus ancien."""
+    """Fichiers Markdown du projet groupés par dossier (`files.md_rows`) : un clic sur un dossier
+    l'ouvre ou le ferme, un clic sur un fichier l'affiche dans l'aperçu."""
 
     __gtype_name__ = "SidettyMarkdownListView"
 
@@ -460,6 +486,8 @@ class MarkdownListView(Gtk.Box):
         self._inflight = False
         self._items: list[files_mod.MdFile] = []
         self._signature: tuple | None = None
+        # Dossiers ouverts, par projet (gardés pendant la session).
+        self._expanded: dict[str, set[str]] = {}
 
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.list.set_activate_on_single_click(True)
@@ -532,26 +560,8 @@ class MarkdownListView(Gtk.Box):
             if signature == self._signature:
                 return
             self._signature = signature
-            selected = self.list.get_selected_row()
-            selected_path = selected.md.rel_path if isinstance(selected, MarkdownRow) else None
-            had_focus = selected is not None and (selected.has_focus() or selected.is_focus())
-
             self._items = items
-            clear_box(self.list)
-            if not items:
-                self.stack.set_visible_child_name("empty")
-                return
-            target_row = None
-            for md in items:
-                row = MarkdownRow(md, now)
-                self.list.append(row)
-                if selected_path and md.rel_path == selected_path:
-                    target_row = row
-            self.stack.set_visible_child_name("list")
-            if target_row is not None:
-                self.list.select_row(target_row)
-                if had_focus:
-                    target_row.grab_focus()
+            self._render()
 
         run_async(work, done)
 
@@ -562,23 +572,93 @@ class MarkdownListView(Gtk.Box):
             self.refresh()
         return True
 
-    def _on_row_activated(self, _listbox, row) -> None:
+    def _expanded_dirs(self) -> set[str]:
+        return self._expanded.setdefault(self.project.path, set()) if self.project is not None else set()
+
+    @staticmethod
+    def _row_key(row) -> str | None:
+        if isinstance(row, MarkdownDirRow):
+            return f"{row.directory}/"
         if isinstance(row, MarkdownRow):
+            return row.md.rel_path
+        return None
+
+    def _render(self, select_key: str | None = None, focus: bool = False) -> None:
+        """Reconstruit la liste (dossiers et fichiers des dossiers ouverts) en gardant la sélection."""
+        selected = self.list.get_selected_row()
+        if select_key is None:
+            select_key = self._row_key(selected)
+        had_focus = focus or (selected is not None and (selected.has_focus() or selected.is_focus()))
+        items = self._items
+        clear_box(self.list)
+        if not items:
+            self.stack.set_visible_child_name("empty")
+            return
+        now = int(time.time())
+        target_row = parent_row = None
+        parent_key = None
+        if select_key and not select_key.endswith("/"):
+            parent_key = (select_key.rsplit("/", 1)[0] if "/" in select_key else "") + "/"
+        for entry in files_mod.md_rows(items, self._expanded_dirs()):
+            if entry[0] == "dir":
+                _, directory, members, expanded = entry
+                fresh = not expanded and any((now - items[m].mtime) < files_mod.FRESH_SECS for m in members)
+                label = directory or os.path.basename(self.project.path.rstrip("/"))
+                row = MarkdownDirRow(directory, label, len(members), expanded, fresh)
+                if parent_key == f"{directory}/":
+                    parent_row = row
+            else:
+                row = MarkdownRow(items[entry[1]], now)
+            self.list.append(row)
+            if select_key is not None and self._row_key(row) == select_key:
+                target_row = row
+        self.stack.set_visible_child_name("list")
+        # Fichier d'un dossier fermé : on garde son dossier sélectionné.
+        target_row = target_row or parent_row
+        if target_row is not None:
+            self.list.select_row(target_row)
+            if had_focus:
+                target_row.grab_focus()
+
+    def _set_expanded(self, directory: str, expanded: bool) -> None:
+        dirs = self._expanded_dirs()
+        if expanded:
+            dirs.add(directory)
+        else:
+            dirs.discard(directory)
+        self._render(select_key=f"{directory}/", focus=True)
+
+    def _on_row_activated(self, _listbox, row) -> None:
+        if isinstance(row, MarkdownDirRow):
+            self._set_expanded(row.directory, not row.expanded)
+        elif isinstance(row, MarkdownRow):
             self.window.open_preview(row.md.rel_path)
 
     def _on_key_pressed(self, _controller, keyval, _keycode, state) -> bool:
         mods = state & (Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK)
-        if mods or keyval != Gdk.KEY_e or self.project is None:
+        if mods or self.project is None:
             return False
         row = None
         widget = self.window.get_focus()
         while widget is not None and widget is not self.list:
-            if isinstance(widget, MarkdownRow):
+            if isinstance(widget, (MarkdownRow, MarkdownDirRow)):
                 row = widget
                 break
             widget = widget.get_parent()
         if row is None:
             row = self.list.get_selected_row()
+        # Flèches : ouvrir le dossier, le fermer, ou remonter d'un fichier à son dossier fermé.
+        if keyval in (Gdk.KEY_Right, Gdk.KEY_Left):
+            opening = keyval == Gdk.KEY_Right
+            if isinstance(row, MarkdownDirRow) and row.expanded != opening:
+                self._set_expanded(row.directory, opening)
+                return True
+            if isinstance(row, MarkdownRow) and not opening:
+                self._set_expanded(row.md.directory, False)
+                return True
+            return False
+        if keyval != Gdk.KEY_e:
+            return False
         if isinstance(row, MarkdownRow):
             full_path = os.path.join(self.project.path, row.md.rel_path)
             self.window.open_in_editor(editor_mod.Target(file=full_path))

@@ -1,0 +1,46 @@
+# Onglet Markdown : fichiers groupés par dossier, vérifié des deux côtés (tui/src/files.rs et
+# gtk/sidetty/files.py). Racine du projet ("") d'abord, puis les dossiers par ordre alphabétique
+# (sans tenir compte des majuscules) ; dans un dossier ouvert, les fichiers par nom.
+# Un dossier est ouvert s'il est dans `expanded`, ou s'il est le seul.
+# Lignes attendues : ["dir", dossier, nombre de fichiers, ouvert] ou ["file", chemin].
+
+[[case]]
+name = "dossiers fermés par défaut, un ouvert"
+files = ["README.md", "docs/b.md", "docs/a.md", "docs/guides/x.md", "AGENTS.md", "Specs/plan.md"]
+expanded = ["docs"]
+rows = [
+    ["dir", "", 2, false],
+    ["dir", "docs", 2, true],
+    ["file", "docs/a.md"],
+    ["file", "docs/b.md"],
+    ["dir", "docs/guides", 1, false],
+    ["dir", "Specs", 1, false],
+]
+
+[[case]]
+name = "racine ouverte : noms sans tenir compte des majuscules"
+files = ["README.md", "AGENTS.md", "changelog.md", "docs/a.md"]
+expanded = [""]
+rows = [
+    ["dir", "", 3, true],
+    ["file", "AGENTS.md"],
+    ["file", "changelog.md"],
+    ["file", "README.md"],
+    ["dir", "docs", 1, false],
+]
+
+[[case]]
+name = "un seul dossier : toujours ouvert"
+files = ["notes/b.md", "notes/A.md"]
+expanded = []
+rows = [
+    ["dir", "notes", 2, true],
+    ["file", "notes/A.md"],
+    ["file", "notes/b.md"],
+]
+
+[[case]]
+name = "aucun fichier"
+files = []
+expanded = []
+rows = []

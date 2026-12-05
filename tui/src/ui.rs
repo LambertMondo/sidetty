@@ -2027,31 +2027,47 @@ impl App {
             f.render_widget(Paragraph::new(Span::styled(i18n::tr("Aucun fichier Markdown"), dim())), inner);
             return;
         }
+        let rows = project.md_rows();
         let items = &project.md_files;
-        let sel = self.sel_md.min(items.len().saturating_sub(1));
+        let sel = self.sel_md.min(rows.len().saturating_sub(1));
         if sel < self.md_offset {
             self.md_offset = sel;
         } else if sel >= self.md_offset + height {
             self.md_offset = (sel + 1).saturating_sub(height);
         }
-        self.md_offset = self.md_offset.min(items.len().saturating_sub(height));
+        self.md_offset = self.md_offset.min(rows.len().saturating_sub(height));
 
         let now = util::now_secs();
+        let is_fresh = |md: &files::MdFile| now.saturating_sub(md.mtime) < files::FRESH_SECS;
         let mut lines = Vec::new();
-        for (i, md) in items.iter().enumerate().skip(self.md_offset).take(height) {
-            let fresh = now.saturating_sub(md.mtime) < files::FRESH_SECS;
-            let mut left = Vec::new();
-            if fresh {
-                left.push(Span::styled("● ", Style::new().fg(Color::Green)));
-            } else {
-                left.push(Span::raw("  "));
-            }
-            left.push(Span::raw(md.name.clone()));
-            if !md.dir.is_empty() {
-                left.push(Span::raw(" "));
-                left.push(Span::styled(md.dir.clone(), dim()));
-            }
-            let right = vec![Span::styled(util::relative_short(md.mtime), dim())];
+        for (i, row) in rows.iter().enumerate().skip(self.md_offset).take(height) {
+            let (left, right) = match row {
+                // Dossier : flèche, nom (le projet pour la racine), nombre de fichiers ; la pastille
+                // verte d'un fichier récent reste visible quand le dossier est fermé.
+                files::MdRow::Dir { dir, files: members, expanded } => {
+                    let fresh = !*expanded && members.iter().any(|&m| is_fresh(&items[m]));
+                    let name = if dir.is_empty() { project.name.clone() } else { dir.clone() };
+                    let left = vec![
+                        Span::styled(if *expanded { "▾ " } else { "▸ " }, Style::new().fg(ACCENT)),
+                        Span::styled(name, Style::new().add_modifier(Modifier::BOLD)),
+                    ];
+                    let mut right = Vec::new();
+                    if fresh {
+                        right.push(Span::styled("● ", Style::new().fg(Color::Green)));
+                    }
+                    right.push(Span::styled(members.len().to_string(), dim()));
+                    (left, right)
+                }
+                files::MdRow::File(m) => {
+                    let md = &items[*m];
+                    let left = vec![
+                        Span::raw("  "),
+                        if is_fresh(md) { Span::styled("● ", Style::new().fg(Color::Green)) } else { Span::raw("  ") },
+                        Span::raw(md.name.clone()),
+                    ];
+                    (left, vec![Span::styled(util::relative_short(md.mtime), dim())])
+                }
+            };
             let selected = focused && i == sel;
             lines.push(list_line(left, right, width, selected));
             self.hit.md_rows.push((i, Rect::new(inner.x, inner.y + (i - self.md_offset) as u16, inner.width, 1)));

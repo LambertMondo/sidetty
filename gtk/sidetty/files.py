@@ -210,6 +210,31 @@ def git_status_maps(project_root: str, repo_root: str, status) -> tuple[dict[str
     return files, dirty_dirs
 
 
+def md_rows(files: list[MdFile], expanded: set[str]) -> list[tuple]:
+    """Fichiers Markdown groupés par dossier : `("dir", dossier, [indices], ouvert)` puis, pour un
+    dossier ouvert, `("file", indice)`. Racine du projet d'abord, puis les dossiers par ordre
+    alphabétique (sans tenir compte des majuscules) ; fichiers par nom. Un dossier est ouvert s'il
+    est dans `expanded`, ou s'il est le seul. Même calcul que `md_rows` dans tui/src/files.rs."""
+    groups: dict[str, list[int]] = {}
+    for i, md in enumerate(files):
+        groups.setdefault(md.directory, []).append(i)
+    ordered = sorted(groups, key=lambda d: (d != "", d.lower(), d))
+    single = len(ordered) == 1
+    rows: list[tuple] = []
+    for directory in ordered:
+        members = sorted(groups[directory], key=lambda i: (files[i].name.lower(), files[i].name))
+        is_open = single or directory in expanded
+        rows.append(("dir", directory, members, is_open))
+        if is_open:
+            rows.extend(("file", i) for i in members)
+    return rows
+
+
+def md_row_key(row: tuple, files: list[MdFile]) -> str:
+    """Clé stable d'une ligne de l'onglet Markdown : chemin du fichier, ou dossier suivi de `/`."""
+    return f"{row[1]}/" if row[0] == "dir" else files[row[1]].rel_path
+
+
 def _split_rel(rel: str) -> tuple[str, str]:
     pos = rel.rfind("/")
     if pos == -1:
