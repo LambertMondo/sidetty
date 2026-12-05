@@ -36,6 +36,7 @@ use crate::links::{self, Link, LinkKind};
 use crate::markdown::{self, Block as MdBlock};
 use crate::themes::{self, Theme};
 use crate::pane::{Pane, PaneId, Size};
+use crate::project_menu;
 use crate::search::{self, Engine as SearchEngine, Match as SearchMatch, SearchResult};
 use crate::setup::{self, SetupAction, SetupOutcome, SetupState};
 use crate::state::{self, Session, SessionTab, State};
@@ -563,11 +564,20 @@ pub enum ContextAction {
     SplitDown,
     NewTab,
     ClosePane,
+    // Menu d'un projet (le projet visé est le projet actif : le clic droit l'active).
+    ProjectNewTab,
+    ProjectQuickOpen,
+    ProjectSearch,
+    ProjectEditor,
+    ProjectNewWorktree,
+    ProjectRemoveWorktree,
+    ProjectRemove,
 }
 
+/// Entrée de menu contextuel ; `shortcut` (traduit, vide s'il n'y en a pas) s'affiche à droite.
 #[derive(Clone, Debug)]
 pub enum ContextEntry {
-    Item { label: &'static str, action: ContextAction, enabled: bool },
+    Item { label: &'static str, shortcut: &'static str, action: ContextAction, enabled: bool },
     Separator,
 }
 
@@ -613,7 +623,8 @@ pub enum Modal {
     Help,
     Instructions { targets: Vec<InstructionTarget>, selected: usize },
     Palette { filter: TextInput, selected: usize, kind: PaletteKind },
-    ContextMenu { pane: PaneId, x: u16, y: u16, link: Option<Link>, items: Vec<ContextEntry>, selected: usize },
+    /// Menu contextuel d'un panneau (`pane`) ou du projet actif (`pane: None`).
+    ContextMenu { pane: Option<PaneId>, x: u16, y: u16, link: Option<Link>, items: Vec<ContextEntry>, selected: usize },
     Setup(Box<SetupState>),
     Search { pane: PaneId, input: TextInput, not_found: bool },
     RenameTab { index: usize, input: TextInput },
@@ -2367,34 +2378,99 @@ impl App {
             None => return,
         };
         let mut items = vec![
-            ContextEntry::Item { label: i18n::tr("Copier"), action: ContextAction::Copy, enabled: has_selection },
-            ContextEntry::Item { label: i18n::tr("Coller"), action: ContextAction::Paste, enabled: true },
-            ContextEntry::Item { label: i18n::tr("Tout sélectionner"), action: ContextAction::SelectAll, enabled: true },
+            ContextEntry::Item { label: i18n::tr("Copier"), shortcut: "", action: ContextAction::Copy, enabled: has_selection },
+            ContextEntry::Item { label: i18n::tr("Coller"), shortcut: "", action: ContextAction::Paste, enabled: true },
+            ContextEntry::Item { label: i18n::tr("Tout sélectionner"), shortcut: "", action: ContextAction::SelectAll, enabled: true },
         ];
         if link.is_some() {
             items.push(ContextEntry::Separator);
-            items.push(ContextEntry::Item { label: i18n::tr("Ouvrir le lien"), action: ContextAction::OpenLink, enabled: true });
+            items.push(ContextEntry::Item { label: i18n::tr("Ouvrir le lien"), shortcut: "", action: ContextAction::OpenLink, enabled: true });
             if link.as_ref().is_some_and(|l| l.kind == LinkKind::Path) {
-                items.push(ContextEntry::Item { label: i18n::tr("Ouvrir dans l'éditeur"), action: ContextAction::OpenInEditor, enabled: true });
+                items.push(ContextEntry::Item { label: i18n::tr("Ouvrir dans l'éditeur"), shortcut: "", action: ContextAction::OpenInEditor, enabled: true });
             }
-            items.push(ContextEntry::Item { label: i18n::tr("Copier le lien"), action: ContextAction::CopyLink, enabled: true });
+            items.push(ContextEntry::Item { label: i18n::tr("Copier le lien"), shortcut: "", action: ContextAction::CopyLink, enabled: true });
         }
         items.push(ContextEntry::Separator);
-        items.push(ContextEntry::Item { label: i18n::tr("Diviser à droite"), action: ContextAction::SplitRight, enabled: true });
-        items.push(ContextEntry::Item { label: i18n::tr("Diviser en bas"), action: ContextAction::SplitDown, enabled: true });
-        items.push(ContextEntry::Item { label: i18n::tr("Nouvel onglet"), action: ContextAction::NewTab, enabled: true });
+        items.push(ContextEntry::Item { label: i18n::tr("Diviser à droite"), shortcut: i18n::tr("Alt+Maj+D"), action: ContextAction::SplitRight, enabled: true });
+        items.push(ContextEntry::Item { label: i18n::tr("Diviser en bas"), shortcut: i18n::tr("Alt+Maj+E"), action: ContextAction::SplitDown, enabled: true });
+        items.push(ContextEntry::Item { label: i18n::tr("Nouvel onglet"), shortcut: i18n::tr("Alt+Maj+T"), action: ContextAction::NewTab, enabled: true });
         items.push(ContextEntry::Separator);
-        items.push(ContextEntry::Item { label: i18n::tr("Fermer ce terminal"), action: ContextAction::ClosePane, enabled: true });
+        items.push(ContextEntry::Item { label: i18n::tr("Fermer ce terminal"), shortcut: i18n::tr("Alt+Maj+W"), action: ContextAction::ClosePane, enabled: true });
         let selected = items
             .iter()
             .position(|it| matches!(it, ContextEntry::Item { enabled: true, .. }))
             .unwrap_or(0);
         self.clear_hover_link();
-        self.modal = Modal::ContextMenu { pane, x, y, link, items, selected };
+        self.modal = Modal::ContextMenu { pane: Some(pane), x, y, link, items, selected };
         self.dirty = true;
     }
 
-    fn run_context_action(&mut self, pane_id: PaneId, link: Option<Link>, action: ContextAction) {
+    /// Menu d'un projet, ouvert par un clic droit sur la liste des projets (ou `Espace`) : active ce
+    /// projet, puis propose ses actions courantes avec leur raccourci.
+    pub fn open_project_menu(&mut self, index: usize, x: u16, y: u16) {
+        let Some(project) = self.projects.get(index) else { return };
+        // Dépôt pas encore lu : on propose quand même le worktree (l'action dira ce qu'il en est).
+        let is_git = project.repo.is_some() || !project.discovered;
+        let ids = project_menu::entry_ids(is_git, project.worktree_of.is_some());
+        if self.active != Some(index) {
+            self.activate(index);
+        }
+        self.section = Section::Projects;
+        let items: Vec<ContextEntry> = ids
+            .into_iter()
+            .filter_map(|id| {
+                if id == project_menu::SEPARATOR {
+                    return Some(ContextEntry::Separator);
+                }
+                let action = match id {
+                    "new-terminal" => ContextAction::ProjectNewTab,
+                    "quick-open" => ContextAction::ProjectQuickOpen,
+                    "search" => ContextAction::ProjectSearch,
+                    "editor" => ContextAction::ProjectEditor,
+                    "new-worktree" => ContextAction::ProjectNewWorktree,
+                    "remove-worktree" => ContextAction::ProjectRemoveWorktree,
+                    "remove" => ContextAction::ProjectRemove,
+                    _ => return None,
+                };
+                let (label, shortcut) = project_menu::label_and_shortcut(id);
+                Some(ContextEntry::Item { label, shortcut, action, enabled: true })
+            })
+            .collect();
+        self.clear_hover_link();
+        self.modal = Modal::ContextMenu { pane: None, x, y, link: None, items, selected: 0 };
+        self.dirty = true;
+    }
+
+    /// Lance une action du menu d'un projet sur le projet actif ; `false` si `action` n'en est pas une.
+    fn run_project_menu_action(&mut self, action: ContextAction) -> bool {
+        match action {
+            ContextAction::ProjectNewTab => {
+                self.focus = Focus::Main;
+                self.run_action(Action::NewTab);
+            }
+            ContextAction::ProjectQuickOpen => self.run_action(Action::QuickOpen),
+            ContextAction::ProjectSearch => self.run_action(Action::SearchProject),
+            ContextAction::ProjectEditor => {
+                self.focus = Focus::Main;
+                self.run_action(Action::EditorOpenProject);
+            }
+            ContextAction::ProjectNewWorktree => self.run_action(Action::NewWorktree),
+            ContextAction::ProjectRemoveWorktree => self.run_action(Action::RemoveWorktree),
+            ContextAction::ProjectRemove => {
+                if let Some(index) = self.active {
+                    self.ask_remove_project(index);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn run_context_action(&mut self, pane: Option<PaneId>, link: Option<Link>, action: ContextAction) {
+        if self.run_project_menu_action(action) {
+            return;
+        }
+        let Some(pane_id) = pane else { return };
         match action {
             ContextAction::Copy => {
                 if let Some(text) = self.panes.get(&pane_id).and_then(|p| p.selected_text()) {
@@ -2449,7 +2525,31 @@ impl App {
                 self.set_active_pane(pane_id);
                 self.run_action(Action::ClosePane);
             }
+            _ => {}
         }
+    }
+
+    /// Demande confirmation avant de retirer un projet de la liste (ses fichiers restent).
+    fn ask_remove_project(&mut self, index: usize) {
+        let Some(p) = self.projects.get(index) else { return };
+        let path = p.path.clone();
+        let name = p.name.clone();
+        let running: Vec<String> = self
+            .pane_project
+            .iter()
+            .filter(|(_, pp)| **pp == path)
+            .filter_map(|(id, _)| self.panes.get(id).and_then(|pane| pane.foreground_process()))
+            .collect();
+        let body = if running.is_empty() {
+            i18n::tr("Ses terminaux seront fermés.").to_string()
+        } else {
+            i18n::trf("Ses terminaux seront fermés. Toujours en cours : {list}.", &[("list", &running.join(", "))])
+        };
+        self.modal = Modal::Confirm {
+            title: i18n::trf("Retirer « {name} » de la liste ?", &[("name", &name)]),
+            body,
+            action: Pending::RemoveProject(path),
+        };
     }
 
     pub fn error(&mut self, title: &str, body: &str) {
@@ -4948,26 +5048,14 @@ impl App {
                     self.focus = Focus::Main;
                 }
                 KeyCode::Delete | KeyCode::Char('x') | KeyCode::Char('d') => {
-                    if let Some(p) = self.projects.get(self.sel_project) {
-                        let path = p.path.clone();
-                        let name = p.name.clone();
-                        let running: Vec<String> = self
-                            .pane_project
-                            .iter()
-                            .filter(|(_, pp)| **pp == path)
-                            .filter_map(|(id, _)| self.panes.get(id).and_then(|pane| pane.foreground_process()))
-                            .collect();
-                        let body = if running.is_empty() {
-                            i18n::tr("Ses terminaux seront fermés.").to_string()
-                        } else {
-                            i18n::trf("Ses terminaux seront fermés. Toujours en cours : {list}.", &[("list", &running.join(", "))])
-                        };
-                        self.modal = Modal::Confirm {
-                            title: i18n::trf("Retirer « {name} » de la liste ?", &[("name", &name)]),
-                            body,
-                            action: Pending::RemoveProject(path),
-                        };
-                    }
+                    let i = self.sel_project;
+                    self.ask_remove_project(i);
+                }
+                // Menu du projet (comme le clic droit) ; `m` est déjà pris par le message de commit.
+                KeyCode::Char(' ') | KeyCode::F(10) => {
+                    let i = self.sel_project;
+                    let (x, y) = self.hit.projects.iter().find(|(j, _)| *j == i).map(|(_, r)| (r.x + 2, r.y + 1)).unwrap_or((2, 2));
+                    self.open_project_menu(i, x, y);
                 }
                 _ => {}
             },
@@ -6381,6 +6469,10 @@ impl App {
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
+                if let Some((i, _)) = self.hit.projects.iter().find(|(_, r)| inside(r)).copied() {
+                    self.open_project_menu(i, x, y);
+                    return;
+                }
                 if let Some((id, rect)) = pane_at {
                     self.set_active_pane(id);
                     let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
@@ -6947,6 +7039,69 @@ pub(crate) mod tests {
         assert_eq!(app.theme.as_ref().map(|t| t.id.as_str()), Some("nord"));
     }
 
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn menu_labels(app: &App) -> Vec<&'static str> {
+        match &app.modal {
+            Modal::ContextMenu { items, .. } => items
+                .iter()
+                .filter_map(|it| match it {
+                    ContextEntry::Item { label, .. } => Some(*label),
+                    ContextEntry::Separator => None,
+                })
+                .collect(),
+            _ => panic!("menu contextuel attendu"),
+        }
+    }
+
+    #[test]
+    fn right_click_on_a_project_opens_its_menu_and_acts_on_it() {
+        let mut app = test_app_with_projects();
+        app.hit.projects = vec![(0, Rect::new(1, 3, 30, 1)), (1, Rect::new(1, 4, 30, 1))];
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: 5,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        });
+        // Le clic droit active le projet cliqué (le second), puis ouvre son menu.
+        assert_eq!(app.active, Some(1));
+        let labels = menu_labels(&app);
+        assert_eq!(labels.first(), Some(&"Nouveau terminal"));
+        assert!(labels.contains(&"Rechercher dans ce projet…"));
+        assert!(!labels.contains(&"Nouveau worktree…"), "pas de worktree hors d'un dépôt Git");
+        let Modal::ContextMenu { pane, items, .. } = &app.modal else { unreachable!() };
+        assert!(pane.is_none());
+        assert!(matches!(items[0], ContextEntry::Item { shortcut: "Alt+Maj+T", .. }));
+
+        // « Retirer de la liste » demande confirmation pour ce projet-là.
+        let idx = items
+            .iter()
+            .position(|it| matches!(it, ContextEntry::Item { action: ContextAction::ProjectRemove, .. }))
+            .unwrap();
+        if let Modal::ContextMenu { selected, .. } = &mut app.modal {
+            *selected = idx;
+        }
+        app.handle_key(press(KeyCode::Enter));
+        assert!(matches!(&app.modal, Modal::Confirm { action: Pending::RemoveProject(p), .. } if p == Path::new("/tmp/beta")));
+    }
+
+    #[test]
+    fn space_opens_the_project_menu_from_the_keyboard() {
+        let mut app = test_app_with_projects();
+        app.projects[1].worktree_of = Some(PathBuf::from("/tmp/alpha"));
+        app.focus = Focus::Sidebar;
+        app.section = Section::Projects;
+        app.sel_project = 1;
+        app.handle_key(press(KeyCode::Char(' ')));
+        assert_eq!(app.active, Some(1));
+        assert!(menu_labels(&app).contains(&"Supprimer ce worktree…"));
+        app.handle_key(press(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
+    }
+
     pub(crate) fn test_app_with_projects() -> App {
         use std::sync::mpsc;
 
@@ -7253,10 +7408,10 @@ pub(crate) mod tests {
     #[test]
     fn context_menu_navigation_skips_disabled_and_separators() {
         let items = vec![
-            ContextEntry::Item { label: "Copier", action: ContextAction::Copy, enabled: false },
-            ContextEntry::Item { label: "Coller", action: ContextAction::Paste, enabled: true },
+            ContextEntry::Item { label: "Copier", shortcut: "", action: ContextAction::Copy, enabled: false },
+            ContextEntry::Item { label: "Coller", shortcut: "", action: ContextAction::Paste, enabled: true },
             ContextEntry::Separator,
-            ContextEntry::Item { label: "Fermer", action: ContextAction::ClosePane, enabled: true },
+            ContextEntry::Item { label: "Fermer", shortcut: "", action: ContextAction::ClosePane, enabled: true },
         ];
         // Bloqué en haut sur « Coller » car « Copier » est grisé.
         assert_eq!(context_menu_step(&items, 1, -1), 1);

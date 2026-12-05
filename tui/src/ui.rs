@@ -2357,10 +2357,12 @@ impl App {
                 f.render_widget(Paragraph::new(tlines), targets_area);
             }
             Modal::ContextMenu { x, y, items, selected, .. } => {
+                // Libellé à gauche, raccourci à droite (séparés d'au moins 3 espaces).
                 let max_label = items
                     .iter()
                     .filter_map(|it| match it {
-                        ContextEntry::Item { label, .. } => Some(label.width()),
+                        ContextEntry::Item { label, shortcut, .. } if shortcut.is_empty() => Some(label.width()),
+                        ContextEntry::Item { label, shortcut, .. } => Some(label.width() + 3 + shortcut.width()),
                         ContextEntry::Separator => None,
                     })
                     .max()
@@ -2388,10 +2390,13 @@ impl App {
                         ContextEntry::Separator => {
                             buf.set_string(inner.x, row_y, "─".repeat(inner_w), dim());
                         }
-                        ContextEntry::Item { label, enabled, .. } => {
+                        ContextEntry::Item { label, shortcut, enabled, .. } => {
                             let row_rect = Rect::new(inner.x, row_y, inner.width, 1);
                             self.hit.context_menu_items.push((i, row_rect));
-                            let text = fit(&format!(" {label}"), inner_w);
+                            let left = format!(" {label}");
+                            let right = if shortcut.is_empty() { String::new() } else { format!("{shortcut} ") };
+                            let gap = inner_w.saturating_sub(left.width() + right.width());
+                            let text = fit(&format!("{left}{}{right}", " ".repeat(gap)), inner_w);
                             let padded = format!("{text}{}", " ".repeat(inner_w.saturating_sub(text.width())));
                             let style = if !*enabled {
                                 dim()
@@ -2401,6 +2406,11 @@ impl App {
                                 Style::new()
                             };
                             buf.set_string(inner.x, row_y, padded, style);
+                            // Raccourci atténué, sauf sur la ligne sélectionnée (déjà en vidéo inverse).
+                            if !right.is_empty() && gap > 0 && *enabled && i != *selected {
+                                let rx = inner.x + (inner_w - right.width()) as u16;
+                                buf.set_string(rx, row_y, &right, dim());
+                            }
                         }
                     }
                 }
@@ -3457,7 +3467,7 @@ fn status_badge_and_hints(focus: Focus, section: Section, git_tab: GitTab, in_do
     }
     if focus == Focus::Sidebar {
         let hints = match section {
-            Section::Projects => i18n::tr("⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Alt+Maj+X commandes"),
+            Section::Projects => i18n::tr("⏎ ouvrir · espace menu · x retirer · o ajouter · Tab section · Échap terminal · Alt+Maj+X commandes"),
             Section::Agents => i18n::tr("⏎ ouvrir · Tab section · Échap terminal · Alt+Maj+A historique · Alt+Maj+X commandes"),
             Section::Changes => match git_tab {
                 GitTab::Changes => i18n::tr("⏎ diff · espace indexer · x annuler · a tout indexer · c message · p push · b branches · Échap terminal"),
@@ -4418,7 +4428,7 @@ mod tests {
 
         let mut app = crate::app::tests::test_app_with_projects();
         app.modal = Modal::ContextMenu {
-            pane: 1,
+            pane: Some(1),
             x: 78,
             y: 23,
             link: Some(crate::links::Link {
@@ -4430,10 +4440,10 @@ mod tests {
                 col: None,
             }),
             items: vec![
-                ContextEntry::Item { label: "Copier", action: ContextAction::Copy, enabled: false },
-                ContextEntry::Item { label: "Coller", action: ContextAction::Paste, enabled: true },
+                ContextEntry::Item { label: "Copier", shortcut: "", action: ContextAction::Copy, enabled: false },
+                ContextEntry::Item { label: "Coller", shortcut: "", action: ContextAction::Paste, enabled: true },
                 ContextEntry::Separator,
-                ContextEntry::Item { label: "Fermer ce terminal", action: ContextAction::ClosePane, enabled: true },
+                ContextEntry::Item { label: "Fermer ce terminal", shortcut: "Alt+Maj+W", action: ContextAction::ClosePane, enabled: true },
             ],
             selected: 1,
         };

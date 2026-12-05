@@ -9,6 +9,7 @@ from . import agents as agent_mod
 from . import editor as editor_mod
 from . import files as files_mod
 from . import links as links_mod
+from . import project_menu
 from . import worktree as worktree_mod
 from .agents_panel import AgentsPanel
 from .command_watch import format_duration
@@ -289,6 +290,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._pane_mode = None
         self._restored_projects = set()
         self._pending_prefill = {}
+        self._project_popover = None
         self._hints = None
 
         width, height = self.state.get("window_size", [1300, 820])
@@ -461,6 +463,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("new-worktree", self.show_new_worktree),
             ("open-worktree", self.show_open_worktree),
             ("remove-worktree", self.ask_remove_worktree),
+            ("remove-project", lambda: self.active is not None and self.remove_project(self.active)),
             ("focus-left", lambda: self._focus_direction(-1, 0)),
             ("focus-right", lambda: self._focus_direction(1, 0)),
             ("focus-up", lambda: self._focus_direction(0, -1)),
@@ -642,6 +645,40 @@ class SidettyWindow(Adw.ApplicationWindow):
                 self._update_title()
         self.sidebar_rail.refresh()
         self.save_state()
+
+    def show_project_menu(self, project, widget, x, y):
+        """Menu d'un projet (clic droit sur la liste) : active ce projet, puis propose ses actions
+        courantes ; GTK affiche à droite le raccourci des actions qui en ont un."""
+        self.activate_project(project)
+        menu = Gio.Menu()
+        # Dépôt pas encore lu : on propose quand même le worktree (l'action dira ce qu'il en est).
+        is_git = project.repo.is_repo or not project.repo.discovered
+        for group in project_menu.sections(is_git, project.worktree_of is not None):
+            section = Gio.Menu()
+            for label, action in group:
+                section.append(tr(label), action)
+            menu.append_section(None, section)
+        if self._project_popover is not None:
+            self._project_popover.unparent()
+        popover = Gtk.PopoverMenu.new_from_model(menu)
+        popover.set_has_arrow(False)
+        popover.set_parent(widget)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(rect)
+
+        def on_closed(pop):
+            def drop():
+                if self._project_popover is pop:
+                    pop.unparent()
+                    self._project_popover = None
+                return False
+
+            GLib.idle_add(drop)
+
+        popover.connect("closed", on_closed)
+        self._project_popover = popover
+        popover.popup()
 
     def remove_project(self, project):
         view = self.views.get(project.path)

@@ -122,6 +122,7 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 | Open URL, file path (`:line:col`), or commit | `Ctrl+click` (preview or editor via `path_links`) |
 | Terminal menu (incl. *Open in editor* on paths) / paste selection | Right-click (`Shift+right-click` in mouse apps) / Middle-click |
 | Rename / reorder a tab | Double-click / Drag the tab |
+| Project menu (new terminal, open a file, search, worktrees, remove) | Right-click a project (`Space` or `Shift+F10` in the list) |
 
 #### Git panel (`Alt+Shift+G`, `Esc` to return to terminal)
 | Key | Action |
@@ -225,7 +226,7 @@ gtk/      desktop app (Python, GTK 4, libadwaita, VTE)
 tui/      terminal flavour (Rust, ratatui, alacritty_terminal)
 themes/   colour themes shared by both
 i18n/     translations shared by both
-tests/    shared parity test fixtures (agents, Markdown, config.toml, links, editor, fuzzy, search, worktrees)
+tests/    shared parity test fixtures (agents, Markdown, config.toml, links, editor, fuzzy, search, worktrees, project menu)
 docs/     build guides, agents protocol, screenshots, logo
 ```
 

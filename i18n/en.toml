@@ -338,7 +338,7 @@
 "Aide : raccourcis clavier" = "Help: keyboard shortcuts"
 
 # Barre d'état (TUI)
-"⏎ ouvrir · x retirer · o ajouter · Tab section · Échap terminal · Alt+Maj+X commandes" = "⏎ open · x remove · o add · Tab section · Esc terminal · Alt+Shift+X commands"
+"⏎ ouvrir · espace menu · x retirer · o ajouter · Tab section · Échap terminal · Alt+Maj+X commandes" = "⏎ open · space menu · x remove · o add · Tab section · Esc terminal · Alt+Shift+X commands"
 "⏎ diff · espace indexer · x annuler · a tout indexer · c message · p push · b branches · Échap terminal" = "⏎ diff · space stage · x discard · a stage all · c message · p push · b branches · Esc terminal"
 "⏎ voir le commit · v toutes/courante · Tab section · Échap terminal · Alt+Maj+X commandes" = "⏎ view commit · v all/current · Tab section · Esc terminal · Alt+Shift+X commands"
 "↑↓ PgPréc PgSuiv : défiler · q : fermer · Alt+Maj+X : commandes" = "↑↓ PgUp PgDn: scroll · q: close · Alt+Shift+X: commands"
@@ -720,6 +720,12 @@
 "Copié : {text}" = "Copied: {text}"
 "Étiqueter les liens, chemins et commits" = "Label links, paths and commits"
 "étiqueter les liens, chemins et commits" = "label links, paths and commits"
+
+# Menu d'un projet (clic droit sur la liste des projets)
+"Ouvrir un fichier…" = "Open a file…"
+"Rechercher dans ce projet…" = "Search in this project…"
+"Nouveau worktree…" = "New worktree…"
+"Supprimer ce worktree…" = "Remove this worktree…"
 
 # Éditeur
 "Ouvrir dans l'éditeur" = "Open in editor"

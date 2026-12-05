@@ -122,6 +122,7 @@ sidetty-tui agent --name "Relecture" -- <cmd> # suit un outil en arrière-plan d
 | Ouvrir une URL, un chemin (`:ligne:col`) ou un commit | `Ctrl+clic` (aperçu ou éditeur selon `path_links`) |
 | Menu du terminal (dont *Ouvrir dans l'éditeur* sur un chemin) / coller la sélection | Clic droit (`Maj+clic droit` si souris captée) / Clic milieu |
 | Renommer / réordonner un onglet | Double-clic / Glisser l'onglet |
+| Menu du projet (nouveau terminal, ouvrir un fichier, rechercher, worktrees, retirer) | Clic droit sur un projet (`Espace` ou `Maj+F10` dans la liste) |
 
 #### Panneau Git (`Alt+Maj+G`, `Échap` pour revenir au terminal)
 | Touche | Action |
@@ -225,7 +226,7 @@ gtk/      application de bureau (Python, GTK 4, libadwaita, VTE)
 tui/      version terminal (Rust, ratatui, alacritty_terminal)
 themes/   thèmes de couleurs partagés par les deux
 i18n/     traductions partagées par les deux
-tests/    données de test partagées (agents, Markdown, config.toml, liens, éditeur, fuzzy, recherche, worktrees)
+tests/    données de test partagées (agents, Markdown, config.toml, liens, éditeur, fuzzy, recherche, worktrees, menu de projet)
 docs/     guides de compilation, protocole des agents, captures, logo
 ```
 

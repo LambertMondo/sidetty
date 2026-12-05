@@ -1,0 +1,21 @@
+# Entrées du menu d'un projet (clic droit sur la liste des projets, ou `Espace` dans la version terminal).
+# Vérifiées à l'identique par tui/src/project_menu.rs et gtk/tests/test_project_menu.py.
+# `git` : le dossier est un dépôt Git ; `linked` : c'est un worktree lié. "-" = séparateur.
+
+[[case]]
+name = "dossier hors Git"
+git = false
+linked = false
+expected = ["new-terminal", "quick-open", "search", "editor", "-", "remove"]
+
+[[case]]
+name = "dépôt Git"
+git = true
+linked = false
+expected = ["new-terminal", "quick-open", "search", "editor", "-", "new-worktree", "-", "remove"]
+
+[[case]]
+name = "worktree lié"
+git = true
+linked = true
+expected = ["new-terminal", "quick-open", "search", "editor", "-", "new-worktree", "remove-worktree", "-", "remove"]

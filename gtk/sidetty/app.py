@@ -13,23 +13,23 @@ from .window import SidettyWindow
 # (Ptyxis et les autres terminaux gardent Ctrl+Maj pour eux, pas une fenêtre à nous).
 ACCELS = {
     "win.palette": ["<Ctrl>space", "<Ctrl><Shift>p", "<Alt><Shift>x"],
-    "win.new-tab": ["<Ctrl><Shift>t", "<Alt><Shift>t"],
-    "win.close-pane": ["<Ctrl><Shift>w", "<Alt><Shift>w"],
-    "win.split-right": ["<Ctrl><Shift>d", "<Alt><Shift>d"],
-    "win.split-down": ["<Ctrl><Shift>e", "<Alt><Shift>e"],
-    "win.zoom-pane": ["<Ctrl><Shift>z", "<Alt><Shift>z"],
+    "win.new-tab": ["<Alt><Shift>t", "<Ctrl><Shift>t"],
+    "win.close-pane": ["<Alt><Shift>w", "<Ctrl><Shift>w"],
+    "win.split-right": ["<Alt><Shift>d", "<Ctrl><Shift>d"],
+    "win.split-down": ["<Alt><Shift>e", "<Ctrl><Shift>e"],
+    "win.zoom-pane": ["<Alt><Shift>z", "<Ctrl><Shift>z"],
     "win.next-tab": ["<Alt><Shift>n"],
     "win.prev-tab": ["<Alt><Shift>p"],
     "win.search-terminal": ["<Alt><Shift>s"],
-    "win.add-project": ["<Ctrl><Shift>o", "<Alt><Shift>o"],
-    "win.toggle-sidebar": ["<Ctrl><Shift>b", "<Alt><Shift>b"],
+    "win.add-project": ["<Alt><Shift>o", "<Ctrl><Shift>o"],
+    "win.toggle-sidebar": ["<Alt><Shift>b", "<Ctrl><Shift>b"],
     "win.agents": ["<Alt><Shift>a"],
-    "win.git-panel": ["<Ctrl><Shift>g", "<Alt><Shift>g"],
+    "win.git-panel": ["<Alt><Shift>g", "<Ctrl><Shift>g"],
     "win.files-tree": ["<Alt><Shift>f"],
     "win.quick-open": ["<Alt><Shift>l"],
     "win.search-project": ["<Alt><Shift>m"],
     # Alt+Maj+C et Alt+Maj+U sont gérés dans SidettyWindow pour être laissés à Helix au premier plan.
-    "win.refresh-git": ["<Ctrl><Shift>r", "<Alt><Shift>r"],
+    "win.refresh-git": ["<Alt><Shift>r", "<Ctrl><Shift>r"],
     "win.zoom-in": ["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"],
     "win.zoom-out": ["<Ctrl>minus", "<Ctrl>KP_Subtract"],
     "win.zoom-reset": ["<Ctrl>0", "<Ctrl>KP_0", "<Ctrl>agrave"],
@@ -40,7 +40,7 @@ ACCELS = {
     "win.focus-up": ["<Alt><Shift>Up"],
     "win.focus-down": ["<Alt><Shift>Down"],
     "win.shortcuts": ["<Alt><Shift>h", "<Ctrl>question"],
-    "app.quit": ["<Ctrl><Shift>q", "<Alt><Shift>q"],
+    "app.quit": ["<Alt><Shift>q", "<Ctrl><Shift>q"],
 }
 
 

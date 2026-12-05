@@ -17,6 +17,7 @@ mod links;
 mod logo;
 mod markdown;
 mod pane;
+mod project_menu;
 mod search;
 mod setup;
 mod state;

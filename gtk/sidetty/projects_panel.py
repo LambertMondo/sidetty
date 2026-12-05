@@ -1,6 +1,6 @@
 """Liste des projets (dossiers) en haut de la barre latérale."""
 
-from gi.repository import Gtk, Pango
+from gi.repository import Gdk, Gtk, Pango
 
 from .i18n import N_, tr, tr_n
 from .util import shorten_home
@@ -50,7 +50,27 @@ class ProjectRow(Gtk.ListBoxRow):
         self.panel = panel
         self.set_child(self.box)
         self.set_tooltip_text(shorten_home(project.path))
+
+        # Menu du projet : clic droit, ou Maj+F10 / touche Menu quand la ligne a le focus.
+        right_click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        right_click.connect("pressed", self._on_right_click)
+        self.add_controller(right_click)
+        keys = Gtk.ShortcutController()
+        keys.add_shortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("<Shift>F10|Menu"),
+                Gtk.CallbackAction.new(lambda *_: self._open_menu(self.get_width() // 2, self.get_height() // 2) or True),
+            )
+        )
+        self.add_controller(keys)
         self.refresh()
+
+    def _on_right_click(self, gesture, _n_press, x, y):
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self._open_menu(x, y)
+
+    def _open_menu(self, x, y):
+        self.panel.window.show_project_menu(self.project, self, x, y)
 
     def refresh(self):
         project = self.project
