@@ -38,7 +38,7 @@ const QUICK_OPEN_SIZE: (u16, u16) = (86, 26);
 const PROJECT_SEARCH_SIZE: (u16, u16) = (96, 28);
 const MESSAGE_SIZE: (u16, u16) = (76, 14);
 const ADD_PROJECT_SIZE: (u16, u16) = (80, 6);
-const NEW_WORKTREE_SIZE: (u16, u16) = (80, 16);
+const NEW_WORKTREE_SIZE: (u16, u16) = (80, 19);
 const OPEN_WORKTREE_SIZE: (u16, u16) = (80, 18);
 const RENAME_TAB_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
@@ -2118,7 +2118,9 @@ impl App {
                 let b = block(i18n::tr("Nouveau worktree"), true);
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
-                let [branch_lbl, branch_area, folder_lbl, folder_area, list_area, help] = Layout::vertical([
+                let [explain, _, branch_lbl, branch_area, folder_lbl, folder_area, list_area, help] = Layout::vertical([
+                    Constraint::Length(2),
+                    Constraint::Length(1),
                     Constraint::Length(1),
                     Constraint::Length(1),
                     Constraint::Length(1),
@@ -2127,6 +2129,8 @@ impl App {
                     Constraint::Length(1),
                 ])
                 .areas(inner);
+                // Ce qu'est un worktree, pour qui découvre Git.
+                f.render_widget(Paragraph::new(Span::styled(new_worktree_explanation(), dim())).wrap(Wrap { trim: true }), explain);
                 let branch_active = *focus == WorktreeField::Branch;
                 let folder_active = *focus == WorktreeField::Folder;
                 let lbl_style = |active: bool| {
@@ -2606,7 +2610,8 @@ impl App {
                         }
                     }
                 } else {
-                    Line::from("")
+                    // Rien de tapé : dire ce que fait cette fenêtre.
+                    Line::from(Span::styled(fit(i18n::tr("Texte à chercher dans tous les fichiers du projet (2 caractères au moins)"), info_w), dim()))
                 };
                 f.render_widget(Paragraph::new(info_line), info_area);
 
@@ -3557,6 +3562,10 @@ fn add_project_help() -> &'static str {
     i18n::tr("Tab : compléter · Entrée : ajouter · Échap : annuler")
 }
 
+fn new_worktree_explanation() -> &'static str {
+    i18n::tr("Un worktree est une deuxième copie du projet, sur une autre branche : tu y travailles (ou un agent) sans toucher à tes fichiers en cours.")
+}
+
 fn new_worktree_help() -> &'static str {
     i18n::tr("Tab : compléter / champ suivant · ↑↓ : branches · Entrée : créer · Échap")
 }
@@ -3782,6 +3791,8 @@ mod tests {
                 assert!(add_project_help().width() <= add_inner_w, "{lang:?} aide ajout projet trop large");
                 let wt_new_inner_w = (NEW_WORKTREE_SIZE.0 - 2) as usize;
                 assert!(new_worktree_help().width() <= wt_new_inner_w, "{lang:?} aide nouveau worktree trop large");
+                // Explication sur 2 lignes au plus (marge pour le retour à la ligne par mots).
+                assert!(new_worktree_explanation().width() <= 2 * wt_new_inner_w - 16, "{lang:?} explication worktree trop longue");
                 let wt_open_inner_w = (OPEN_WORKTREE_SIZE.0 - 2) as usize;
                 assert!(open_worktree_help().width() <= wt_open_inner_w, "{lang:?} aide ouvrir worktree trop large");
                 let rename_inner_w = (RENAME_TAB_SIZE.0 - 2) as usize;

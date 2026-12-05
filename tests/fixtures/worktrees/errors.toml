@@ -1,0 +1,99 @@
+# Erreurs de `git worktree add` / `git worktree remove`, reconnues pour être expliquées en clair.
+# Messages réels de git 2.53 (en anglais avec LC_ALL=C, en français avec une locale fr_FR), chemins
+# remplacés par des chemins fictifs. Vérifiés à l'identique par tui/src/worktree.rs et
+# gtk/tests/test_worktree.py. `kind` absent = message inconnu (affiché tel quel) ; `value` = chemin
+# ou nom extrait du message.
+
+[[case]]
+name = "branche déjà ouverte (anglais)"
+stderr = "Preparing worktree (checking out 'main')\nfatal: 'main' is already used by worktree at '/work/acme-api'"
+kind = "branch-in-use"
+value = "/work/acme-api"
+
+[[case]]
+name = "branche déjà ouverte (ancien git)"
+stderr = "fatal: 'feat' is already checked out at '/work/acme-api.feat'"
+kind = "branch-in-use"
+value = "/work/acme-api.feat"
+
+[[case]]
+name = "branche déjà ouverte (locale française, message non traduit par git)"
+stderr = "Préparation de l'arbre de travail (extraction de 'feat')\nfatal: 'feat' is already used by worktree at '/work/acme-api.feat'"
+kind = "branch-in-use"
+value = "/work/acme-api.feat"
+
+[[case]]
+name = "dossier existant (anglais)"
+stderr = "Preparing worktree (checking out 'feat')\nfatal: '../acme-api.feat' already exists"
+kind = "folder-exists"
+value = "../acme-api.feat"
+
+[[case]]
+name = "dossier existant (français)"
+stderr = "Préparation de l'arbre de travail (extraction de 'feat')\nfatal: '../acme-api.feat' existe déjà"
+kind = "folder-exists"
+value = "../acme-api.feat"
+
+[[case]]
+name = "branche existante (anglais)"
+stderr = "Preparing worktree (new branch 'feat')\nfatal: a branch named 'feat' already exists"
+kind = "branch-exists"
+value = "feat"
+
+[[case]]
+name = "branche existante (français)"
+stderr = "Préparation de l'arbre de travail (nouvelle branche 'feat')\nfatal: Une branche nommée 'feat' existe déjà"
+kind = "branch-exists"
+value = "feat"
+
+[[case]]
+name = "nom de branche invalide (anglais)"
+stderr = "Preparing worktree (new branch 'bad~name')\nfatal: 'bad~name' is not a valid branch name\nhint: See 'git help check-ref-format'\nhint: Disable this message with \"git config set advice.refSyntax false\""
+kind = "invalid-branch-name"
+value = "bad~name"
+
+[[case]]
+name = "nom de branche invalide (français)"
+stderr = "Préparation de l'arbre de travail (nouvelle branche 'bad name')\nfatal: 'bad name' n'est pas un nom de branche valide\nhint: See 'git help check-ref-format'"
+kind = "invalid-branch-name"
+value = "bad name"
+
+[[case]]
+name = "référence invalide (anglais)"
+stderr = "fatal: invalid reference: nonexistent"
+kind = "invalid-reference"
+value = "nonexistent"
+
+[[case]]
+name = "référence invalide (français)"
+stderr = "fatal: référence invalide : nonexistent"
+kind = "invalid-reference"
+value = "nonexistent"
+
+[[case]]
+name = "fichiers modifiés (anglais)"
+stderr = "fatal: '../acme-api.feat' contains modified or untracked files, use --force to delete it"
+kind = "dirty"
+value = ""
+
+[[case]]
+name = "fichiers modifiés (français)"
+stderr = "fatal: '../acme-api.feat' contient des fichiers modifiés ou non-suivis, utilisez --force pour le supprimer"
+kind = "dirty"
+value = ""
+
+[[case]]
+name = "verrouillé avec raison (anglais)"
+stderr = "fatal: cannot remove a locked working tree, lock reason: external disk\nuse 'remove -f -f' to override or unlock first"
+kind = "locked"
+value = ""
+
+[[case]]
+name = "verrouillé (français)"
+stderr = "fatal: impossible de supprimer un arbre de travail verrouillé;\nutilisez 'move -f -f' pour outrepasser ou déverrouiller avant"
+kind = "locked"
+value = ""
+
+[[case]]
+name = "message inconnu"
+stderr = "fatal: Unable to create '/work/acme-api/.git/index.lock': File exists."

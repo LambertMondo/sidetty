@@ -14,7 +14,7 @@ from . import worktree as worktree_mod
 from .agents_panel import AgentsPanel
 from .command_watch import format_duration
 from .git_panel import GitPanel
-from .gitrepo import Repo
+from .gitrepo import GitError, Repo
 from .i18n import tr
 from .md_view import PreviewPanel
 from .project_view import ProjectView
@@ -1853,7 +1853,11 @@ class SidettyWindow(Adw.ApplicationWindow):
             dialog.close()
 
             def work():
-                return worktree_mod.add_worktree(repo.root, branch, folder, mode)
+                try:
+                    return worktree_mod.add_worktree(repo.root, branch, folder, mode)
+                except GitError as exc:
+                    # Erreur reconnue : explication en clair, puis le message de git.
+                    raise GitError(worktree_mod.error_body(str(exc))) from exc
 
             def on_done(_res):
                 prefill = self.settings.get("worktree_prefill")
@@ -1867,7 +1871,10 @@ class SidettyWindow(Adw.ApplicationWindow):
         folder_entry.connect("activate", submit)
         create_btn.connect("clicked", submit)
 
-        for widget in (branch_label, branch_entry, suggestions_scroller, folder_label, folder_entry, buttons):
+        # Ce qu'est un worktree, pour qui découvre Git.
+        explain = Gtk.Label(label=tr("Un worktree est une deuxième copie du projet, sur une autre branche : tu y travailles (ou un agent) sans toucher à tes fichiers en cours."), wrap=True, xalign=0, max_width_chars=60)
+        explain.add_css_class("dim-label")
+        for widget in (explain, branch_label, branch_entry, suggestions_scroller, folder_label, folder_entry, buttons):
             box.append(widget)
 
         toolbar = Adw.ToolbarView()
@@ -1949,7 +1956,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             def done(_res, error):
                 self.git_panel._set_busy(-1)
                 if error is not None:
-                    self.show_error(tr("{op} : échec", op=tr("Suppression du worktree")), str(error))
+                    self.show_error(tr("{op} : échec", op=tr("Suppression du worktree")), worktree_mod.error_body(str(error)))
                     self.git_ctl.request(project, 0)
                     return
                 self._do_remove_project(project)

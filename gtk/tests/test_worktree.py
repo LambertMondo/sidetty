@@ -54,6 +54,21 @@ class WorktreeTest(unittest.TestCase):
         porc_bare = (FIXTURES_DIR / "porcelain-bare.txt").read_text(encoding="utf-8")
         self.assertEqual(worktree.parse_porcelain(porc_bare), _to_worktrees(exp["porcelain_bare"]))
 
+    def test_shared_error_fixtures(self):
+        import tomllib
+
+        cases = tomllib.loads((FIXTURES_DIR / "errors.toml").read_text(encoding="utf-8"))["case"]
+        self.assertGreaterEqual(len(cases), 10)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                expected = (case["kind"], case["value"]) if "kind" in case else None
+                self.assertEqual(worktree.classify_error(case["stderr"]), expected)
+                body = worktree.error_body(case["stderr"])
+                if expected is None:
+                    self.assertEqual(body, case["stderr"])
+                else:
+                    self.assertTrue(body.endswith(case["stderr"]) and len(body) > len(case["stderr"]))
+
     def test_default_folder_and_argv(self):
         self.assertEqual(worktree.default_folder("/srv/acme-api", "feat/auth"), "/srv/acme-api.feat-auth")
         self.assertEqual(worktree.default_folder("/srv/acme-api/", "fix/a/b"), "/srv/acme-api.fix-a-b")

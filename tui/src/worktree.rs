@@ -262,6 +262,78 @@ pub fn remove_worktree(main_repo_path: &Path, folder: &Path) -> GitResult<String
     check_output(out, "worktree")
 }
 
+/// Erreur de `git worktree add` / `remove` reconnue : son genre et la valeur extraite du message
+/// (chemin ou nom de branche, vide s'il n'y en a pas). Messages anglais et français de git ;
+/// `None` pour un message inconnu, affiché tel quel. Cas partagés : `tests/fixtures/worktrees/errors.toml`.
+pub fn classify_error(raw: &str) -> Option<(&'static str, String)> {
+    fn quoted_after(text: &str, markers: &[&str]) -> Option<String> {
+        markers.iter().find_map(|m| {
+            let i = text.find(m)?;
+            Some(text[i + m.len()..].split('\'').next().unwrap_or("").to_string())
+        })
+    }
+    fn quoted_before(text: &str, markers: &[&str]) -> Option<String> {
+        markers.iter().find_map(|m| {
+            let head = &text[..text.find(m)?];
+            Some(head[head.rfind('\'')? + 1..].to_string())
+        })
+    }
+    if let Some(v) = quoted_after(raw, &["already used by worktree at '", "already checked out at '"]) {
+        return Some(("branch-in-use", v));
+    }
+    // Avant « dossier existant » : « a branch named 'x' already exists » finit pareil.
+    if let Some(v) = quoted_after(raw, &["a branch named '", "Une branche nommée '"]) {
+        return Some(("branch-exists", v));
+    }
+    if let Some(v) = quoted_before(raw, &["' is not a valid branch name", "' n'est pas un nom de branche valide"]) {
+        return Some(("invalid-branch-name", v));
+    }
+    if let Some(v) = quoted_before(raw, &["' already exists", "' existe déjà"]) {
+        return Some(("folder-exists", v));
+    }
+    for m in ["invalid reference: ", "référence invalide : "] {
+        if let Some(i) = raw.find(m) {
+            return Some(("invalid-reference", raw[i + m.len()..].lines().next().unwrap_or("").trim().to_string()));
+        }
+    }
+    if raw.contains("contains modified or untracked files") || raw.contains("contient des fichiers modifiés ou non-suivis") {
+        return Some(("dirty", String::new()));
+    }
+    if raw.contains("cannot remove a locked working tree") || raw.contains("impossible de supprimer un arbre de travail verrouillé") {
+        return Some(("locked", String::new()));
+    }
+    None
+}
+
+/// Texte d'erreur à montrer : l'explication en clair et ce qu'il faut faire, puis le message brut
+/// de git ; le message brut seul si l'erreur n'est pas reconnue.
+pub fn error_body(raw: &str) -> String {
+    let Some((kind, value)) = classify_error(raw) else { return raw.to_string() };
+    let text = match kind {
+        "branch-in-use" => i18n::trf(
+            "Cette branche est déjà ouverte dans un autre worktree : {path}. Ouvre-le avec « Projet : ouvrir un worktree… ».",
+            &[("path", &crate::util::shorten_home(Path::new(&value)))],
+        ),
+        "folder-exists" => i18n::trf("Le dossier {path} existe déjà. Choisis un autre dossier.", &[("path", &value)]),
+        "branch-exists" => i18n::trf(
+            "Une branche « {name} » existe déjà. Choisis un autre nom, ou sélectionne cette branche dans la liste.",
+            &[("name", &value)],
+        ),
+        "invalid-branch-name" => i18n::trf(
+            "« {name} » n'est pas un nom de branche valide : évite les espaces et les caractères ~ ^ : ? * [ \\.",
+            &[("name", &value)],
+        ),
+        "invalid-reference" => i18n::trf("Branche introuvable : {name}.", &[("name", &value)]),
+        "dirty" => i18n::tr(
+            "Ce worktree contient des fichiers modifiés ou nouveaux. Commite-les ou annule-les, puis recommence : rien n'a été supprimé.",
+        )
+        .to_string(),
+        "locked" => i18n::tr("Ce worktree est verrouillé. Déverrouille-le avec « git worktree unlock », puis recommence.").to_string(),
+        _ => return raw.to_string(),
+    };
+    format!("{text}\n\n{}\n{raw}", i18n::tr("Message de Git :"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +394,26 @@ mod tests {
         rev_parse_linked: Option<String>,
         porcelain_real: Vec<ExpectedWorktree>,
         porcelain_bare: Vec<ExpectedWorktree>,
+    }
+
+    #[test]
+    fn shared_fixtures_errors() {
+        let raw = fs::read_to_string(fixtures_dir().join("errors.toml")).expect("errors.toml manquant");
+        let table: toml::Table = raw.parse().expect("errors.toml invalide");
+        let cases = table["case"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let stderr = case["stderr"].as_str().unwrap();
+            let expected = case.get("kind").map(|k| (k.as_str().unwrap(), case["value"].as_str().unwrap().to_string()));
+            assert_eq!(classify_error(stderr), expected, "cas {name}");
+            let body = error_body(stderr);
+            if expected.is_some() {
+                assert!(body.ends_with(stderr) && body.len() > stderr.len(), "cas {name} : explication attendue");
+            } else {
+                assert_eq!(body, stderr, "cas {name}");
+            }
+        }
     }
 
     fn fixtures_dir() -> PathBuf {

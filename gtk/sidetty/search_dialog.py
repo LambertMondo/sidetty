@@ -86,7 +86,7 @@ class ProjectSearchDialog(Adw.Dialog):
             self.list = None
         else:
             top_row = Gtk.Box(spacing=6)
-            self.search = Gtk.SearchEntry(placeholder_text=tr("Au moins 2 caractères…"), hexpand=True)
+            self.search = Gtk.SearchEntry(placeholder_text=tr("Texte à chercher dans tous les fichiers du projet (2 caractères au moins)"), hexpand=True)
             self.search.connect("search-changed", self._on_search_changed)
             self.search.connect("stop-search", lambda *_: self.close())
             top_row.append(self.search)

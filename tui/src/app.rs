@@ -3910,7 +3910,7 @@ impl App {
                         }
                         self.toast(i18n::trf("Worktree créé : {path}", &[("path", &util::shorten_home(&folder))]));
                     }
-                    Err(e) => self.error(&i18n::trf("{op} : échec", &[("op", i18n::tr("Nouveau worktree"))]), &e),
+                    Err(e) => self.error(&i18n::trf("{op} : échec", &[("op", i18n::tr("Nouveau worktree"))]), &worktree::error_body(&e)),
                 }
             }
             GitMsg::WorktreeRemoved { project, main_repo, name, result } => {
@@ -3924,7 +3924,7 @@ impl App {
                         self.toast(i18n::trf("Worktree supprimé : {name}", &[("name", &name)]));
                     }
                     Err(e) => {
-                        self.error(&i18n::trf("{op} : échec", &[("op", i18n::tr("Suppression du worktree"))]), &e);
+                        self.error(&i18n::trf("{op} : échec", &[("op", i18n::tr("Suppression du worktree"))]), &worktree::error_body(&e));
                         if let Some(i) = self.project_index(&project) {
                             self.request_refresh(i, Duration::ZERO, false);
                         }

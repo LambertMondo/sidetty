@@ -12,6 +12,7 @@ from enum import Enum
 import os
 
 from . import gitrepo
+from .i18n import tr
 
 
 @dataclass(frozen=True)
@@ -243,3 +244,87 @@ def remove_worktree(
         check=True,
     )
     return proc.stdout.decode("utf-8", "replace")
+
+
+def _between_quotes_after(text: str, markers: tuple[str, ...]) -> str | None:
+    for marker in markers:
+        i = text.find(marker)
+        if i >= 0:
+            return text[i + len(marker):].split("'", 1)[0]
+    return None
+
+
+def _between_quotes_before(text: str, markers: tuple[str, ...]) -> str | None:
+    for marker in markers:
+        i = text.find(marker)
+        if i >= 0:
+            head = text[:i]
+            j = head.rfind("'")
+            if j >= 0:
+                return head[j + 1:]
+    return None
+
+
+def classify_error(raw: str) -> tuple[str, str] | None:
+    """Erreur de `git worktree add` / `remove` reconnue : `(genre, valeur)` où la valeur est le chemin
+    ou le nom de branche extrait du message (vide s'il n'y en a pas). Messages anglais et français
+    de git ; `None` pour un message inconnu. Cas partagés : `tests/fixtures/worktrees/errors.toml`."""
+    value = _between_quotes_after(raw, ("already used by worktree at '", "already checked out at '"))
+    if value is not None:
+        return ("branch-in-use", value)
+    # Avant « dossier existant » : « a branch named 'x' already exists » finit pareil.
+    value = _between_quotes_after(raw, ("a branch named '", "Une branche nommée '"))
+    if value is not None:
+        return ("branch-exists", value)
+    value = _between_quotes_before(raw, ("' is not a valid branch name", "' n'est pas un nom de branche valide"))
+    if value is not None:
+        return ("invalid-branch-name", value)
+    value = _between_quotes_before(raw, ("' already exists", "' existe déjà"))
+    if value is not None:
+        return ("folder-exists", value)
+    for marker in ("invalid reference: ", "référence invalide : "):
+        i = raw.find(marker)
+        if i >= 0:
+            rest = raw[i + len(marker):].splitlines()
+            return ("invalid-reference", rest[0].strip() if rest else "")
+    if "contains modified or untracked files" in raw or "contient des fichiers modifiés ou non-suivis" in raw:
+        return ("dirty", "")
+    if "cannot remove a locked working tree" in raw or "impossible de supprimer un arbre de travail verrouillé" in raw:
+        return ("locked", "")
+    return None
+
+
+def _shorten_home(path: str) -> str:
+    home = os.path.expanduser("~")
+    if home and home != "/" and (path == home or path.startswith(home + os.sep)):
+        return "~" + path[len(home):]
+    return path
+
+
+def error_body(raw: str) -> str:
+    """Texte d'erreur à montrer : l'explication en clair et ce qu'il faut faire, puis le message brut
+    de git ; le message brut seul si l'erreur n'est pas reconnue."""
+    found = classify_error(raw)
+    if found is None:
+        return raw
+    kind, value = found
+    if kind == "branch-in-use":
+        text = tr(
+            "Cette branche est déjà ouverte dans un autre worktree : {path}. Ouvre-le avec « Projet : ouvrir un worktree… ».",
+            path=_shorten_home(value),
+        )
+    elif kind == "folder-exists":
+        text = tr("Le dossier {path} existe déjà. Choisis un autre dossier.", path=value)
+    elif kind == "branch-exists":
+        text = tr("Une branche « {name} » existe déjà. Choisis un autre nom, ou sélectionne cette branche dans la liste.", name=value)
+    elif kind == "invalid-branch-name":
+        text = tr("« {name} » n'est pas un nom de branche valide : évite les espaces et les caractères ~ ^ : ? * [ \\.", name=value)
+    elif kind == "invalid-reference":
+        text = tr("Branche introuvable : {name}.", name=value)
+    elif kind == "dirty":
+        text = tr("Ce worktree contient des fichiers modifiés ou nouveaux. Commite-les ou annule-les, puis recommence : rien n'a été supprimé.")
+    elif kind == "locked":
+        text = tr("Ce worktree est verrouillé. Déverrouille-le avec « git worktree unlock », puis recommence.")
+    else:
+        return raw
+    return f"{text}\n\n{tr('Message de Git :')}\n{raw}"
