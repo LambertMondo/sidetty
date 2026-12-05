@@ -34,7 +34,7 @@
 ## Features
 
 - **Real terminals at the centre:** Tabs, unlimited right/down splits, zoomed panes, history search, clickable URLs/file paths/commit ids, keyboard link hints (`Alt+Shift+U`), and per-project session restore (`claude --continue` pre-filled where Claude Code was running).
-- **Live Git tree & commit graph:** Auto-refreshing status, staging/discarding, inline diffs with line numbers, branch picker, merge/rebase/stash, commit graph, and optional AI-drafted commit messages.
+- **Live Git tree & commit graph:** Auto-refreshing status, staging/discarding, diffs side by side or in one column (coloured code, changed words highlighted), branch picker, merge/rebase/stash, commit graph, and optional AI-drafted commit messages.
 - **Agents panel & live Markdown preview:** Automatic zero-setup tracking for Claude Code sub-agents, a built-in launcher (`sidetty-tui agent`) for other CLIs (`agy`, `codex exec`…), and a read-only preview column that live-reloads Markdown and files as agents write them.
 - **One feature set, two flavours:** Shared `Alt+Shift` shortcuts, command palette (`Ctrl+Space` or `Alt+Shift+X`), themes, EN/FR translations, and `~/.config/sidetty/config.toml`.
 
@@ -146,6 +146,13 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 | `e` | Open the displayed file in your editor (visible or targeted line for plain text) |
 | `Esc` · `q` · `Alt+Shift+←` | Close preview · back to terminal |
 
+#### Diff tab (also with the buttons above the diff)
+| Key | Action |
+| :--- | :--- |
+| `n` · `p` (or `}` · `{`) | Next · previous changed block |
+| `v` | Side by side or one column (one column when there is not enough room) |
+| `e` | Open the file in your editor at the first changed line |
+
 </details>
 
 ## Configuration
@@ -168,6 +175,7 @@ Optional settings live in `~/.config/sidetty/config.toml` (shared by both flavou
 | `path_links` | Both | Action for `Ctrl+click`, lowercase hints, quick open and search: `"preview"` or `"editor"` | `"preview"` |
 | `syntax_highlight` | Both | Syntax colouring in the preview (`false` = plain text) | `true` |
 | `helix_download` | Both | Download the official Helix when no editor is found (`false` = open a terminal with your system's install command) | `true` |
+| `diff_side_by_side` | Both | Show diffs side by side (before \| after) when there is room (`false` = one column) | `true` |
 | `[[commands]]` | Both | Custom commands for the palette (`name`, `run`, optional `placement`: `"tab"` or `"split"`) | None |
 | `worktree_prefill` | Both | Command pre-filled without Enter in the first terminal of a newly created worktree (e.g. `"claude"`) | Unset |
 | `font` | Desktop | Monospace font (e.g. `"JetBrains Mono 12"`) | System monospace |
@@ -195,6 +203,7 @@ editor_reuse = true            # both flavours
 path_links = "preview"         # both flavours: "preview" or "editor"
 syntax_highlight = true        # both flavours
 helix_download = true          # both flavours
+diff_side_by_side = true       # both flavours
 # worktree_prefill = "claude"  # both flavours: pre-filled without Enter in a new worktree
 
 # [[commands]]
@@ -214,6 +223,7 @@ helix_download = true          # both flavours
 - **Editor & Helix:** Opening a file passes `file:line:col` to Helix (and `+line` to Vim/Neovim, Kakoune, micro, Emacs, nano, or your `{file}:{line}:{col}` template) in a fresh shell pane, and reuses the project's running editor when `editor_reuse = true`. While Helix (`hx`/`helix`) is in the foreground, `Alt+Shift+U` and `Alt+Shift+C` are passed through to it (use the palette, `Ctrl+click`, or `c` in the Git panel instead). When no editor is found, sidetty downloads the official Helix release (about 17 MB, checksum verified) into `~/.local/share/sidetty/helix`, without `sudo`, then opens the file; a window shows the progress (`Hide` keeps it downloading in the background, `Cancel` stops it). The setup assistant and the palette (`Editor: install Helix…`) do the same. This Helix uses a theme that follows your sidetty theme, light or dark, with the same colours as the preview ([`themes/helix.toml`](themes/helix.toml)); create `~/.config/helix/config.toml` to use your own Helix settings instead. With `helix_download = false`, a terminal opens with your distribution's install command already typed instead. A Helix in your `PATH`, `$VISUAL`, `$EDITOR` or `editor` always comes first.
 - **Project search (`rg`):** Project-wide search (`Alt+Shift+M`) uses [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) if it is in your `PATH`, and falls back to `git grep` inside Git repositories. Outside a Git repository, install `rg` to search file contents.
 - **Worktrees:** A worktree is a second copy of the project on another branch, to work (or run an agent) without touching your current files. Each Git worktree opens as a sidetty project, indented with `⎇` under its main repository when open. Create, open, or remove a worktree with a right-click on the project, from the palette (`Project: new / open / remove the worktree…`) or with `Ctrl+W` in the branches window (`Enter` on a branch checked out elsewhere opens its worktree). The default folder follows `<repo>.<branch>`, removal runs `git worktree remove` without `--force` and keeps the branch.
+- **Markdown tab:** Markdown files are grouped by folder (the project root first). Click a folder, or use `→` and `←`, to open or close it; a green dot marks a file changed in the last minutes, even in a closed folder.
 - **Agents & docs:** Full agent launcher and file protocol specification in [docs/agents.md](docs/agents.md) ([français](docs/agents.fr.md)).
 - **Preview:** Read-only CommonMark/GFM (tables, task lists, strikethrough, YAML front matter) and syntax-coloured code (bat's engine in the terminal flavour, Pygments in the desktop app, colours from your theme; `syntax_highlight = false` turns it off). The `✎ editor (e)` button opens the file in your editor, in place of the preview: quit the editor and the preview comes back, reloaded. Files over 2 MiB and binary files are skipped.
 - **Host terminal tips:** Some terminals intercept `Shift+PgUp/PgDn` (use mouse wheel or `Alt+Shift+S` search); `Shift+Enter` inside TUI panes requires kitty keyboard protocol support (otherwise use `Alt+Enter`).

@@ -34,7 +34,7 @@
 ## Fonctions
 
 - **De vrais terminaux au centre :** onglets, divisions à droite ou en bas à volonté, plein écran d'un panneau, recherche dans l'historique, liens/chemins/commits cliquables, étiquettes clavier (`Alt+Maj+U`) et restauration par projet (`claude --continue` prérempli là où Claude Code tournait).
-- **Arbre Git et graphe des commits en direct :** rafraîchissement automatique, indexation/annulation, diffs avec numéros de ligne, sélecteur de branches, fusion/rebase/remise, graphe des commits et rédaction facultative du message de commit par IA.
+- **Arbre Git et graphe des commits en direct :** rafraîchissement automatique, indexation/annulation, diffs côte à côte ou en une colonne (code coloré, mots modifiés surlignés), sélecteur de branches, fusion/rebase/remise, graphe des commits et rédaction facultative du message de commit par IA.
 - **Panneau Agents et aperçu Markdown en direct :** détection automatique sans réglage des sous-agents Claude Code, lanceur intégré (`sidetty-tui agent`) pour tout autre outil (`agy`, `codex exec`…), et colonne d'aperçu en lecture seule qui se recharge pendant que les agents écrivent.
 - **Mêmes fonctions, deux versions :** raccourcis `Alt+Maj`, palette de commandes (`Ctrl+Espace` ou `Alt+Maj+X`), thèmes partagés, traductions FR/EN et fichier `~/.config/sidetty/config.toml` commun.
 
@@ -146,6 +146,13 @@ sidetty-tui agent --name "Relecture" -- <cmd> # suit un outil en arrière-plan d
 | `e` | Ouvrir le fichier affiché dans l'éditeur (ligne visible ou ciblée pour du texte brut) |
 | `Échap` · `q` · `Alt+Maj+←` | Fermer l'aperçu · revenir au terminal |
 
+#### Onglet de diff (aussi avec les boutons au-dessus du diff)
+| Touche | Action |
+| :--- | :--- |
+| `n` · `p` (ou `}` · `{`) | Bloc modifié suivant · précédent |
+| `v` | Côte à côte ou une colonne (une colonne quand la place manque) |
+| `e` | Ouvrir le fichier dans l'éditeur, au premier bloc modifié |
+
 </details>
 
 ## Réglages
@@ -168,6 +175,7 @@ Facultatif : `~/.config/sidetty/config.toml` (partagé par les deux versions), a
 | `path_links` | Les deux | Action de `Ctrl+clic`, étiquettes, ouverture rapide et recherche : `"preview"` ou `"editor"` | `"preview"` |
 | `syntax_highlight` | Les deux | Coloration syntaxique de l'aperçu (`false` = texte brut) | `true` |
 | `helix_download` | Les deux | Télécharger le Helix officiel quand aucun éditeur n'est trouvé (`false` = ouvrir un terminal avec la commande d'installation du système) | `true` |
+| `diff_side_by_side` | Les deux | Afficher les diffs côte à côte (avant \| après) quand la place le permet (`false` = une colonne) | `true` |
 | `[[commands]]` | Les deux | Commandes personnalisées dans la palette (`name`, `run`, `placement` facultatif : `"tab"` ou `"split"`) | Aucune |
 | `worktree_prefill` | Les deux | Commande préremplie sans Entrée dans le premier terminal d'un worktree créé (ex. `"claude"`) | Non défini |
 | `font` | Bureau | Police à chasse fixe (ex. `"JetBrains Mono 12"`) | Police système |
@@ -195,6 +203,7 @@ editor_reuse = true            # les deux versions
 path_links = "preview"         # les deux versions : "preview" ou "editor"
 syntax_highlight = true        # les deux versions
 helix_download = true          # les deux versions
+diff_side_by_side = true       # les deux versions
 # worktree_prefill = "claude"  # les deux versions : prérempli sans Entrée dans un nouveau worktree
 
 # [[commands]]
@@ -214,6 +223,7 @@ helix_download = true          # les deux versions
 - **Éditeur et Helix :** l'ouverture transmet `fichier:ligne:col` à Helix (et `+ligne` à Vim/Neovim, Kakoune, micro, Emacs, nano, ou ton modèle `{file}:{line}:{col}`) dans un shell neuf, et réutilise l'éditeur déjà ouvert dans le projet quand `editor_reuse = true`. Tant que Helix (`hx`/`helix`) est au premier plan, `Alt+Maj+U` et `Alt+Maj+C` lui sont laissés (les étiquettes et le message de commit restent accessibles via la palette, `Ctrl+clic` ou `c` dans le panneau Git). Si aucun éditeur n'est trouvé, sidetty télécharge la version officielle de Helix (17 Mo environ, empreinte vérifiée) dans `~/.local/share/sidetty/helix`, sans `sudo`, puis ouvre le fichier ; une fenêtre montre la progression (`Masquer` laisse le téléchargement continuer, `Annuler` l'arrête). L'assistant de configuration et la palette (`Éditeur : installer Helix…`) font de même. Ce Helix prend un thème qui suit celui de sidetty, clair ou sombre, avec les mêmes couleurs que l'aperçu ([`themes/helix.toml`](themes/helix.toml)) ; crée `~/.config/helix/config.toml` pour utiliser tes propres réglages de Helix. Avec `helix_download = false`, un terminal s'ouvre à la place avec la commande d'installation de ta distribution déjà tapée. Un Helix dans ton `PATH`, `$VISUAL`, `$EDITOR` ou `editor` passe toujours en premier.
 - **Recherche dans le projet (`rg`) :** la recherche dans le contenu (`Alt+Maj+M`) utilise [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) s'il est dans le `PATH`, sinon `git grep` dans les dépôts Git. Hors d'un dépôt Git, installe `rg` pour chercher dans les fichiers.
 - **Worktrees :** un worktree est une deuxième copie du projet sur une autre branche, pour travailler (ou lancer un agent) sans toucher à tes fichiers en cours. Chaque worktree Git s'ouvre comme un projet sidetty, indenté avec `⎇` sous son dépôt principal s'il est ouvert. Crée, ouvre ou supprime un worktree par un clic droit sur le projet, depuis la palette (`Projet : nouveau / ouvrir / supprimer le worktree…`) ou avec `Ctrl+W` dans la fenêtre des branches (`Entrée` sur une branche active ailleurs ouvre son worktree). Le dossier par défaut suit `<dépôt>.<branche>`, la suppression passe par `git worktree remove` sans `--force` et conserve la branche.
+- **Onglet Markdown :** les fichiers Markdown sont groupés par dossier (la racine du projet d'abord). Clique sur un dossier, ou utilise `→` et `←`, pour l'ouvrir ou le fermer ; une pastille verte signale un fichier modifié ces dernières minutes, même dans un dossier fermé.
 - **Agents et protocole :** spécification complète du lanceur et du protocole fichiers dans [docs/agents.fr.md](docs/agents.fr.md) ([english](docs/agents.md)).
 - **Aperçu :** Markdown CommonMark/GFM en lecture seule (tables, cases à cocher, texte barré, métadonnées YAML) et code coloré (moteur de bat dans la version terminal, Pygments dans l'application de bureau, couleurs de ton thème ; `syntax_highlight = false` la coupe). Le bouton `✎ éditeur (e)` ouvre le fichier dans ton éditeur, à la place de l'aperçu : quand tu quittes l'éditeur, l'aperçu revient, rechargé. Les fichiers de plus de 2 Mio et les binaires ne sont pas affichés.
 - **Terminaux hôtes :** certains terminaux gardent `Maj+PgPréc/PgSuiv` pour eux (utilise la molette ou la recherche `Alt+Maj+S`) ; `Maj+Entrée` dans les panneaux TUI demande le protocole clavier de kitty (sinon `Alt+Entrée`).
