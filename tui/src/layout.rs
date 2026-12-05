@@ -78,6 +78,25 @@ impl Node {
         }
     }
 
+    /// Ajoute `new` en colonne à droite de tout l'onglet, large de `new_cells` colonnes à côté
+    /// des `left_cells` colonnes déjà occupées (place de la colonne d'aperçu qu'il remplace).
+    pub fn attach_right(&mut self, new: PaneId, left_cells: u16, new_cells: u16) {
+        let (left, right) = (left_cells.max(1) as u64, new_cells.max(1) as u64);
+        match self {
+            Node::Split { dir: Dir::Horizontal, children, weights } => {
+                let sum: u64 = weights.iter().map(|w| *w as u64).sum::<u64>().max(1);
+                weights.push((sum * right / left).max(1) as u32);
+                children.push(Node::Leaf(new));
+            }
+            _ => {
+                let old = std::mem::replace(self, Node::Leaf(new));
+                let unit = 2 * UNIT as u64;
+                let weights = vec![(unit * left / (left + right)).max(1) as u32, (unit * right / (left + right)).max(1) as u32];
+                *self = Node::Split { dir: Dir::Horizontal, children: vec![old, Node::Leaf(new)], weights };
+            }
+        }
+    }
+
     /// Retire un terminal ; renvoie false si l'arbre devient vide.
     pub fn remove(&mut self, target: PaneId) -> bool {
         match self {
@@ -414,6 +433,31 @@ mod tests {
         let widths: Vec<u16> = panes.iter().map(|(_, r)| r.width).collect();
         assert_eq!(widths, vec![30, 30, 30]);
         assert_eq!(seps.len(), 2);
+    }
+
+    #[test]
+    fn attach_right_takes_the_given_width() {
+        // Un seul terminal : 60 colonnes à gauche, 39 pour le nouveau (+ 1 de séparateur).
+        let mut root = Node::Leaf(1);
+        root.attach_right(2, 60, 39);
+        let mut panes = Vec::new();
+        root.layout(Rect::new(0, 0, 100, 10), &mut panes, &mut Vec::new());
+        assert_eq!(panes.iter().map(|(id, r)| (*id, r.width)).collect::<Vec<_>>(), vec![(1, 60), (2, 39)]);
+        // Déjà deux colonnes : le nouveau devient la troisième, à droite.
+        let mut root = Node::Leaf(1);
+        root.split(1, 2, Dir::Horizontal);
+        root.attach_right(3, 61, 38);
+        let mut panes = Vec::new();
+        root.layout(Rect::new(0, 0, 100, 10), &mut panes, &mut Vec::new());
+        assert_eq!(panes.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!((37..=39).contains(&panes[2].1.width), "largeur {}", panes[2].1.width);
+        // Division verticale : elle passe à gauche, le nouveau à droite sur toute la hauteur.
+        let mut root = Node::Leaf(1);
+        root.split(1, 2, Dir::Vertical);
+        root.attach_right(3, 50, 49);
+        let mut panes = Vec::new();
+        root.layout(Rect::new(0, 0, 100, 10), &mut panes, &mut Vec::new());
+        assert_eq!(panes[2], (3, Rect::new(51, 0, 49, 10)));
     }
 
     #[test]

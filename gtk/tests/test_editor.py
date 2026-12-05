@@ -85,6 +85,40 @@ class EditorFixturesTest(unittest.TestCase):
             with self.subTest(case=case["name"]):
                 self.assertEqual(editor.helix_install_hint(case.get("distro")), case.get("command"))
 
+    def test_shared_fixtures_helix_download(self):
+        for case in _load_cases("helix_asset"):
+            with self.subTest(case=case["name"]):
+                got = editor.helix_asset(case["arch"])
+                if "asset" in case:
+                    self.assertEqual(got, (case["asset"], case["sha256"], case["size"]))
+                    self.assertEqual(editor.helix_url(got[0]), case["url"])
+                else:
+                    self.assertIsNone(got)
+        for case in _load_cases("helix_dir"):
+            with self.subTest(case=case["name"]):
+                self.assertEqual(editor.managed_helix_dir(case.get("data_home"), case["home"]), case["expected"])
+        for case in _load_cases("managed"):
+            with self.subTest(case=case["name"]):
+                in_path = set(case["in_path"])
+                got = editor.with_managed_helix(case.get("resolved"), case.get("managed"), lambda p: p in in_path)
+                self.assertEqual(got, case.get("expected"))
+
+    def test_shared_fixtures_helix_theme(self):
+        cases = _load_cases("helix_theme")
+        self.assertGreaterEqual(len(cases), 4)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                got = editor.with_helix_theme(case["argv"], case.get("managed"), case.get("user_config", False))
+                self.assertEqual(got, case["expected"])
+        for case in _load_cases("helix_user_config"):
+            with self.subTest(case=case["name"]):
+                self.assertEqual(editor.user_helix_config(case.get("config_home"), case["home"]), case["expected"])
+        files = tomllib.loads(CASES_PATH.read_text(encoding="utf-8"))["helix_files"]
+        self.assertEqual(editor.HELIX_CONFIG, files["config"])
+        theme = editor.helix_theme()
+        self.assertIsNotNone(theme)
+        self.assertGreater(len(tomllib.loads(theme)), 40)
+
     def test_in_path_finds_sh_and_rejects_missing(self):
         self.assertTrue(editor.in_path("sh"))
         self.assertFalse(editor.in_path("sidetty-programme-introuvable"))

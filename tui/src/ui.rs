@@ -13,7 +13,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::agents::{self, AgentState, EntryKind, LogEntry};
 use crate::app::{
-    filter_branches, filter_entries, host_cursor_style, Action, Activity, App, Card, ContextEntry, Focus, GitTab, HitMap, Modal,
+    filter_branches, filter_entries, host_cursor_style, Action, Activity, App, Card, ContextEntry, Focus, GitTab, HelixButton,
+    HelixDownload, HitMap, Modal,
     PaletteKind, PaneModeKind, RailHit, Section, Tab, TextInput, TreeRowKind, WorktreeField,
 };
 use crate::config::PathLinks;
@@ -859,6 +860,87 @@ fn change_code_style(group: Group, code: char) -> Style {
         (_, 'A') | (_, 'U') => Style::new().fg(Color::Green),
         (_, 'R') | (_, 'C') => Style::new().fg(Color::Blue),
         _ => Style::new().fg(Color::Yellow),
+    }
+}
+
+/// Mégaoctets arrondis, pour la progression d'un téléchargement.
+fn megabytes(bytes: u64) -> String {
+    ((bytes + 500_000) / 1_000_000).to_string()
+}
+
+/// Fenêtre de téléchargement de Helix : texte, barre de progression et étape, puis boutons
+/// (masquer, annuler ; réessayer, fermer après une erreur).
+fn render_helix_download(f: &mut Frame, area: Rect, dl: Option<&HelixDownload>, hit: &mut HitMap) {
+    let Some(dl) = dl else { return };
+    let rect = centered(area, 66, 10);
+    hit.modal_rect = Some(rect);
+    f.render_widget(Clear, rect);
+    let b = block(i18n::tr("Installation de Helix"), true);
+    let inner = b.inner(rect);
+    f.render_widget(b, rect);
+    if inner.height < 3 || inner.width < 20 {
+        return;
+    }
+    let mut lines: Vec<Line> = Vec::new();
+    let buttons: [(HelixButton, &str, &str); 2] = if let Some(error) = &dl.error {
+        lines.push(Line::from(Span::styled(error.clone(), Style::new().fg(Color::Red))));
+        [(HelixButton::Retry, i18n::tr("Entrée"), i18n::tr("réessayer")), (HelixButton::Close, i18n::tr("Échap"), i18n::tr("fermer"))]
+    } else {
+        let size = editor::HELIX_DOWNLOAD_MB.to_string();
+        lines.push(Line::from(if dl.missing {
+            i18n::trf("Aucun éditeur trouvé : sidetty télécharge Helix ({size} Mo)…", &[("size", &size)])
+        } else {
+            i18n::trf("sidetty télécharge Helix ({size} Mo)…", &[("size", &size)])
+        }));
+        lines.push(Line::from(Span::styled(
+            if dl.opens_file {
+                i18n::tr("Le fichier s'ouvrira dans Helix dès qu'il sera prêt.")
+            } else {
+                i18n::tr("Ensuite, les fichiers s'ouvriront dans Helix.")
+            },
+            dim(),
+        )));
+        lines.push(Line::from(""));
+        let (ratio, amount, step) = match dl.progress {
+            editor::HelixProgress::Download { done, total } => (
+                if total == 0 { 0.0 } else { done as f64 / total as f64 },
+                i18n::trf("{done} / {total} Mo", &[("done", &megabytes(done)), ("total", &megabytes(total))]),
+                i18n::tr("Téléchargement depuis le site officiel de Helix…"),
+            ),
+            editor::HelixProgress::Verify => (1.0, String::new(), i18n::tr("Vérification de l'archive…")),
+            editor::HelixProgress::Install => (1.0, String::new(), i18n::tr("Installation…")),
+        };
+        let bar_w = (inner.width as usize).saturating_sub(amount.chars().count() + 1).min(48);
+        let filled = ((ratio.clamp(0.0, 1.0) * bar_w as f64).round() as usize).min(bar_w);
+        lines.push(Line::from(vec![
+            Span::styled("█".repeat(filled), Style::new().fg(ACCENT)),
+            Span::styled("░".repeat(bar_w - filled), dim()),
+            Span::raw(format!(" {amount}")),
+        ]));
+        lines.push(Line::from(Span::styled(step, dim())));
+        [(HelixButton::Hide, i18n::tr("Échap"), i18n::tr("masquer")), (HelixButton::Cancel, i18n::tr("a"), i18n::tr("annuler"))]
+    };
+    let text_area = Rect::new(inner.x, inner.y, inner.width, inner.height.saturating_sub(2));
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), text_area);
+    // Boutons sur la dernière ligne : touche en badge, puis libellé.
+    let y = inner.y + inner.height - 1;
+    let mut x = inner.x;
+    for (i, (button, key, label)) in buttons.into_iter().enumerate() {
+        let badge = format!(" {key} ");
+        let text = format!(" {label}");
+        let w = (badge.chars().count() + text.chars().count()) as u16;
+        if x + w > inner.x + inner.width {
+            break;
+        }
+        let badge_style = if i == 0 {
+            Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(Color::Black).bg(Color::Gray).add_modifier(Modifier::BOLD)
+        };
+        f.buffer_mut().set_string(x, y, &badge, badge_style);
+        f.buffer_mut().set_string(x + badge.chars().count() as u16, y, &text, Style::new());
+        hit.helix_buttons.push((button, Rect::new(x, y, w, 1)));
+        x += w + 4;
     }
 }
 
@@ -2040,8 +2122,12 @@ impl App {
             render_setup(f, area, setup, &mut self.hit, Instant::now());
             return;
         }
+        if matches!(self.modal, Modal::HelixDownload) {
+            render_helix_download(f, area, self.helix_dl.as_ref(), &mut self.hit);
+            return;
+        }
         match &self.modal {
-            Modal::None | Modal::Setup(_) | Modal::PaneMode { .. } => {}
+            Modal::None | Modal::Setup(_) | Modal::PaneMode { .. } | Modal::HelixDownload => {}
             Modal::Palette { filter, selected, kind } => {
                 let entries = filter_entries(self.palette_entries(*kind), &filter.text);
                 let rect = centered(area, PALETTE_SIZE.0, PALETTE_SIZE.1);
@@ -2779,6 +2865,7 @@ pub fn render_setup(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &mut
         Step::Theme => render_setup_theme(f, body_area, setup, hit),
         Step::Agents => render_setup_agents(f, body_area, setup, hit),
         Step::Editor => render_setup_editor(f, body_area, setup, hit),
+        Step::Opening => render_setup_opening(f, body_area, setup, hit),
         Step::Ready => render_setup_ready(f, body_area),
     }
 
@@ -2894,6 +2981,57 @@ fn render_setup_language(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mu
         };
         y += render_setup_choice(f, area.x, y, area.width, avail, prefix, label, style, idx, hit);
     }
+}
+
+/// Étape « Clic sur un fichier » : aperçu à côté ou éditeur (réglage `path_links`).
+fn render_setup_opening(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut HitMap) {
+    let w = area.width as usize;
+    let mut y = area.y;
+    let bottom = area.bottom();
+    if area.height >= 10 {
+        y += 1;
+    }
+    if y < bottom {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(fit(i18n::tr("Clic sur un fichier"), w), Style::new().add_modifier(Modifier::BOLD)))),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+    }
+    let desc = setup_opening_desc();
+    let desc_h = wrapped_lines(desc, w).min(3).min(bottom.saturating_sub(y + 3));
+    if desc_h > 0 {
+        f.render_widget(Paragraph::new(Span::styled(desc, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
+        y += desc_h;
+    }
+    if y + 4 <= bottom {
+        y += 1;
+    }
+    for (idx, label) in setup_opening_choices().iter().enumerate() {
+        let avail = bottom.saturating_sub(y);
+        if avail == 0 {
+            break;
+        }
+        let selected = (idx == 1) == setup.open_in_editor;
+        let prefix = if selected { " (●) " } else { " ( ) " };
+        let style = if selected {
+            Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::new()
+        };
+        y += render_setup_choice(f, area.x, y, area.width, avail, prefix, label, style, idx, hit);
+    }
+}
+
+fn setup_opening_desc() -> &'static str {
+    i18n::tr("Que faire quand tu cliques sur un fichier (chemin dans un terminal, fichiers du projet, ouverture rapide, recherche) ?")
+}
+
+fn setup_opening_choices() -> [&'static str; 2] {
+    [
+        i18n::tr("Aperçu à côté : lecture seule, avec coloration (bouton ✎ ou touche e pour l'éditeur)"),
+        i18n::tr("Dans l'éditeur : le fichier s'ouvre directement pour être modifié"),
+    ]
 }
 
 fn render_setup_theme(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &mut HitMap) {
@@ -3137,7 +3275,13 @@ fn setup_editor_label(setup: &SetupState, idx: usize) -> String {
     }
 }
 
-fn setup_helix_install_text(distro: Option<&str>) -> String {
+fn setup_helix_install_text(distro: Option<&str>, download: bool) -> String {
+    if download {
+        return i18n::trf(
+            "À la fin, sidetty télécharge Helix ({size} Mo, version officielle) : rien à installer à la main.",
+            &[("size", &editor::HELIX_DOWNLOAD_MB.to_string())],
+        );
+    }
     match editor::helix_install_hint(distro) {
         Some(cmd) => i18n::trf("À la fin, un terminal s'ouvre avec « {cmd} » déjà tapé : appuie sur Entrée pour installer Helix.", &[("cmd", cmd)]),
         None => i18n::tr("Voir https://docs.helix-editor.com/install.html").to_string(),
@@ -3161,7 +3305,7 @@ fn render_setup_editor(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &
     }
 
     let hint_text = if setup.helix_install_needed() {
-        Some(setup_helix_install_text(setup.distro.as_deref()))
+        Some(setup_helix_install_text(setup.distro.as_deref(), setup.helix_download))
     } else {
         None
     };

@@ -1035,6 +1035,38 @@ class TerminalTab(Gtk.Box):
         self.queue_rebalance(focus=new_terminal)
         return new_terminal
 
+    def attach_right(self, cwd, initial_input, width):
+        """Ajoute un terminal en colonne à droite de tout l'onglet, large de `width` pixels (place
+        de la colonne d'aperçu qu'il remplace) ; les divisions existantes passent à gauche."""
+        if self.zoomed:
+            self.unzoom(rebalance=False)
+        old_root = self.get_first_child()
+        if old_root is None:
+            return None
+
+        def capture(widget):
+            if isinstance(widget, Gtk.Paned):
+                self._capture_paned_ratio(widget)
+                capture(widget.get_start_child())
+                capture(widget.get_end_child())
+
+        capture(old_root)
+        new_terminal = self._new_terminal(cwd, initial_input=initial_input)
+        # L'onglet s'élargit de `width` quand l'aperçu se ferme.
+        total = max(1, self.get_width()) + width
+        paned = self._make_paned(Gtk.Orientation.HORIZONTAL, ratio=(total - width) / total)
+        root = self.get_root()
+        if root is not None:
+            root.set_focus(None)
+        self.remove(old_root)
+        paned.set_start_child(old_root)
+        paned.set_end_child(Pane(new_terminal))
+        self.append(paned)
+        self._set_active(new_terminal)
+        self.queue_apply_ratios(focus=new_terminal)
+        self.emit("layout-changed")
+        return new_terminal
+
     # -- tailles égales et proportions mémorisées ---------------------------- #
 
     def cancel_rebalance(self):
@@ -1346,6 +1378,9 @@ class TerminalTab(Gtk.Box):
 
         def capture(widget):
             if isinstance(widget, Pane):
+                # L'éditeur ouvert à la place de l'aperçu n'est pas gardé pour la prochaine fois.
+                if getattr(widget.terminal, "transient", False):
+                    return None
                 return {
                     "kind": "pane",
                     "cwd": widget.terminal.current_dir(),
@@ -1369,7 +1404,7 @@ class TerminalTab(Gtk.Box):
         root = capture(self.get_first_child())
         if root is None:
             return None
-        leaves = self.terminals()
+        leaves = [t for t in self.terminals() if not getattr(t, "transient", False)]
         active_pane = leaves.index(self.active) if self.active in leaves else 0
         return {
             "name": self.custom_name,

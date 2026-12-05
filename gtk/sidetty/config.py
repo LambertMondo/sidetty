@@ -78,6 +78,8 @@ DEFAULT_SETTINGS = {
     "path_links": "preview",
     # Coloration syntaxique de l'aperçu (texte brut si faux).
     "syntax_highlight": True,
+    # sidetty télécharge Helix quand il manque (sinon : commande d'installation du système).
+    "helix_download": True,
     # Commandes personnalisées (tables [[commands]] : name, run, placement).
     "commands": [],
     # Commande préremplie (sans Entrée) dans le premier terminal d'un worktree créé.
@@ -174,6 +176,8 @@ def load_settings(config_dir=None):
         settings["editor_reuse"] = DEFAULT_SETTINGS["editor_reuse"]
     if not isinstance(settings.get("syntax_highlight"), bool):
         settings["syntax_highlight"] = DEFAULT_SETTINGS["syntax_highlight"]
+    if not isinstance(settings.get("helix_download"), bool):
+        settings["helix_download"] = DEFAULT_SETTINGS["helix_download"]
     settings["path_links"] = _parse_choice(
         settings.get("path_links"),
         ("preview", "editor"),

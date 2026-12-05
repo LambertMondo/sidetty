@@ -8,9 +8,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import hashlib
 import os
+from pathlib import Path
 import shlex
+import shutil
 import stat
+import tarfile
+import threading
+import urllib.request
+
+from .i18n import tr
 
 _SAFE_SHELL_EXTRA = frozenset("_+:,./-")
 _REUSE_UNSAFE = frozenset("'\"\\%#|`")
@@ -89,8 +97,230 @@ def resolve(
 
 
 def resolve_from_env(config: Sequence[str] | None) -> list[str] | None:
-    """Éditeur résolu avec l'environnement réel du processus."""
-    return resolve(config, os.environ.get("VISUAL"), os.environ.get("EDITOR"), in_path)
+    """Éditeur résolu avec l'environnement réel du processus, Helix téléchargé par sidetty compris."""
+    resolved = resolve(config, os.environ.get("VISUAL"), os.environ.get("EDITOR"), in_path)
+    return with_managed_helix(resolved, managed_hx_from_env(), in_path)
+
+
+# ------------------------------------------------------------------ #
+# Helix téléchargé par sidetty
+# ------------------------------------------------------------------ #
+
+# Version de Helix que sidetty télécharge (archive officielle, empreinte vérifiée).
+HELIX_VERSION = "25.07.1"
+# Taille approximative du téléchargement, pour prévenir l'utilisateur.
+HELIX_DOWNLOAD_MB = 17
+
+_X86_64 = ("x86_64", "3f08e63ecd388fff657ad39722f88bb03dcf326f1f2da2700d99e1dc40ab2e8b", 16_636_076)
+_AARCH64 = ("aarch64", "ce23fa8d395e633e3e54c052012f11965d91d8d5c2bfa659685f50430b4f8175", 15_607_936)
+_HELIX_ASSETS = {"x86_64": _X86_64, "amd64": _X86_64, "aarch64": _AARCH64, "arm64": _AARCH64}
+
+
+def helix_asset(arch: str) -> tuple[str, str, int] | None:
+    """Archive officielle de Helix pour l'architecture (`platform.machine()`) : nom, empreinte
+    SHA-256 et taille en octets (pour la barre de progression). `None` pour une machine sans
+    version officielle."""
+    found = _HELIX_ASSETS.get(arch)
+    if found is None:
+        return None
+    name, sha256, size = found
+    return (f"helix-{HELIX_VERSION}-{name}-linux.tar.xz", sha256, size)
+
+
+def helix_url(asset: str) -> str:
+    """Adresse de téléchargement d'une archive de Helix."""
+    return f"https://github.com/helix-editor/helix/releases/download/{HELIX_VERSION}/{asset}"
+
+
+def managed_helix_dir(data_home: str | None, home: str) -> str:
+    """Dossier de Helix installé par sidetty : `$XDG_DATA_HOME/sidetty/helix/<version>`, sinon
+    `~/.local/share/sidetty/helix/<version>`. Helix y trouve son dossier `runtime` à côté de `hx`."""
+    base = data_home if data_home and data_home.startswith("/") else os.path.join(home, ".local", "share")
+    return os.path.join(base, "sidetty", "helix", HELIX_VERSION)
+
+
+def managed_hx_from_env() -> str | None:
+    """`hx` installé par sidetty, s'il est là."""
+    home = os.environ.get("HOME")
+    if not home:
+        return None
+    hx = os.path.join(managed_helix_dir(os.environ.get("XDG_DATA_HOME"), home), "hx")
+    return hx if in_path(hx) else None
+
+
+def with_managed_helix(
+    resolved: list[str] | None,
+    managed: str | None,
+    in_path_fn: Callable[[str], bool],
+) -> list[str] | None:
+    """Branche le Helix de sidetty (`managed`) : il remplace un `hx`/`helix` introuvable dans le
+    PATH, et sert d'éditeur quand aucun autre n'est trouvé."""
+    if managed is None:
+        return resolved
+    if resolved is None:
+        return [managed]
+    argv = list(resolved)
+    if argv and argv[0] in ("hx", "helix") and not in_path_fn(argv[0]):
+        argv[0] = managed
+    return argv
+
+
+def helix_available() -> bool:
+    """Vrai si Helix est utilisable : dans le PATH, ou téléchargé par sidetty."""
+    return in_path("hx") or in_path("helix") or managed_hx_from_env() is not None
+
+
+class DownloadCancelled(OSError):
+    """Téléchargement de Helix arrêté à la demande de l'utilisateur."""
+
+
+def download_helix(
+    arch: str,
+    progress: Callable[..., None] | None = None,
+    cancel: threading.Event | None = None,
+) -> str:
+    """Télécharge l'archive officielle de Helix, vérifie son empreinte, puis l'installe dans
+    `managed_helix_dir` ; renvoie le chemin de `hx`. `progress` reçoit chaque étape :
+    `("download", reçus, total)`, `("verify",)`, `("install",)` ; `cancel` posé arrête le
+    téléchargement (`DownloadCancelled`). Appel bloquant : à lancer hors du fil de l'interface.
+    Lève `OSError` avec un message clair en cas d'échec."""
+    found = helix_asset(arch)
+    if found is None:
+        raise OSError(tr("Pas de version officielle de Helix pour cette machine ({arch})", arch=arch))
+    asset, sha256, total = found
+    report = progress or (lambda *_args: None)
+    final_dir = managed_helix_dir(os.environ.get("XDG_DATA_HOME"), os.environ.get("HOME", ""))
+    root = os.path.dirname(final_dir)
+    tmp = os.path.join(root, f".download-{os.getpid()}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+
+    def check_cancel():
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled(tr("Téléchargement de Helix annulé."))
+
+    try:
+        archive = os.path.join(tmp, asset)
+        report("download", 0, total)
+        try:
+            with urllib.request.urlopen(helix_url(asset), timeout=30) as resp, open(archive, "wb") as out:
+                done = 0
+                while True:
+                    check_cancel()
+                    chunk = resp.read(1 << 16)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    report("download", min(done, total), total)
+        except DownloadCancelled:
+            raise
+        except OSError as exc:
+            raise OSError(tr("Téléchargement de Helix impossible : vérifie ta connexion.")) from exc
+        report("verify")
+        digest = hashlib.sha256()
+        with open(archive, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != sha256:
+            raise OSError(tr("Helix téléchargé ne correspond pas à l'archive officielle : fichier rejeté."))
+        check_cancel()
+        report("install")
+        top = os.path.join(tmp, asset.removesuffix(".tar.xz"))
+        try:
+            with tarfile.open(archive, "r:xz") as tar:
+                tar.extractall(tmp, filter="data")
+        except (tarfile.TarError, OSError) as exc:
+            raise OSError(tr("Archive de Helix illisible : extraction impossible.")) from exc
+        hx = os.path.join(top, "hx")
+        if not os.path.isfile(hx):
+            raise OSError(tr("Archive de Helix illisible : extraction impossible."))
+        # S'assure que `hx` est exécutable, quels que soient les droits notés dans l'archive.
+        os.chmod(hx, 0o755)
+        shutil.rmtree(final_dir, ignore_errors=True)
+        os.rename(top, final_dir)
+        return os.path.join(final_dir, "hx")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ #
+# Thème de Helix qui suit celui de sidetty
+# ------------------------------------------------------------------ #
+
+_HERE = Path(__file__).resolve().parent
+_THEME_CANDIDATES = [
+    _HERE.parents[1] / "themes" / "helix.toml",  # dépôt : gtk/sidetty/ → racine/themes
+    _HERE / "data" / "helix.toml",  # copie à côté du paquet
+]
+
+# Réglages passés au Helix de sidetty (`hx -c`) quand l'utilisateur n'a pas les siens.
+HELIX_CONFIG = (
+    "# Helix settings used when sidetty starts the Helix it downloaded and you have no\n"
+    "# ~/.config/helix/config.toml. sidetty rewrites this file: put your own settings there instead.\n"
+    'theme = "sidetty"\n'
+    "\n"
+    "[editor]\n"
+    'popup-border = "all"\n'
+)
+
+
+def helix_theme() -> str | None:
+    """Thème « sidetty » pour Helix (fichier partagé avec la version terminal)."""
+    for path in _THEME_CANDIDATES:
+        try:
+            return path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+    return None
+
+
+def with_helix_theme(argv: list[str], managed: str | None, user_config: bool) -> list[str]:
+    """Ajoute `-c <réglages de sidetty>` à la commande quand elle lance le Helix de sidetty
+    (`managed`, chemin de son `hx`) et que l'utilisateur n'a pas de configuration Helix à lui :
+    Helix prend alors le thème « sidetty ». Sinon, la commande reste telle quelle."""
+    if managed is None or user_config or not argv or argv[0] != managed:
+        return list(argv)
+    root = os.path.dirname(os.path.dirname(managed))
+    return [argv[0], "-c", os.path.join(root, "config.toml"), *argv[1:]]
+
+
+def user_helix_config(config_home: str | None, home: str) -> str:
+    """Fichier de configuration de Helix de l'utilisateur (`$XDG_CONFIG_HOME/helix/config.toml`)."""
+    base = config_home if config_home and config_home.startswith("/") else os.path.join(home, ".config")
+    return os.path.join(base, "helix", "config.toml")
+
+
+def _write_if_changed(path: str, content: str) -> None:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            if handle.read() == content:
+                return
+    except OSError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(content)
+
+
+def apply_helix_theme(argv: list[str]) -> list[str]:
+    """`with_helix_theme` avec l'environnement réel, en (ré)écrivant le thème et les réglages de
+    sidetty à côté de son Helix. En cas d'échec d'écriture, Helix garde ses couleurs par défaut."""
+    managed = managed_hx_from_env()
+    if managed is None:
+        return list(argv)
+    home = os.environ.get("HOME", "")
+    user_config = os.path.isfile(user_helix_config(os.environ.get("XDG_CONFIG_HOME"), home))
+    themed = with_helix_theme(argv, managed, user_config)
+    theme = helix_theme()
+    if len(themed) == len(argv) or theme is None:
+        return list(argv)
+    try:
+        _write_if_changed(os.path.join(os.path.dirname(managed), "runtime", "themes", "sidetty.toml"), theme)
+        _write_if_changed(themed[2], HELIX_CONFIG)
+    except OSError:
+        return list(argv)
+    return themed
 
 
 def build_argv(editor: Sequence[str], target: Target) -> list[str]:

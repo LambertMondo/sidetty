@@ -1,6 +1,7 @@
 """Fenêtre principale : barre latérale (projets + git) et terminaux du projet actif."""
 
 import os
+import platform
 import time
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
@@ -16,6 +17,7 @@ from .command_watch import format_duration
 from .git_panel import GitPanel
 from .gitrepo import GitError, Repo
 from .i18n import tr
+from .helix_dialog import HelixDownload
 from .md_view import PreviewPanel
 from .project_view import ProjectView
 from . import themes as theme_store
@@ -67,6 +69,10 @@ class Project:
         self.viewer_path = None
         self.viewer_scroll = 0.0
         self.editor_terminal = None
+        # Éditeur ouvert à la place de l'aperçu, et l'aperçu qu'il remplace (chemin, défilement) :
+        # il revient quand on quitte l'éditeur.
+        self.preview_editor = None
+        self.viewer_stash = None
         self.project_files = None
         self.project_files_inflight = False
         self._project_files_callbacks = []
@@ -291,6 +297,11 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._restored_projects = set()
         self._pending_prefill = {}
         self._project_popover = None
+        # Téléchargement de Helix en cours (`HelixDownload`, avec sa fenêtre de progression).
+        self._helix_download = None
+        # Fichier à ouvrir dès que Helix est prêt, avec la largeur de l'aperçu si l'éditeur
+        # doit prendre sa place.
+        self._pending_editor_target = None
         self._hints = None
 
         width, height = self.state.get("window_size", [1300, 820])
@@ -836,9 +847,38 @@ class SidettyWindow(Adw.ApplicationWindow):
         return True
 
     def open_helix_install(self, missing=False):
-        """Onglet « Installer Helix » avec la commande d'installation de la distribution déjà tapée,
-        sans Entrée : il reste à appuyer sur Entrée et à donner son mot de passe. `missing` : on y
-        arrive parce qu'aucun éditeur n'a été trouvé."""
+        """Installe Helix : sidetty le télécharge (réglage `helix_download`, par défaut), sinon un
+        onglet s'ouvre avec la commande d'installation du système. `missing` : on y arrive parce
+        qu'aucun éditeur n'a été trouvé."""
+        if self.settings.get("helix_download", True) and editor_mod.helix_asset(platform.machine()) is not None:
+            self._start_helix_download(missing)
+        else:
+            self._open_helix_install_terminal(missing)
+
+    def _start_helix_download(self, missing):
+        """Télécharge Helix hors du fil de l'interface (archive officielle, empreinte vérifiée), dans
+        une fenêtre qui montre la progression, puis ouvre le fichier qui attendait un éditeur."""
+        if self._helix_download is not None:
+            self._helix_download.present()
+            return
+        self._helix_download = HelixDownload(
+            self, missing, opens_file=self._pending_editor_target is not None, on_done=self._on_helix_downloaded
+        )
+        self._helix_download.present()
+
+    def _on_helix_downloaded(self, ok):
+        self._helix_download = None
+        pending, self._pending_editor_target = self._pending_editor_target, None
+        if not ok:
+            return
+        self.toast(tr("Helix est prêt : téléchargé et installé par sidetty."))
+        if pending is not None:
+            self._open_in_editor_from(*pending)
+
+    def _open_helix_install_terminal(self, missing):
+        """Onglet « Installer Helix » avec la commande d'installation du système déjà tapée (sans
+        Entrée), quand sidetty ne télécharge pas Helix lui-même (`helix_download = false`)."""
+        self._pending_editor_target = None
         cmd = editor_mod.helix_install_hint(editor_mod.distro_from_system())
         if cmd is None:
             self.toast(tr("Helix n'est pas installé : voir https://docs.helix-editor.com/install.html"))
@@ -855,6 +895,11 @@ class SidettyWindow(Adw.ApplicationWindow):
 
     def open_in_editor(self, target):
         """Ouvre `target` dans l'éditeur : réutilise celui déjà ouvert s'il tourne encore, sinon shell neuf."""
+        self._open_in_editor_from(target, None)
+
+    def _open_in_editor_from(self, target, preview):
+        """`open_in_editor`, avec `preview` = largeur de la colonne d'aperçu (en pixels) quand on
+        ouvre le fichier affiché : l'éditeur prend alors la place de l'aperçu."""
         project = self.active
         view = self.current_view()
         if project is None or view is None:
@@ -862,10 +907,12 @@ class SidettyWindow(Adw.ApplicationWindow):
         argv = editor_mod.resolve_from_env(self.settings.get("editor"))
         if not argv:
             # Aucun éditeur : on propose d'installer Helix, l'éditeur par défaut.
+            self._pending_editor_target = (target, preview)
             self.open_helix_install(missing=True)
             return
         if not editor_mod.in_path(argv[0]):
             if os.path.basename(argv[0]) in ("hx", "helix"):
+                self._pending_editor_target = (target, preview)
                 self.open_helix_install(missing=True)
             else:
                 self.toast(tr("Éditeur introuvable : {name}", name=argv[0]))
@@ -887,11 +934,46 @@ class SidettyWindow(Adw.ApplicationWindow):
                         return False
 
                     GLib.timeout_add(EDITOR_ESC_DELAY_MS, send_cmd)
+                    if preview is not None:
+                        self.preview_panel.close_preview()
                     return
-        line = editor_mod.shell_line(editor_mod.build_argv(argv, target))
+        line = editor_mod.shell_line(editor_mod.build_argv(editor_mod.apply_helix_theme(argv), target))
+        if preview is not None and self._spawn_editor_in_preview(project, view, line, preview):
+            return
         term = view.spawn_program(self.settings.get("editor_placement", "split"), line)
         if term is not None:
             project.editor_terminal = term
+
+    def _spawn_editor_in_preview(self, project, view, line, width):
+        """Lance l'éditeur à la place de la colonne d'aperçu : l'aperçu se ferme et un terminal de
+        la même largeur s'ajoute à droite de l'onglet. `exec` remplace son shell par l'éditeur :
+        quand on le quitte, le terminal se ferme et l'aperçu revient. Faux si l'onglet actif
+        n'est pas un onglet de terminaux."""
+        if not self.preview_panel.get_visible() or project.viewer_path is None:
+            return False
+        stash = (project.viewer_path, self.preview_panel.scroller.get_vadjustment().get_value())
+        term = view.spawn_in_preview(line, width)
+        if term is None:
+            return False
+        project.viewer_stash = stash
+        project.preview_editor = term
+        project.editor_terminal = term
+        term.connect("exited", lambda t: GLib.idle_add(self._on_preview_editor_exited, project, t))
+        self.preview_panel.close_preview()
+        self.save_state()
+        return True
+
+    def _on_preview_editor_exited(self, project, term):
+        """L'éditeur ouvert à la place de l'aperçu s'est fermé : l'aperçu revient (rechargé)."""
+        if project.preview_editor is not term:
+            return False
+        project.preview_editor = None
+        stash, project.viewer_stash = project.viewer_stash, None
+        if stash is not None and project.viewer_path is None:
+            project.viewer_path, project.viewer_scroll = stash
+            if self.active is project:
+                self.preview_panel.set_project(project)
+        return False
 
     def open_change_in_editor(self, change):
         """Ouvre le fichier d'une modification git dans l'éditeur, au début du premier bloc modifié."""
@@ -921,7 +1003,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         """Ouvre dans l'éditeur le fichier affiché dans la colonne d'aperçu."""
         target = self.preview_panel.editor_target()
         if target is not None:
-            self.open_in_editor(target)
+            self._open_in_editor_from(target, max(240, self.preview_panel.get_width()))
 
     def open_project_in_editor(self):
         """Ouvre le dossier du projet actif dans l'éditeur."""
@@ -1647,7 +1729,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             entries.append((tr("Aperçu : fermer"), "", act("win.close-viewer")))
             entries.append((tr("Éditeur : ouvrir le fichier affiché"), "", act("win.editor-open-viewed")))
         entries.append((tr("Éditeur : ouvrir le projet"), "", act("win.editor-open-project")))
-        if not editor_mod.in_path("hx") and not editor_mod.in_path("helix"):
+        if not editor_mod.helix_available():
             entries.append((tr("Éditeur : installer Helix…"), "", act("win.install-helix")))
         for cmd in self.settings.get("commands", ()):
             entries.append((tr("Commande : {name}", name=cmd["name"]), "", lambda c=cmd: self.run_user_command(c)))

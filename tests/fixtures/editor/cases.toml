@@ -378,3 +378,148 @@ distro = "nixos"
 
 [[install]]
 name = "absente"
+
+# --- Helix téléchargé par sidetty --------------------------------------------
+# Archive officielle selon l'architecture ; `asset` absent = pas de version officielle.
+
+[[helix_asset]]
+name = "PC classique"
+arch = "x86_64"
+asset = "helix-25.07.1-x86_64-linux.tar.xz"
+sha256 = "3f08e63ecd388fff657ad39722f88bb03dcf326f1f2da2700d99e1dc40ab2e8b"
+size = 16636076
+url = "https://github.com/helix-editor/helix/releases/download/25.07.1/helix-25.07.1-x86_64-linux.tar.xz"
+
+[[helix_asset]]
+name = "ARM 64 bits"
+arch = "aarch64"
+asset = "helix-25.07.1-aarch64-linux.tar.xz"
+sha256 = "ce23fa8d395e633e3e54c052012f11965d91d8d5c2bfa659685f50430b4f8175"
+size = 15607936
+url = "https://github.com/helix-editor/helix/releases/download/25.07.1/helix-25.07.1-aarch64-linux.tar.xz"
+
+[[helix_asset]]
+name = "nom donné par Python (arm64)"
+arch = "arm64"
+asset = "helix-25.07.1-aarch64-linux.tar.xz"
+sha256 = "ce23fa8d395e633e3e54c052012f11965d91d8d5c2bfa659685f50430b4f8175"
+size = 15607936
+url = "https://github.com/helix-editor/helix/releases/download/25.07.1/helix-25.07.1-aarch64-linux.tar.xz"
+
+[[helix_asset]]
+name = "machine sans version officielle"
+arch = "riscv64"
+
+# Dossier d'installation : $XDG_DATA_HOME (chemin absolu seulement), sinon ~/.local/share.
+
+[[helix_dir]]
+name = "par défaut"
+home = "/home/alice"
+expected = "/home/alice/.local/share/sidetty/helix/25.07.1"
+
+[[helix_dir]]
+name = "XDG_DATA_HOME"
+data_home = "/data/alice"
+home = "/home/alice"
+expected = "/data/alice/sidetty/helix/25.07.1"
+
+[[helix_dir]]
+name = "XDG_DATA_HOME relatif ignoré"
+data_home = "data"
+home = "/home/alice"
+expected = "/home/alice/.local/share/sidetty/helix/25.07.1"
+
+# Branchement du Helix de sidetty : `resolved` = éditeur trouvé sans lui (absent = aucun),
+# `managed` = son `hx` (absent = pas téléchargé), `in_path` = programmes du PATH.
+
+[[managed]]
+name = "aucun éditeur : Helix de sidetty"
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = []
+expected = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx"]
+
+[[managed]]
+name = "editor = hx absent du PATH : remplacé, options gardées"
+resolved = ["hx", "--vsplit"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = []
+expected = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "--vsplit"]
+
+[[managed]]
+name = "hx du système prioritaire"
+resolved = ["hx"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["hx"]
+expected = ["hx"]
+
+[[managed]]
+name = "autre éditeur choisi : inchangé"
+resolved = ["nvim"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = []
+expected = ["nvim"]
+
+[[managed]]
+name = "pas de Helix téléchargé"
+resolved = ["hx"]
+in_path = []
+expected = ["hx"]
+
+[[managed]]
+name = "rien du tout"
+in_path = []
+
+# Thème « sidetty » pour le Helix de sidetty : `-c <réglages>` ajouté seulement quand la
+# commande lance ce Helix (`managed`) et que l'utilisateur n'a pas de configuration Helix.
+
+[[helix_theme]]
+name = "Helix de sidetty, sans configuration à soi"
+argv = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "/p/a.rs:3"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+expected = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "-c", "/home/alice/.local/share/sidetty/helix/config.toml", "/p/a.rs:3"]
+
+[[helix_theme]]
+name = "configuration Helix de l'utilisateur : rien d'ajouté"
+argv = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "/p/a.rs"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+user_config = true
+expected = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "/p/a.rs"]
+
+[[helix_theme]]
+name = "Helix du système : rien d'ajouté"
+argv = ["hx", "/p/a.rs"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+expected = ["hx", "/p/a.rs"]
+
+[[helix_theme]]
+name = "pas de Helix téléchargé"
+argv = ["nvim", "/p/a.rs"]
+expected = ["nvim", "/p/a.rs"]
+
+[[helix_user_config]]
+name = "par défaut"
+home = "/home/alice"
+expected = "/home/alice/.config/helix/config.toml"
+
+[[helix_user_config]]
+name = "XDG_CONFIG_HOME"
+config_home = "/cfg/alice"
+home = "/home/alice"
+expected = "/cfg/alice/helix/config.toml"
+
+[[helix_user_config]]
+name = "XDG_CONFIG_HOME relatif ignoré"
+config_home = "cfg"
+home = "/home/alice"
+expected = "/home/alice/.config/helix/config.toml"
+
+# Réglages écrits par sidetty à côté de son Helix (identiques des deux côtés).
+[helix_files]
+config = """
+# Helix settings used when sidetty starts the Helix it downloaded and you have no
+# ~/.config/helix/config.toml. sidetty rewrites this file: put your own settings there instead.
+theme = "sidetty"
+
+[editor]
+popup-border = "all"
+"""

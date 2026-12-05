@@ -14,7 +14,7 @@ from pathlib import Path
 from . import agents, editor, i18n, themes as theme_store
 from .config_edit import set_config_values
 
-STEP_COUNT = 5
+STEP_COUNT = 6
 _UNSET = object()
 
 
@@ -28,7 +28,8 @@ class Step(IntEnum):
     THEME = 1
     AGENTS = 2
     EDITOR = 3
-    READY = 4
+    OPENING = 4
+    READY = 5
 
     @property
     def number(self) -> int:
@@ -119,7 +120,14 @@ class EditorChoice:
 def collect_editor_choices(in_path_fn: Callable[[str], bool] | None = None) -> list[EditorChoice]:
     """Construit la liste des choix d'éditeur : Automatique, Helix (toujours proposé), puis les
     éditeurs installés parmi `nvim`, `vim`, `micro`, `kak`, `emacs`, `nano`."""
-    check = editor.in_path if in_path_fn is None else in_path_fn
+    if in_path_fn is None:
+        # Helix téléchargé par sidetty compte comme installé (il sert pour `editor = "hx"`).
+        managed = editor.managed_hx_from_env() is not None
+
+        def check(program: str) -> bool:
+            return editor.in_path(program) or (program == "hx" and managed)
+    else:
+        check = in_path_fn
     choices = [EditorChoice(kind="auto", label=None, command=None, installed=False)]
     if check("hx"):
         choices.append(EditorChoice(kind="helix", label=None, command="hx", installed=True))
@@ -182,6 +190,8 @@ class SetupOutcome:
     editor_keep: bool = False
     # Helix choisi mais absent : un terminal s'ouvre à la fin avec la commande d'installation tapée.
     install_helix: bool = False
+    # Clic sur un fichier : vrai = dans l'éditeur (`path_links = "editor"`), sinon aperçu.
+    open_in_editor: bool = False
 
     def editor_toml(self) -> str | None:
         return f'"{self.editor}"' if self.editor else None
@@ -211,6 +221,7 @@ class SetupState:
         editor_choices: list[EditorChoice] | None = None,
         auto_editor: str | None | object = _UNSET,
         distro: str | None | object = _UNSET,
+        current_open_in_editor: bool = False,
     ):
         self.first_run = first_run
         self.step = Step.LANGUAGE
@@ -242,6 +253,10 @@ class SetupState:
         self.distro: str | None = (
             editor.distro_from_system() if distro is _UNSET else distro  # type: ignore[assignment]
         )
+        # Étape « Clic sur un fichier » : vrai = dans l'éditeur, faux = aperçu à côté.
+        self.open_in_editor = bool(current_open_in_editor)
+        # sidetty téléchargera Helix à la fin s'il est choisi et absent (sinon : commande du système).
+        self.helix_download = False
 
     def preview_lang(self) -> str:
         return resolve_language(self.language_choice, self.system_lang)
@@ -309,6 +324,7 @@ class SetupState:
             editor=selected_ed,
             editor_keep=editor_keep,
             install_helix=self.helix_install_needed(),
+            open_in_editor=self.open_in_editor,
         )
 
     def cancel(self) -> SetupCancel:
@@ -334,6 +350,8 @@ def apply_setup_outcome(
                 ("agents", "true" if outcome.agents_enabled else "false"),
                 # « Garder la valeur actuelle » : la clé `editor` n'est ni réécrite ni retirée.
                 *([] if outcome.editor_keep else [("editor", outcome.editor_toml())]),
+                # Clic sur un fichier : « editor », ou clé retirée pour l'aperçu (valeur par défaut).
+                ("path_links", '"editor"' if outcome.open_in_editor else None),
             ],
         )
     except (ValueError, OSError) as exc:

@@ -1,0 +1,92 @@
+# Thème « sidetty » pour Helix, quand sidetty lance le Helix qu'il a téléchargé.
+# "sidetty" theme for Helix, used when sidetty starts the Helix it downloaded.
+#
+# Fond et texte par défaut du terminal, couleurs 1 à 6 de sa palette : Helix suit le thème
+# choisi dans sidetty, clair ou sombre, avec les mêmes couleurs que l'aperçu des fichiers.
+# Les gris de la palette (0, 7, 8, 15) ne sont pas utilisés : selon les thèmes, ils se
+# confondent avec le fond. Les éléments neutres sont atténués, en gras ou en inversé.
+#
+# Terminal default background and text, palette colours 1 to 6: Helix follows the sidetty
+# theme, light or dark, with the same colours as the file preview. Palette greys (0, 7, 8,
+# 15) are not used: in some themes they match the background.
+
+"ui.background" = {}
+"ui.text" = {}
+"ui.text.focus" = { modifiers = ["bold"] }
+"ui.text.inactive" = { modifiers = ["dim"] }
+"ui.background.separator" = { modifiers = ["dim"] }
+"ui.window" = { modifiers = ["dim"] }
+"ui.help" = {}
+"ui.popup" = {}
+"ui.menu" = {}
+"ui.menu.selected" = { modifiers = ["reversed"] }
+"ui.menu.scroll" = { modifiers = ["dim"] }
+"ui.picker.header" = { modifiers = ["bold"] }
+"ui.highlight" = { modifiers = ["reversed"] }
+
+"ui.linenr" = { modifiers = ["dim"] }
+"ui.linenr.selected" = { modifiers = ["bold"] }
+"ui.gutter" = {}
+"ui.gutter.selected" = {}
+
+"ui.selection" = { fg = "default", modifiers = ["reversed"] }
+"ui.cursor" = { fg = "blue", modifiers = ["reversed"] }
+"ui.cursor.primary" = { fg = "cyan", modifiers = ["reversed"] }
+"ui.cursor.match" = { modifiers = ["bold", "underlined"] }
+
+"ui.statusline" = { modifiers = ["reversed"] }
+"ui.statusline.inactive" = { modifiers = ["dim", "underlined"] }
+"ui.statusline.normal" = { fg = "blue", modifiers = ["reversed", "bold"] }
+"ui.statusline.insert" = { fg = "green", modifiers = ["reversed", "bold"] }
+"ui.statusline.select" = { fg = "magenta", modifiers = ["reversed", "bold"] }
+"ui.bufferline" = { modifiers = ["dim"] }
+"ui.bufferline.active" = { modifiers = ["reversed"] }
+
+"ui.virtual.whitespace" = { modifiers = ["dim"] }
+"ui.virtual.indent-guide" = { modifiers = ["dim"] }
+"ui.virtual.wrap" = { modifiers = ["dim"] }
+"ui.virtual.ruler" = { modifiers = ["reversed"] }
+"ui.virtual.inlay-hint" = { modifiers = ["dim", "italic"] }
+"ui.virtual.jump-label" = { fg = "red", modifiers = ["bold", "underlined"] }
+
+# Code : mêmes couleurs que l'aperçu / same colours as the preview.
+"comment" = { modifiers = ["dim"] }
+"string" = "green"
+"constant.character.escape" = "cyan"
+"constant.numeric" = "yellow"
+"constant" = "yellow"
+"keyword" = "magenta"
+"operator" = "magenta"
+"function" = "blue"
+"function.builtin" = "cyan"
+"type" = "yellow"
+"constructor" = "yellow"
+"namespace" = "yellow"
+"attribute" = "yellow"
+"tag" = "red"
+"label" = "magenta"
+"special" = "cyan"
+
+"markup.heading" = { fg = "blue", modifiers = ["bold"] }
+"markup.list" = "yellow"
+"markup.bold" = { modifiers = ["bold"] }
+"markup.italic" = { modifiers = ["italic"] }
+"markup.strikethrough" = { modifiers = ["crossed_out"] }
+"markup.link.url" = { fg = "blue", modifiers = ["underlined"] }
+"markup.link.text" = "magenta"
+"markup.quote" = { modifiers = ["italic"] }
+"markup.raw" = "green"
+
+"diff.plus" = "green"
+"diff.delta" = "yellow"
+"diff.minus" = "red"
+
+"hint" = "cyan"
+"info" = "blue"
+"warning" = "yellow"
+"error" = "red"
+"debug" = "magenta"
+"diagnostic.hint" = { underline = { color = "cyan", style = "curl" } }
+"diagnostic.info" = { underline = { color = "blue", style = "curl" } }
+"diagnostic.warning" = { underline = { color = "yellow", style = "curl" } }
+"diagnostic.error" = { underline = { color = "red", style = "curl" } }

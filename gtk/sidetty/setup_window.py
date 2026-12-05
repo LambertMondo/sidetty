@@ -1,6 +1,7 @@
 """Fenêtre GTK de l'assistant de premier lancement (5 étapes, aperçus en direct)."""
 
 import math
+import platform
 
 from gi.repository import Adw, Gdk, GLib, Gtk, Pango, PangoCairo
 
@@ -114,6 +115,11 @@ class SetupWindow(Adw.Window):
             themes_dict=theme_store.load(),
             instruction_items=items,
             current_editor=app.settings.get("editor"),
+            current_open_in_editor=app.settings.get("path_links") == "editor",
+        )
+
+        self.setup.helix_download = bool(app.settings.get("helix_download", True)) and (
+            editor.helix_asset(platform.machine()) is not None
         )
 
         # Premier lancement : anglais par défaut ; relance : langue courante.
@@ -184,6 +190,7 @@ class SetupWindow(Adw.Window):
         self.stack.add_named(self._build_theme_page(), "theme")
         self.stack.add_named(self._build_agents_page(), "agents")
         self.stack.add_named(self._build_editor_page(), "editor")
+        self.stack.add_named(self._build_opening_page(), "opening")
         self.stack.add_named(self._build_ready_page(), "ready")
         root.append(self.stack)
 
@@ -387,6 +394,39 @@ class SetupWindow(Adw.Window):
         box.append(self.editor_install_label)
         return box
 
+    def _build_opening_page(self):
+        """Étape « Clic sur un fichier » : aperçu à côté ou éditeur (réglage `path_links`)."""
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.opening_title = Gtk.Label(xalign=0)
+        self.opening_title.add_css_class("title-2")
+        self.opening_desc = Gtk.Label(xalign=0, wrap=True)
+        self.opening_desc.add_css_class("dim-label")
+        box.append(self.opening_title)
+        box.append(self.opening_desc)
+        listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        listbox.add_css_class("boxed-list")
+        self._opening_rows = []
+        group_root = None
+        for in_editor in (False, True):
+            radio = Gtk.CheckButton()
+            if group_root is None:
+                group_root = radio
+            else:
+                radio.set_group(group_root)
+            row = Adw.ActionRow(activatable_widget=radio)
+            row.add_prefix(radio)
+            radio.set_active(self.setup.open_in_editor == in_editor)
+            radio.connect("toggled", self._on_opening_toggled, in_editor)
+            listbox.append(row)
+            self._opening_rows.append(row)
+        box.append(listbox)
+        return box
+
+    def _on_opening_toggled(self, radio, in_editor):
+        if self._syncing or not radio.get_active():
+            return
+        self.setup.open_in_editor = in_editor
+
     def _build_ready_page(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         self.ready_title = Gtk.Label(xalign=0)
@@ -515,15 +555,27 @@ class SetupWindow(Adw.Window):
                 status = tr("installé") if choice.installed else tr("non installé")
                 row.set_subtitle(f"{choice.command} · {status}")
         hint = editor.helix_install_hint(self.setup.distro)
-        install_text = (
-            tr("À la fin, un terminal s'ouvre avec « {cmd} » déjà tapé : appuie sur Entrée pour installer Helix.", cmd=hint)
-            if hint is not None
-            else tr("Voir https://docs.helix-editor.com/install.html")
-        )
+        if self.setup.helix_download:
+            install_text = tr(
+                "À la fin, sidetty télécharge Helix ({size} Mo, version officielle) : rien à installer à la main.",
+                size=str(editor.HELIX_DOWNLOAD_MB),
+            )
+        elif hint is not None:
+            install_text = tr("À la fin, un terminal s'ouvre avec « {cmd} » déjà tapé : appuie sur Entrée pour installer Helix.", cmd=hint)
+        else:
+            install_text = tr("Voir https://docs.helix-editor.com/install.html")
         self.editor_install_label.set_label(install_text)
         self.editor_install_label.set_visible(self.setup.helix_install_needed())
 
-        # Étape 5 : Prêt.
+        # Étape 5 : Clic sur un fichier.
+        self.opening_title.set_label(tr("Clic sur un fichier"))
+        self.opening_desc.set_label(
+            tr("Que faire quand tu cliques sur un fichier (chemin dans un terminal, fichiers du projet, ouverture rapide, recherche) ?")
+        )
+        self._opening_rows[0].set_title(tr("Aperçu à côté : lecture seule, avec coloration (bouton ✎ ou touche e pour l'éditeur)"))
+        self._opening_rows[1].set_title(tr("Dans l'éditeur : le fichier s'ouvre directement pour être modifié"))
+
+        # Étape 6 : Prêt.
         self.ready_title.set_label(tr("Tout est prêt"))
         self.ready_intro.set_label(tr("Les raccourcis essentiels pour démarrer :"))
         for key_lbl, key_id, desc_lbl, desc_id in self._shortcut_labels:
@@ -544,6 +596,7 @@ class SetupWindow(Adw.Window):
             first_run.Step.THEME: "theme",
             first_run.Step.AGENTS: "agents",
             first_run.Step.EDITOR: "editor",
+            first_run.Step.OPENING: "opening",
             first_run.Step.READY: "ready",
         }
         self.stack.set_visible_child_name(page_names[self.setup.step])
@@ -612,6 +665,7 @@ class SetupWindow(Adw.Window):
         self.app.settings["agents"] = outcome.agents_enabled
         if not outcome.editor_keep:
             self.app.settings["editor"] = [outcome.editor] if outcome.editor else None
+        self.app.settings["path_links"] = "editor" if outcome.open_in_editor else "preview"
         # Relancé depuis la palette, la fenêtre principale garde ses libellés : la session reste
         # dans sa langue (pas d'interface à moitié traduite) et la nouvelle langue vaudra au
         # prochain lancement.

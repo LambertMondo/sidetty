@@ -79,6 +79,10 @@ pub enum AppEvent {
     PaneWrite(PaneId, Vec<u8>),
     /// Ouvre une cible dans l'éditeur, une fois calculée hors du fil de l'interface.
     OpenEditor { project: PathBuf, target: editor::Target },
+    /// Étape du téléchargement de Helix par sidetty (fenêtre de progression).
+    HelixProgress(editor::HelixProgress),
+    /// Fin du téléchargement de Helix par sidetty : chemin de `hx`, ou message d'erreur.
+    HelixDownloaded(Result<PathBuf, String>),
 }
 
 pub enum FilesMsg {
@@ -281,6 +285,10 @@ pub struct Project {
     pub viewer: Option<ViewerState>,
     /// Dernier terminal où sidetty a lancé l'éditeur (réutilisé s'il y tourne encore).
     pub editor_pane: Option<PaneId>,
+    /// Terminal de l'éditeur ouvert à la place de l'aperçu, et l'aperçu qu'il remplace (il
+    /// revient quand on quitte l'éditeur).
+    pub preview_editor: Option<PaneId>,
+    viewer_stash: Option<ViewerState>,
     /// État git de chaque fichier et dossiers modifiés, en chemins relatifs au projet (pour l'arborescence).
     pub file_status: HashMap<String, (char, Group)>,
     pub dirty_dirs: HashSet<String>,
@@ -329,6 +337,8 @@ impl Project {
             md_loaded: false,
             viewer: None,
             editor_pane: None,
+            preview_editor: None,
+            viewer_stash: None,
             file_status: HashMap::new(),
             dirty_dirs: HashSet::new(),
             project_files: None,
@@ -626,6 +636,8 @@ pub enum Modal {
     /// Menu contextuel d'un panneau (`pane`) ou du projet actif (`pane: None`).
     ContextMenu { pane: Option<PaneId>, x: u16, y: u16, link: Option<Link>, items: Vec<ContextEntry>, selected: usize },
     Setup(Box<SetupState>),
+    /// Fenêtre de progression du téléchargement de Helix (état dans `App::helix_dl`).
+    HelixDownload,
     Search { pane: PaneId, input: TextInput, not_found: bool },
     RenameTab { index: usize, input: TextInput },
     PaneMode { kind: PaneModeKind, changed: bool },
@@ -648,6 +660,26 @@ pub enum Modal {
         search_id: u64,
         cancel: Option<Arc<AtomicBool>>,
     },
+}
+
+/// Téléchargement de Helix lancé par sidetty : étape, erreur éventuelle, demande d'arrêt.
+pub struct HelixDownload {
+    pub progress: editor::HelixProgress,
+    pub error: Option<String>,
+    pub cancel: Arc<AtomicBool>,
+    /// On y arrive parce qu'aucun éditeur n'a été trouvé.
+    pub missing: bool,
+    /// Un fichier s'ouvrira dans Helix à la fin.
+    pub opens_file: bool,
+}
+
+/// Boutons de la fenêtre de téléchargement de Helix.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HelixButton {
+    Hide,
+    Cancel,
+    Retry,
+    Close,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -871,6 +903,7 @@ pub struct HitMap {
     pub context_menu_items: Vec<(usize, Rect)>,
     pub setup_items: Vec<(usize, Rect)>,
     pub setup_actions: Vec<(SetupAction, Rect)>,
+    pub helix_buttons: Vec<(HelixButton, Rect)>,
     pub scroll_badges: Vec<(PaneId, Rect)>,
     pub search_bar: Option<Rect>,
 }
@@ -906,6 +939,10 @@ pub struct App {
     pub viewer_width: Option<u16>,
     pub all_branches: bool,
     pub busy: usize,
+    /// Téléchargement de Helix en cours, et fichier à ouvrir dès qu'il est prêt (avec la
+    /// largeur de la colonne d'aperçu quand l'éditeur doit prendre sa place).
+    pub helix_dl: Option<HelixDownload>,
+    pending_editor_target: Option<(editor::Target, Option<u16>)>,
     pub ai_busy: bool,
     pub ai_available: bool,
     pub hit: HitMap,
@@ -986,6 +1023,8 @@ impl App {
             viewer_width: state.viewer_width,
             all_branches: state.graph_all_branches.unwrap_or(true),
             busy: 0,
+            helix_dl: None,
+            pending_editor_target: None,
             ai_busy: false,
             ai_available,
             hit: HitMap::default(),
@@ -1266,6 +1305,14 @@ impl App {
             let mut active_term = 0usize;
             for (i, tab) in project.tabs.iter().enumerate() {
                 if let Tab::Term { root, active, zoomed, name, .. } = tab {
+                    // L'éditeur ouvert à la place de l'aperçu n'est pas gardé pour la prochaine fois.
+                    let mut root = root.clone();
+                    if let Some(editor) = project.preview_editor.filter(|id| root.panes().contains(id)) {
+                        if !root.remove(editor) {
+                            continue;
+                        }
+                    }
+                    let root = &root;
                     if i == project.active_tab {
                         active_term = tabs.len();
                     }
@@ -1601,10 +1648,76 @@ impl App {
         self.settings.syntax_highlight
     }
 
-    /// Onglet « Installer Helix » avec la commande d'installation de la distribution déjà tapée,
-    /// sans Entrée : il reste à appuyer sur Entrée et à donner son mot de passe. `missing` : on y
-    /// arrive parce qu'aucun éditeur n'a été trouvé.
+    /// Installe Helix : sidetty le télécharge (réglage `helix_download`, par défaut), sinon un
+    /// onglet s'ouvre avec la commande d'installation du système. `missing` : on y arrive parce
+    /// qu'aucun éditeur n'a été trouvé.
     pub fn open_helix_install(&mut self, missing: bool) {
+        if self.settings.helix_download && editor::helix_asset(std::env::consts::ARCH).is_some() {
+            self.start_helix_download(missing);
+        } else {
+            self.open_helix_install_terminal(missing);
+        }
+    }
+
+    /// Télécharge Helix hors du fil de l'interface (archive officielle, empreinte vérifiée), dans
+    /// une fenêtre qui montre la progression ; `AppEvent::HelixDownloaded` annonce la fin.
+    fn start_helix_download(&mut self, missing: bool) {
+        if let Some(dl) = &self.helix_dl {
+            if dl.error.is_none() {
+                self.modal = Modal::HelixDownload;
+                return;
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let total = editor::helix_asset(std::env::consts::ARCH).map(|a| a.2).unwrap_or(0);
+        self.helix_dl = Some(HelixDownload {
+            progress: editor::HelixProgress::Download { done: 0, total },
+            error: None,
+            cancel: cancel.clone(),
+            missing,
+            opens_file: self.pending_editor_target.is_some(),
+        });
+        self.modal = Modal::HelixDownload;
+        self.dirty = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let report = move |p: editor::HelixProgress| {
+                let _ = progress_tx.send(AppEvent::HelixProgress(p));
+            };
+            let result = editor::download_helix(std::env::consts::ARCH, &report, &cancel);
+            let _ = tx.send(AppEvent::HelixDownloaded(result));
+        });
+    }
+
+    /// Bouton (ou touche) de la fenêtre de téléchargement de Helix.
+    fn helix_button(&mut self, button: HelixButton) {
+        match button {
+            HelixButton::Hide => self.modal = Modal::None,
+            HelixButton::Cancel => {
+                if let Some(dl) = &self.helix_dl {
+                    dl.cancel.store(true, Ordering::Relaxed);
+                }
+                self.modal = Modal::None;
+            }
+            HelixButton::Retry => {
+                let missing = self.helix_dl.as_ref().is_some_and(|d| d.missing);
+                self.helix_dl = None;
+                self.start_helix_download(missing);
+            }
+            HelixButton::Close => {
+                self.helix_dl = None;
+                self.pending_editor_target = None;
+                self.modal = Modal::None;
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Onglet « Installer Helix » avec la commande d'installation du système déjà tapée (sans
+    /// Entrée), quand sidetty ne télécharge pas Helix lui-même (`helix_download = false`).
+    fn open_helix_install_terminal(&mut self, missing: bool) {
+        self.pending_editor_target = None;
         let Some(cmd) = editor::helix_install_hint(editor::distro_from_system().as_deref()) else {
             self.toast_error(i18n::tr("Helix n'est pas installé : voir https://docs.helix-editor.com/install.html"));
             return;
@@ -1627,15 +1740,23 @@ impl App {
     /// Ouvre `target` dans l'éditeur : dans celui déjà lancé par sidetty s'il y tourne encore,
     /// sinon dans un shell neuf (division ou onglet, selon `editor_placement`).
     pub fn open_in_editor(&mut self, target: editor::Target) {
+        self.open_in_editor_from(target, None);
+    }
+
+    /// `open_in_editor`, avec `preview` = largeur de la colonne d'aperçu quand on ouvre le
+    /// fichier affiché : l'éditeur prend alors la place de l'aperçu.
+    fn open_in_editor_from(&mut self, target: editor::Target, preview: Option<u16>) {
         let Some(index) = self.active else { return };
         let Some(argv) = editor::resolve_from_env(self.settings.editor.as_deref()) else {
-            // Aucun éditeur : on propose d'installer Helix, l'éditeur par défaut.
+            // Aucun éditeur : on installe Helix, l'éditeur par défaut, puis on ouvre le fichier.
+            self.pending_editor_target = Some((target, preview));
             self.open_helix_install(true);
             return;
         };
         if !editor::in_path(&argv[0]) {
             let program = Path::new(&argv[0]).file_name().and_then(|n| n.to_str()).unwrap_or("");
             if matches!(program, "hx" | "helix") {
+                self.pending_editor_target = Some((target, preview));
                 self.open_helix_install(true);
             } else {
                 self.toast_error(i18n::trf("Éditeur introuvable : {name}", &[("name", &argv[0])]));
@@ -1660,16 +1781,55 @@ impl App {
                         thread::sleep(EDITOR_ESC_DELAY);
                         let _ = tx.send(AppEvent::PaneWrite(id, format!("{cmd}\r").into_bytes()));
                     });
+                    if preview.is_some() {
+                        self.close_viewer();
+                    }
                     return;
                 }
             }
         }
-        let line = editor::shell_line(&editor::build_argv(&argv, &target));
+        let line = editor::shell_line(&editor::build_argv(&editor::apply_helix_theme(argv), &target));
+        if let Some(width) = preview {
+            if self.spawn_editor_in_preview(&line, width) {
+                return;
+            }
+        }
         if let Some(id) = self.spawn_program(self.settings.editor_placement, None, &line) {
             if let Some(project) = self.project_mut() {
                 project.editor_pane = Some(id);
             }
         }
+    }
+
+    /// Lance l'éditeur à la place de la colonne d'aperçu : l'aperçu se ferme et un terminal de
+    /// la même largeur s'ajoute à droite de l'onglet. `exec` remplace son shell par l'éditeur :
+    /// quand on le quitte, le terminal se ferme et l'aperçu revient (voir `close_pane`). Faux
+    /// si l'onglet actif n'est pas un onglet de terminaux.
+    fn spawn_editor_in_preview(&mut self, line: &str, width: u16) -> bool {
+        let Some(index) = self.active else { return false };
+        if self.active_pane().is_none() || self.projects[index].viewer.is_none() {
+            return false;
+        }
+        let main = self.hit.main_area;
+        let size = Size { cols: width.saturating_sub(1).max(10) as usize, lines: main.height.saturating_sub(1).max(3) as usize };
+        let project_path = self.projects[index].path.clone();
+        let Some(id) = self.spawn_pane(&project_path, &project_path, size) else { return false };
+        let project = &mut self.projects[index];
+        if let Some(Tab::Term { root, active, zoomed, .. }) = project.tabs.get_mut(project.active_tab) {
+            root.attach_right(id, main.width.max(1), width.saturating_sub(1));
+            *active = id;
+            *zoomed = false;
+        }
+        project.viewer_stash = project.viewer.take();
+        project.preview_editor = Some(id);
+        project.editor_pane = Some(id);
+        if let Some(pane) = self.panes.get(&id) {
+            pane.write(format!("exec {line}\r").into_bytes());
+        }
+        self.focus = Focus::Main;
+        self.save_state();
+        self.dirty = true;
+        true
     }
 
     /// Ouvre le fichier d'une modification git dans l'éditeur, au début du premier bloc modifié.
@@ -1706,7 +1866,9 @@ impl App {
         let height = self.hit.viewer_content.map(|r| r.height as usize).unwrap_or(20);
         let Some(viewer) = self.project().and_then(|p| p.viewer.as_ref()) else { return };
         let target = editor::Target { file: viewer.full_path.to_string_lossy().into_owned(), line: viewer_line(viewer, height), col: None };
-        self.open_in_editor(target);
+        // Largeur de la colonne d'aperçu, séparateur compris : l'éditeur prend sa place.
+        let width = self.hit.viewer_area.map(|r| r.width + 1).unwrap_or(40);
+        self.open_in_editor_from(target, Some(width));
     }
 
     fn close_pane(&mut self, id: PaneId, ask: bool) {
@@ -1742,6 +1904,15 @@ impl App {
                     }
                     break;
                 }
+            }
+        }
+        if project.preview_editor == Some(id) {
+            // L'éditeur ouvert à la place de l'aperçu s'est fermé : l'aperçu revient (il se
+            // recharge tout seul si le fichier a changé).
+            project.preview_editor = None;
+            let stash = project.viewer_stash.take();
+            if project.viewer.is_none() {
+                project.viewer = stash;
             }
         }
         if let Some(t) = empty_tab {
@@ -2180,10 +2351,12 @@ impl App {
         let original_lang = i18n::current();
         let current_theme_id = self.theme.as_ref().map(|t| t.id.clone());
         let items = setup::collect_instruction_items(&util::home_dir());
-        let editor_choices = setup::collect_editor_choices(&editor::in_path);
+        // Helix téléchargé par sidetty compte comme installé (il sert pour `editor = "hx"`).
+        let managed_hx = editor::managed_hx_from_env().is_some();
+        let editor_choices = setup::collect_editor_choices(&|p| editor::in_path(p) || (p == "hx" && managed_hx));
         let auto_editor = setup::detect_auto_editor_from_env();
         let distro = editor::distro_from_system();
-        let state = SetupState::new(
+        let mut state = SetupState::new(
             first_run,
             self.settings.language.as_deref(),
             original_lang,
@@ -2197,6 +2370,8 @@ impl App {
             auto_editor,
             distro,
         );
+        state.open_in_editor = self.settings.path_links == PathLinks::Editor;
+        state.helix_download = self.settings.helix_download && editor::helix_asset(std::env::consts::ARCH).is_some();
         i18n::init(state.preview_lang());
         self.modal = Modal::Setup(Box::new(state));
         self.dirty = true;
@@ -2244,6 +2419,8 @@ impl App {
         if !outcome.editor_keep {
             values.push(("editor", editor_toml.as_deref()));
         }
+        // Clic sur un fichier : « editor », ou clé retirée pour l'aperçu (valeur par défaut).
+        values.push(("path_links", outcome.open_in_editor.then_some("\"editor\"")));
         if let Err(e) = crate::config::set_config_values(&config_path, &values) {
             errors.push(e);
         }
@@ -2252,6 +2429,7 @@ impl App {
         if !outcome.editor_keep {
             self.settings.editor = outcome.editor.map(|cmd| vec![cmd]);
         }
+        self.settings.path_links = if outcome.open_in_editor { PathLinks::Editor } else { PathLinks::Preview };
         i18n::init(outcome.effective_lang);
         self.apply_agents_enabled(outcome.agents_enabled);
         self.theme = outcome.theme_id.as_deref().and_then(themes::find);
@@ -3697,6 +3875,45 @@ impl App {
                     self.open_in_editor(target);
                 }
             }
+            AppEvent::HelixProgress(progress) => {
+                if let Some(dl) = self.helix_dl.as_mut() {
+                    dl.progress = progress;
+                    self.dirty = true;
+                }
+            }
+            AppEvent::HelixDownloaded(result) => {
+                let cancelled = self.helix_dl.as_ref().is_some_and(|d| d.cancel.load(Ordering::Relaxed));
+                let shown = matches!(self.modal, Modal::HelixDownload);
+                match result {
+                    Ok(_) => {
+                        self.helix_dl = None;
+                        if shown {
+                            self.modal = Modal::None;
+                        }
+                        self.toast(i18n::tr("Helix est prêt : téléchargé et installé par sidetty."));
+                        if let Some((target, preview)) = self.pending_editor_target.take() {
+                            self.open_in_editor_from(target, preview);
+                        }
+                    }
+                    Err(_) if cancelled => {
+                        self.helix_dl = None;
+                        self.pending_editor_target = None;
+                        self.toast(i18n::tr("Téléchargement de Helix annulé."));
+                    }
+                    Err(e) if shown => {
+                        // La fenêtre est ouverte : l'erreur s'y affiche, avec « Réessayer ».
+                        if let Some(dl) = self.helix_dl.as_mut() {
+                            dl.error = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        self.helix_dl = None;
+                        self.pending_editor_target = None;
+                        self.toast_error(e);
+                    }
+                }
+                self.dirty = true;
+            }
         }
         self.sync_pane_focus();
     }
@@ -4451,7 +4668,7 @@ impl App {
             v.push(e(i18n::tr("Éditeur : ouvrir le fichier affiché"), "", Action::EditorOpenViewed));
         }
         v.push(e(i18n::tr("Éditeur : ouvrir le projet"), "", Action::EditorOpenProject));
-        if !editor::in_path("hx") && !editor::in_path("helix") {
+        if !editor::helix_available() {
             v.push(e(i18n::tr("Éditeur : installer Helix…"), "", Action::InstallHelix));
         }
         for (i, cmd) in self.settings.commands.iter().enumerate() {
@@ -5243,6 +5460,17 @@ impl App {
         let modal = std::mem::replace(&mut self.modal, Modal::None);
         match modal {
             Modal::None => {}
+            Modal::HelixDownload => {
+                let failed = self.helix_dl.as_ref().is_some_and(|d| d.error.is_some());
+                self.modal = Modal::HelixDownload;
+                match (key.code, failed) {
+                    (KeyCode::Esc, false) => self.helix_button(HelixButton::Hide),
+                    (KeyCode::Char('a' | 'A' | 'c' | 'C'), false) => self.helix_button(HelixButton::Cancel),
+                    (KeyCode::Enter | KeyCode::Char('r' | 'R'), true) => self.helix_button(HelixButton::Retry),
+                    (KeyCode::Esc | KeyCode::Char('q'), true) => self.helix_button(HelixButton::Close),
+                    _ => {}
+                }
+            }
             Modal::Palette { mut filter, mut selected, kind } => {
                 let entries = filter_entries(self.palette_entries(kind), &filter.text);
                 match key.code {
@@ -6088,6 +6316,14 @@ impl App {
                 if matches!(mouse.kind, MouseEventKind::Down(_)) {
                     self.modal = Modal::None;
                     self.exit_pane_mode(kind, changed);
+                }
+                return;
+            }
+            if matches!(self.modal, Modal::HelixDownload) {
+                if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                    if let Some(button) = self.hit.helix_buttons.iter().find(|(_, r)| inside(r)).map(|(b, _)| *b) {
+                        self.helix_button(button);
+                    }
                 }
                 return;
             }
@@ -6966,6 +7202,8 @@ pub(crate) mod tests {
             viewer_width: None,
             all_branches: true,
             busy: 0,
+            helix_dl: None,
+            pending_editor_target: None,
             ai_busy: false,
             ai_available: false,
             hit: HitMap::default(),
@@ -7068,6 +7306,11 @@ pub(crate) mod tests {
             assert_eq!(s.step, setup::Step::Editor);
             assert_eq!(s.editor_idx, 1);
             assert!(s.helix_install_needed());
+        }
+        app.handle_key(press(KeyCode::Enter)); // → Opening (clic sur un fichier)
+        if let Modal::Setup(ref s) = app.modal {
+            assert_eq!(s.step, setup::Step::Opening);
+            assert!(!s.open_in_editor, "aperçu par défaut");
         }
         app.handle_key(press(KeyCode::Enter)); // → Ready
         if let Modal::Setup(ref s) = app.modal {
@@ -7184,6 +7427,8 @@ pub(crate) mod tests {
             viewer_width: None,
             all_branches: true,
             busy: 0,
+            helix_dl: None,
+            pending_editor_target: None,
             ai_busy: false,
             ai_available: false,
             hit: HitMap::default(),

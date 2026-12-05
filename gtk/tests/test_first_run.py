@@ -72,36 +72,38 @@ class SetupStateTest(unittest.TestCase):
     def test_step_progression_and_back_noop_on_first_step(self):
         s = self._make_state()
         self.assertEqual(s.step, first_run.Step.LANGUAGE)
-        self.assertEqual(s.step.dots(), "● ○ ○ ○ ○")
+        self.assertEqual(s.step.dots(), "● ○ ○ ○ ○ ○")
         self.assertFalse(s.back())
         self.assertEqual(s.step, first_run.Step.LANGUAGE)
 
-        self.assertIsNone(s.next())
-        self.assertEqual(s.step, first_run.Step.THEME)
-        self.assertEqual(s.step.dots(), "● ● ○ ○ ○")
+        expected = [
+            (first_run.Step.THEME, "● ● ○ ○ ○ ○"),
+            (first_run.Step.AGENTS, "● ● ● ○ ○ ○"),
+            (first_run.Step.EDITOR, "● ● ● ● ○ ○"),
+            (first_run.Step.OPENING, "● ● ● ● ● ○"),
+            (first_run.Step.READY, "● ● ● ● ● ●"),
+        ]
+        for step, dots in expected:
+            self.assertIsNone(s.next())
+            self.assertEqual(s.step, step)
+            self.assertEqual(s.step.dots(), dots)
 
-        self.assertIsNone(s.next())
-        self.assertEqual(s.step, first_run.Step.AGENTS)
-        self.assertEqual(s.step.dots(), "● ● ● ○ ○")
-
-        self.assertIsNone(s.next())
-        self.assertEqual(s.step, first_run.Step.EDITOR)
-        self.assertEqual(s.step.dots(), "● ● ● ● ○")
-
-        self.assertIsNone(s.next())
-        self.assertEqual(s.step, first_run.Step.READY)
-        self.assertEqual(s.step.dots(), "● ● ● ● ●")
-
+        self.assertTrue(s.back())
+        self.assertEqual(s.step, first_run.Step.OPENING)
         self.assertTrue(s.back())
         self.assertEqual(s.step, first_run.Step.EDITOR)
         self.assertTrue(s.back())
         self.assertEqual(s.step, first_run.Step.AGENTS)
-        self.assertIsNone(s.next())
-        self.assertIsNone(s.next())
+        self.assertIsNone(s.next())  # Éditeur
+        self.assertIsNone(s.next())  # Clic sur un fichier
+        self.assertFalse(s.open_in_editor)  # aperçu par défaut
+        s.open_in_editor = True
+        self.assertIsNone(s.next())  # Prêt
         outcome = s.next()
         self.assertIsNotNone(outcome)
         self.assertEqual(outcome.language_toml, '"en"')
         self.assertIsNone(outcome.editor)
+        self.assertTrue(outcome.open_in_editor)
 
     def test_editor_choices_order_and_helix_detection(self):
         empty = first_run.collect_editor_choices(lambda _p: False)
@@ -171,7 +173,12 @@ class SetupStateTest(unittest.TestCase):
             self.assertEqual(first_run.apply_setup_outcome(s_edit.finish(), cfg), [])
             text = cfg.read_text(encoding="utf-8")
             self.assertIn('editor = "hx"\n', text)
+            self.assertNotIn("path_links", text)  # aperçu : valeur par défaut, pas de clé
             self.assertIn("# Mes réglages\n", text)
+            s_edit.open_in_editor = True
+            self.assertEqual(first_run.apply_setup_outcome(s_edit.finish(), cfg), [])
+            self.assertIn('path_links = "editor"\n', cfg.read_text(encoding="utf-8"))
+            s_edit.open_in_editor = False
             self.assertIn('[[commands]]\nname = "Docker"\nrun = "lazydocker"\n', text)
 
             # Choisit Automatique → retire `editor` tout en gardant le reste.

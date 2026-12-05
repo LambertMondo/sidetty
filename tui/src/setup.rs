@@ -10,7 +10,7 @@ use crate::editor;
 use crate::i18n::{self, Lang};
 use crate::themes::Theme;
 
-pub const STEP_COUNT: usize = 5;
+pub const STEP_COUNT: usize = 6;
 pub const LOGO_ANIM_DURATION: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -19,12 +19,13 @@ pub enum Step {
     Theme = 1,
     Agents = 2,
     Editor = 3,
-    Ready = 4,
+    Opening = 4,
+    Ready = 5,
 }
 
 impl Step {
     #[cfg(test)]
-    pub const ALL: [Step; STEP_COUNT] = [Step::Language, Step::Theme, Step::Agents, Step::Editor, Step::Ready];
+    pub const ALL: [Step; STEP_COUNT] = [Step::Language, Step::Theme, Step::Agents, Step::Editor, Step::Opening, Step::Ready];
 
     pub fn index(self) -> usize {
         self as usize
@@ -39,7 +40,8 @@ impl Step {
             Step::Language => Some(Step::Theme),
             Step::Theme => Some(Step::Agents),
             Step::Agents => Some(Step::Editor),
-            Step::Editor => Some(Step::Ready),
+            Step::Editor => Some(Step::Opening),
+            Step::Opening => Some(Step::Ready),
             Step::Ready => None,
         }
     }
@@ -50,7 +52,8 @@ impl Step {
             Step::Theme => Some(Step::Language),
             Step::Agents => Some(Step::Theme),
             Step::Editor => Some(Step::Agents),
-            Step::Ready => Some(Step::Editor),
+            Step::Opening => Some(Step::Editor),
+            Step::Ready => Some(Step::Opening),
         }
     }
 
@@ -272,6 +275,8 @@ pub struct SetupOutcome {
     pub editor_keep: bool,
     /// Helix choisi mais absent : un terminal s'ouvre à la fin avec la commande d'installation tapée.
     pub install_helix: bool,
+    /// Clic sur un fichier : `true` = dans l'éditeur (`path_links = "editor"`), sinon aperçu.
+    pub open_in_editor: bool,
 }
 
 impl SetupOutcome {
@@ -316,6 +321,11 @@ pub struct SetupState {
     pub editor_choices: Vec<EditorChoice>,
     pub editor_idx: usize,
     pub editor_scroll: usize,
+    /// Étape « Clic sur un fichier » : `true` = dans l'éditeur, `false` = aperçu à côté
+    /// (réglage `path_links`). Rempli par l'appelant avec la valeur actuelle.
+    pub open_in_editor: bool,
+    /// sidetty téléchargera Helix à la fin s'il est choisi et absent (sinon : commande du système).
+    pub helix_download: bool,
     pub auto_editor: Option<String>,
     pub distro: Option<String>,
     pub opened_at: Instant,
@@ -379,6 +389,8 @@ impl SetupState {
             editor_choices,
             editor_idx,
             editor_scroll: 0,
+            open_in_editor: false,
+            helix_download: false,
             auto_editor,
             distro,
             opened_at: Instant::now(),
@@ -420,6 +432,7 @@ impl SetupState {
             Step::Theme => self.theme_idx = self.theme_idx.saturating_sub(1),
             Step::Agents => self.agents_sel = self.agents_sel.saturating_sub(1),
             Step::Editor => self.editor_idx = self.editor_idx.saturating_sub(1),
+            Step::Opening => self.open_in_editor = false,
             Step::Ready => {}
         }
     }
@@ -439,6 +452,7 @@ impl SetupState {
             Step::Editor => {
                 self.editor_idx = (self.editor_idx + 1).min(self.editor_choices.len().saturating_sub(1));
             }
+            Step::Opening => self.open_in_editor = true,
             Step::Ready => {}
         }
     }
@@ -481,6 +495,11 @@ impl SetupState {
             Step::Editor => {
                 if idx < self.editor_choices.len() {
                     self.editor_idx = idx;
+                }
+            }
+            Step::Opening => {
+                if idx < 2 {
+                    self.open_in_editor = idx == 1;
                 }
             }
             Step::Ready => {}
@@ -530,6 +549,7 @@ impl SetupState {
             editor,
             editor_keep,
             install_helix: self.helix_install_needed(),
+            open_in_editor: self.open_in_editor,
         }
     }
 
@@ -613,35 +633,49 @@ mod tests {
     fn step_navigation_and_back_noop_on_step_one() {
         let mut s = sample_state(true, vec![]);
         assert_eq!(s.step, Step::Language);
-        assert_eq!(s.step.dots(), "● ○ ○ ○ ○");
+        assert_eq!(s.step.dots(), "● ○ ○ ○ ○ ○");
         assert!(!s.back());
         assert_eq!(s.step, Step::Language);
 
         assert!(s.next().is_none());
         assert_eq!(s.step, Step::Theme);
-        assert_eq!(s.step.dots(), "● ● ○ ○ ○");
+        assert_eq!(s.step.dots(), "● ● ○ ○ ○ ○");
 
         assert!(s.next().is_none());
         assert_eq!(s.step, Step::Agents);
-        assert_eq!(s.step.dots(), "● ● ● ○ ○");
+        assert_eq!(s.step.dots(), "● ● ● ○ ○ ○");
 
         assert!(s.next().is_none());
         assert_eq!(s.step, Step::Editor);
-        assert_eq!(s.step.dots(), "● ● ● ● ○");
+        assert_eq!(s.step.dots(), "● ● ● ● ○ ○");
+
+        assert!(s.next().is_none());
+        assert_eq!(s.step, Step::Opening);
+        assert_eq!(s.step.dots(), "● ● ● ● ● ○");
 
         assert!(s.next().is_none());
         assert_eq!(s.step, Step::Ready);
-        assert_eq!(s.step.dots(), "● ● ● ● ●");
+        assert_eq!(s.step.dots(), "● ● ● ● ● ●");
 
+        assert!(s.back());
+        assert_eq!(s.step, Step::Opening);
         assert!(s.back());
         assert_eq!(s.step, Step::Editor);
         assert!(s.back());
         assert_eq!(s.step, Step::Agents);
         assert!(s.next().is_none()); // Editor
+        assert!(s.next().is_none()); // Opening
+        s.move_down(); // Dans l'éditeur
+        assert!(s.open_in_editor);
+        s.move_up(); // Aperçu
+        assert!(!s.open_in_editor);
+        s.click_item(1);
+        assert!(s.open_in_editor);
         assert!(s.next().is_none()); // Ready
         let outcome = s.next().expect("dernière étape doit renvoyer SetupOutcome");
         assert_eq!(outcome.language_toml, "\"en\"");
         assert_eq!(outcome.editor, None);
+        assert!(outcome.open_in_editor);
     }
 
     #[test]
@@ -793,18 +827,21 @@ mod tests {
         assert!(s.instruction_items[1].checked);
 
         s.next(); // Editor
+        s.next(); // Opening
         s.next(); // Ready
         let outcome = s.next().unwrap();
         assert_eq!(outcome.instruction_files_to_write, vec![PathBuf::from("/tmp/AGENTS.md")]);
         assert!(outcome.agents_enabled);
 
         // Désactiver le carré Agents empêche l'écriture des instructions.
+        s.back(); // Opening
         s.back(); // Editor
         s.back(); // Agents
         s.click_item(0);
         assert!(!s.agents_enabled);
         assert_eq!(s.agents_item_count(), 1);
         s.next(); // Editor
+        s.next(); // Opening
         s.next(); // Ready
         let outcome2 = s.next().unwrap();
         assert!(!outcome2.agents_enabled);

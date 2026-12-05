@@ -20,4 +20,4 @@ build-backend = "setuptools.build_meta"
 packages = ["sidetty"]
 
 [tool.setuptools.package-data]
-sidetty = ["data/*.css", "data/themes.toml", "data/i18n/*", "data/icons/hicolor/scalable/*/*.svg"]
+sidetty = ["data/*.css", "data/themes.toml", "data/helix.toml", "data/i18n/*", "data/icons/hicolor/scalable/*/*.svg"]
