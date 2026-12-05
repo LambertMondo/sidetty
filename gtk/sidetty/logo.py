@@ -1,11 +1,69 @@
-"""Le logo « sidetty » en relief : « side » en violet, « tty » en orange, une
-extrusion blanche en perspective. Affiché dans les espaces vides."""
+"""Le logo « sidetty » pixelisé, le même que dans la version terminal (`tui/src/logo.rs`) :
+« side » en violet, « tty » en orange, en blocs, avec une ombre en double trait (style
+ANSI Shadow). Affiché dans les espaces vides."""
 
-import cairo
-from gi.repository import Adw, Gtk, Pango, PangoCairo
+from gi.repository import Adw, Gtk
 
 SIDE = (0x8B / 255, 0x5C / 255, 0xF6 / 255)
 TTY = (0xF9 / 255, 0x73 / 255, 0x16 / 255)
+
+# Même dessin que `BIG` dans tui/src/logo.rs (vérifié par tests/test_logo.py) : les blocs
+# pleins sont la face, les traits doubles l'ombre en relief.
+BIG = (
+    "███████╗██╗██████╗ ███████╗████████╗████████╗██╗   ██╗",
+    "██╔════╝██║██╔══██╗██╔════╝╚══██╔══╝╚══██╔══╝╚██╗ ██╔╝",
+    "███████╗██║██║  ██║█████╗     ██║      ██║    ╚████╔╝ ",
+    "╚════██║██║██║  ██║██╔══╝     ██║      ██║     ╚██╔╝  ",
+    "███████║██║██████╔╝███████╗   ██║      ██║      ██║   ",
+    "╚══════╝╚═╝╚═════╝ ╚══════╝   ╚═╝      ╚═╝      ╚═╝   ",
+)
+# Colonnes de « side » (le reste est « tty »).
+BIG_SPLIT = 27
+
+# Traits doubles : directions reliées au centre de la case (gauche, droite, haut, bas).
+_LINES = {
+    "═": (True, True, False, False),
+    "║": (False, False, True, True),
+    "╔": (False, True, False, True),
+    "╗": (True, False, False, True),
+    "╚": (False, True, True, False),
+    "╝": (True, False, True, False),
+}
+
+
+def _double_line(cr, ch, x, y, w, h, gap, thick):
+    """Trace un caractère de traits doubles dans la case (x, y, w, h), en rectangles pleins."""
+    left, right, up, down = _LINES[ch]
+    cx, cy = x + w / 2, y + h / 2
+
+    # Positions arrondies au pixel : des traits nets.
+    def hbar(x0, x1, yy):
+        a, b = round(min(x0, x1)), round(max(x0, x1))
+        cr.rectangle(a, round(yy - thick / 2), b - a, thick)
+
+    def vbar(y0, y1, xx):
+        a, b = round(min(y0, y1)), round(max(y0, y1))
+        cr.rectangle(round(xx - thick / 2), a, thick, b - a)
+
+    if (left and right) and not (up or down):
+        for off in (-gap, gap):
+            hbar(x, x + w, cy + off)
+    elif (up and down) and not (left or right):
+        for off in (-gap, gap):
+            vbar(y, y + h, cx + off)
+    else:
+        # Coin : `hd` = côté horizontal relié (-1 gauche, +1 droite), `vd` = côté vertical.
+        hd = 1 if right else -1
+        vd = 1 if down else -1
+        edge_x = x + w if right else x
+        edge_y = y + h if down else y
+        for sign in (-1, 1):  # trait extérieur, puis intérieur
+            yy = cy + sign * vd * gap
+            xx = cx + sign * hd * gap
+            hbar(edge_x, xx, yy)
+            vbar(yy, edge_y, xx)
+            # Raccord du coin.
+            cr.rectangle(round(xx - thick / 2), round(yy - thick / 2), thick, thick)
 
 
 class LogoArea(Gtk.DrawingArea):
@@ -19,53 +77,39 @@ class LogoArea(Gtk.DrawingArea):
         self.set_halign(Gtk.Align.CENTER)
         self.set_valign(Gtk.Align.CENTER)
         self.set_content_width(int(size * 4.4))
-        self.set_content_height(int(size * 1.45))
+        self.set_content_height(int(size * 1.1))
         self.set_draw_func(self._draw)
 
-    def _layout(self, cr, text, size):
-        layout = PangoCairo.create_layout(cr)
-        options = cairo.FontOptions()
-        options.set_antialias(cairo.ANTIALIAS_GRAY)  # pas de franges colorées (sous-pixel)
-        PangoCairo.context_set_font_options(layout.get_context(), options)
-        layout.context_changed()
-        font = Pango.FontDescription.from_string("Sans")
-        font.set_weight(Pango.Weight.ULTRAHEAVY)
-        font.set_absolute_size(size * Pango.SCALE)
-        layout.set_font_description(font)
-        layout.set_text(text, -1)
-        return layout
-
     def _draw(self, _area, cr, width, height):
-        size = self.size
-        side = self._layout(cr, "side", size)
-        tty = self._layout(cr, "tty", size)
-        (_, side_rect), (_, tty_rect) = side.get_pixel_extents(), tty.get_pixel_extents()
-        depth = max(3, int(size / 9))
-        text_w = side_rect.width + tty_rect.width + depth
-        text_h = max(side_rect.height, tty_rect.height) + depth
-        scale = min(1.0, width * 0.92 / max(text_w, 1), height * 0.92 / max(text_h, 1))
+        cols, rows = len(BIG[0]), len(BIG)
+        # Une case de terminal fait un de large pour deux de haut. Unité entière quand c'est
+        # possible : des pixels nets.
+        unit = min(width * 0.96 / cols, height * 0.96 / (2 * rows))
+        if unit >= 2:
+            unit = float(int(unit))
+        if unit <= 0:
+            return
+        cw, ch = unit, 2 * unit
+        x0 = round((width - cols * cw) / 2)
+        y0 = round((height - rows * ch) / 2)
+        dark = Adw.StyleManager.get_default().get_dark()
+        shadow = (0.95, 0.95, 0.95) if dark else (0.24, 0.22, 0.27)
+        gap = max(1.0, round(unit * 0.3))
+        thick = max(1.0, round(unit * 0.2))
         if self.faded:
             cr.push_group()
-        cr.translate(width / 2, height / 2)
-        cr.scale(scale, scale)
-        cr.translate(-text_w / 2, -text_h / 2)
-        dark = Adw.StyleManager.get_default().get_dark()
-        # Extrusion : couches décalées vers le bas à droite, du plus sombre au plus clair.
-        for i in range(depth, 0, -1):
-            t = i / depth
-            if dark:
-                shade = 0.98 - 0.30 * t
-            else:
-                shade = 0.86 - 0.22 * t
-            cr.set_source_rgb(shade, shade, shade * 1.01)
-            for layout, x0 in ((side, -side_rect.x), (tty, side_rect.width - tty_rect.x)):
-                cr.move_to(x0 + i, i - side_rect.y)
-                PangoCairo.show_layout(cr, layout)
-        # Faces colorées.
-        for layout, x0, color in ((side, -side_rect.x, SIDE), (tty, side_rect.width - tty_rect.x, TTY)):
+        # Ombre d'abord, puis les faces : un seul remplissage par couleur.
+        for color, want_face in ((shadow, False), (SIDE, True), (TTY, True)):
             cr.set_source_rgb(*color)
-            cr.move_to(x0, -side_rect.y)
-            PangoCairo.show_layout(cr, layout)
+            for r, row in enumerate(BIG):
+                for c, glyph in enumerate(row):
+                    x, y = x0 + c * cw, y0 + r * ch
+                    if glyph == "█":
+                        if want_face and (color is SIDE) == (c < BIG_SPLIT):
+                            cr.rectangle(x, y, cw, ch)
+                    elif glyph in _LINES and not want_face:
+                        _double_line(cr, glyph, x, y, cw, ch, gap, thick)
+            cr.fill()
         if self.faded:
             cr.pop_group_to_source()
             cr.paint_with_alpha(0.22)
