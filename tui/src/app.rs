@@ -726,6 +726,7 @@ pub enum Action {
     Hints,
     EditorOpenViewed,
     EditorOpenProject,
+    InstallHelix,
     RunCommand(usize),
 }
 
@@ -1595,16 +1596,45 @@ impl App {
         editor::passthrough_keys(pane.foreground_cached().as_deref()).contains(c.to_ascii_uppercase())
     }
 
+    /// Onglet « Installer Helix » avec la commande d'installation de la distribution déjà tapée,
+    /// sans Entrée : il reste à appuyer sur Entrée et à donner son mot de passe. `missing` : on y
+    /// arrive parce qu'aucun éditeur n'a été trouvé.
+    pub fn open_helix_install(&mut self, missing: bool) {
+        let Some(cmd) = editor::helix_install_hint(editor::distro_from_system().as_deref()) else {
+            self.toast_error(i18n::tr("Helix n'est pas installé : voir https://docs.helix-editor.com/install.html"));
+            return;
+        };
+        if self.active.is_none() {
+            self.toast(i18n::trf("Pour installer Helix, lance dans un terminal : {cmd}", &[("cmd", cmd)]));
+            return;
+        }
+        let Some(id) = self.new_tab_named(None, Some(i18n::tr("Installer Helix").to_string()), false) else { return };
+        if let Some(pane) = self.panes.get(&id) {
+            pane.write(cmd.as_bytes().to_vec());
+        }
+        self.toast(if missing {
+            i18n::tr("Aucun éditeur trouvé : appuie sur Entrée dans ce terminal pour installer Helix (ton mot de passe sera demandé).")
+        } else {
+            i18n::tr("Appuie sur Entrée dans ce terminal pour installer Helix (ton mot de passe sera demandé).")
+        });
+    }
+
     /// Ouvre `target` dans l'éditeur : dans celui déjà lancé par sidetty s'il y tourne encore,
     /// sinon dans un shell neuf (division ou onglet, selon `editor_placement`).
     pub fn open_in_editor(&mut self, target: editor::Target) {
         let Some(index) = self.active else { return };
         let Some(argv) = editor::resolve_from_env(self.settings.editor.as_deref()) else {
-            self.toast_error(i18n::tr("Aucun éditeur défini : ajoute editor = \"hx\" dans config.toml"));
+            // Aucun éditeur : on propose d'installer Helix, l'éditeur par défaut.
+            self.open_helix_install(true);
             return;
         };
         if !editor::in_path(&argv[0]) {
-            self.toast_error(i18n::trf("Éditeur introuvable : {name}", &[("name", &argv[0])]));
+            let program = Path::new(&argv[0]).file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if matches!(program, "hx" | "helix") {
+                self.open_helix_install(true);
+            } else {
+                self.toast_error(i18n::trf("Éditeur introuvable : {name}", &[("name", &argv[0])]));
+            }
             return;
         }
         if !Path::new(&target.file).exists() {
@@ -2232,6 +2262,9 @@ impl App {
 
         if !errors.is_empty() {
             self.error(i18n::tr("Assistant de configuration"), &errors.join("\n"));
+        }
+        if outcome.install_helix {
+            self.open_helix_install(false);
         }
         self.dirty = true;
     }
@@ -4413,6 +4446,9 @@ impl App {
             v.push(e(i18n::tr("Éditeur : ouvrir le fichier affiché"), "", Action::EditorOpenViewed));
         }
         v.push(e(i18n::tr("Éditeur : ouvrir le projet"), "", Action::EditorOpenProject));
+        if !editor::in_path("hx") && !editor::in_path("helix") {
+            v.push(e(i18n::tr("Éditeur : installer Helix…"), "", Action::InstallHelix));
+        }
         for (i, cmd) in self.settings.commands.iter().enumerate() {
             v.push(e(
                 i18n::trf("Commande : {name}", &[("name", &cmd.name)]),
@@ -4483,6 +4519,7 @@ impl App {
         match action {
             Action::NewTab => self.new_tab(None),
             Action::EditorOpenViewed => self.open_viewer_in_editor(),
+            Action::InstallHelix => self.open_helix_install(false),
             Action::EditorOpenProject => {
                 if let Some(path) = self.project().map(|p| p.path.to_string_lossy().into_owned()) {
                     self.open_in_editor(editor::Target { file: path, line: None, col: None });
@@ -7962,7 +7999,11 @@ pub(crate) mod tests {
             crate::config::UserCommand { name: "Tests".into(), run: "bacon test".into(), placement: Placement::Split },
         ];
         let entries = app.palette_entries(PaletteKind::Commands);
-        let ed_pos = entries.iter().position(|e| matches!(e.action, Action::EditorOpenProject)).unwrap();
+        let mut ed_pos = entries.iter().position(|e| matches!(e.action, Action::EditorOpenProject)).unwrap();
+        // « Éditeur : installer Helix… » s'intercale quand Helix n'est pas installé.
+        if matches!(entries[ed_pos + 1].action, Action::InstallHelix) {
+            ed_pos += 1;
+        }
         assert_eq!(entries[ed_pos + 1].label, i18n::trf("Commande : {name}", &[("name", "Docker")]));
         assert_eq!(entries[ed_pos + 1].keys, "");
         assert!(matches!(entries[ed_pos + 1].action, Action::RunCommand(0)));

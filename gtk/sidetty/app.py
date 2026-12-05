@@ -114,6 +114,10 @@ class SidettyApp(Adw.Application):
         # (sinon GTK termine l'application quand sa dernière fenêtre se ferme).
         self._setup_window = None
         self._open_main_window(errors=errors)
+        if outcome is not None and outcome.install_helix and self._main_window is not None:
+            window = self._main_window
+            # Laisse le projet actif ouvrir son premier terminal avant d'ajouter l'onglet.
+            GLib.timeout_add(300, lambda: (window.open_helix_install(), False)[1])
 
     def _on_main_window_destroyed(self, *_args):
         self._main_window = None

@@ -3124,7 +3124,7 @@ fn setup_editor_label(setup: &SetupState, idx: usize) -> String {
 
 fn setup_helix_install_text(distro: Option<&str>) -> String {
     match editor::helix_install_hint(distro) {
-        Some(cmd) => i18n::trf("Installer Helix : {cmd}", &[("cmd", cmd)]),
+        Some(cmd) => i18n::trf("À la fin, un terminal s'ouvre avec « {cmd} » déjà tapé : appuie sur Entrée pour installer Helix.", &[("cmd", cmd)]),
         None => i18n::tr("Voir https://docs.helix-editor.com/install.html").to_string(),
     }
 }

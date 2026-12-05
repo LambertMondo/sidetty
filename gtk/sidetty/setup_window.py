@@ -516,7 +516,7 @@ class SetupWindow(Adw.Window):
                 row.set_subtitle(f"{choice.command} · {status}")
         hint = editor.helix_install_hint(self.setup.distro)
         install_text = (
-            tr("Installer Helix : {cmd}", cmd=hint)
+            tr("À la fin, un terminal s'ouvre avec « {cmd} » déjà tapé : appuie sur Entrée pour installer Helix.", cmd=hint)
             if hint is not None
             else tr("Voir https://docs.helix-editor.com/install.html")
         )

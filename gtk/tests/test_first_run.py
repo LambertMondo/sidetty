@@ -167,6 +167,7 @@ class SetupStateTest(unittest.TestCase):
             # Choisit Helix (absent → "hx").
             s_edit.select_editor(1)
             self.assertTrue(s_edit.helix_install_needed())
+            self.assertTrue(s_edit.finish().install_helix)
             self.assertEqual(first_run.apply_setup_outcome(s_edit.finish(), cfg), [])
             text = cfg.read_text(encoding="utf-8")
             self.assertIn('editor = "hx"\n', text)
@@ -176,6 +177,7 @@ class SetupStateTest(unittest.TestCase):
             # Choisit Automatique → retire `editor` tout en gardant le reste.
             s_edit.select_editor(0)
             self.assertFalse(s_edit.helix_install_needed())
+            self.assertFalse(s_edit.finish().install_helix)
             self.assertEqual(first_run.apply_setup_outcome(s_edit.finish(), cfg), [])
             text2 = cfg.read_text(encoding="utf-8")
             self.assertNotIn("editor =", text2)

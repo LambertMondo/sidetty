@@ -487,6 +487,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("close-viewer", self._close_preview),
             ("editor-open-viewed", self.open_viewer_in_editor),
             ("editor-open-project", self.open_project_in_editor),
+            ("install-helix", self.open_helix_install),
             ("sidebar-wider", lambda: self._adjust_sidebar(40)),
             ("sidebar-narrower", lambda: self._adjust_sidebar(-40)),
             ("graph-bigger", lambda: self._adjust_graph(60)),
@@ -834,6 +835,24 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.start_hints()
         return True
 
+    def open_helix_install(self, missing=False):
+        """Onglet « Installer Helix » avec la commande d'installation de la distribution déjà tapée,
+        sans Entrée : il reste à appuyer sur Entrée et à donner son mot de passe. `missing` : on y
+        arrive parce qu'aucun éditeur n'a été trouvé."""
+        cmd = editor_mod.helix_install_hint(editor_mod.distro_from_system())
+        if cmd is None:
+            self.toast(tr("Helix n'est pas installé : voir https://docs.helix-editor.com/install.html"))
+            return
+        view = self.current_view()
+        if self.active is None or view is None:
+            self.toast(tr("Pour installer Helix, lance dans un terminal : {cmd}", cmd=cmd))
+            return
+        view.new_tab(view.project_dir(), save=False, initial_input=cmd, custom_name=tr("Installer Helix"))
+        if missing:
+            self.toast(tr("Aucun éditeur trouvé : appuie sur Entrée dans ce terminal pour installer Helix (ton mot de passe sera demandé)."))
+        else:
+            self.toast(tr("Appuie sur Entrée dans ce terminal pour installer Helix (ton mot de passe sera demandé)."))
+
     def open_in_editor(self, target):
         """Ouvre `target` dans l'éditeur : réutilise celui déjà ouvert s'il tourne encore, sinon shell neuf."""
         project = self.active
@@ -842,10 +861,14 @@ class SidettyWindow(Adw.ApplicationWindow):
             return
         argv = editor_mod.resolve_from_env(self.settings.get("editor"))
         if not argv:
-            self.toast(tr('Aucun éditeur défini : ajoute editor = "hx" dans config.toml'))
+            # Aucun éditeur : on propose d'installer Helix, l'éditeur par défaut.
+            self.open_helix_install(missing=True)
             return
         if not editor_mod.in_path(argv[0]):
-            self.toast(tr("Éditeur introuvable : {name}", name=argv[0]))
+            if os.path.basename(argv[0]) in ("hx", "helix"):
+                self.open_helix_install(missing=True)
+            else:
+                self.toast(tr("Éditeur introuvable : {name}", name=argv[0]))
             return
         if not os.path.exists(target.file):
             self.toast(tr("Fichier introuvable dans le projet : {path}", path=target.file))
@@ -1447,6 +1470,8 @@ class SidettyWindow(Adw.ApplicationWindow):
                 self.show_error(title, details)
             if lang_changed:
                 self.toast(tr("La langue change au prochain lancement"))
+            if outcome.install_helix:
+                self.open_helix_install()
 
         SetupWindow(
             self.app,
@@ -1622,6 +1647,8 @@ class SidettyWindow(Adw.ApplicationWindow):
             entries.append((tr("Aperçu : fermer"), "", act("win.close-viewer")))
             entries.append((tr("Éditeur : ouvrir le fichier affiché"), "", act("win.editor-open-viewed")))
         entries.append((tr("Éditeur : ouvrir le projet"), "", act("win.editor-open-project")))
+        if not editor_mod.in_path("hx") and not editor_mod.in_path("helix"):
+            entries.append((tr("Éditeur : installer Helix…"), "", act("win.install-helix")))
         for cmd in self.settings.get("commands", ()):
             entries.append((tr("Commande : {name}", name=cmd["name"]), "", lambda c=cmd: self.run_user_command(c)))
         entries += [

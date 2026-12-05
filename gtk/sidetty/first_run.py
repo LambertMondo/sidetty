@@ -180,6 +180,8 @@ class SetupOutcome:
     editor: str | None = None
     # Vrai si l'utilisateur garde sa valeur actuelle de `editor` : rien n'est réécrit.
     editor_keep: bool = False
+    # Helix choisi mais absent : un terminal s'ouvre à la fin avec la commande d'installation tapée.
+    install_helix: bool = False
 
     def editor_toml(self) -> str | None:
         return f'"{self.editor}"' if self.editor else None
@@ -306,6 +308,7 @@ class SetupState:
             instruction_files_to_write=to_write,
             editor=selected_ed,
             editor_keep=editor_keep,
+            install_helix=self.helix_install_needed(),
         )
 
     def cancel(self) -> SetupCancel:

@@ -632,7 +632,7 @@
 "Garder la valeur actuelle" = "Keep the current value"
 "installé" = "installed"
 "non installé" = "not installed"
-"Installer Helix : {cmd}" = "Install Helix: {cmd}"
+"À la fin, un terminal s'ouvre avec « {cmd} » déjà tapé : appuie sur Entrée pour installer Helix." = "When you finish, a terminal opens with “{cmd}” already typed: press Enter to install Helix."
 "Voir https://docs.helix-editor.com/install.html" = "See https://docs.helix-editor.com/install.html"
 
 # --- Arrêter un agent ---
@@ -729,10 +729,15 @@
 
 # Éditeur
 "Ouvrir dans l'éditeur" = "Open in editor"
-"Aucun éditeur défini : ajoute editor = \"hx\" dans config.toml" = "No editor set: add editor = \"hx\" to config.toml"
 "Éditeur introuvable : {name}" = "Editor not found: {name}"
 "Éditeur : ouvrir le fichier affiché" = "Editor: open the displayed file"
 "Éditeur : ouvrir le projet" = "Editor: open the project"
+"Éditeur : installer Helix…" = "Editor: install Helix…"
+"Installer Helix" = "Install Helix"
+"Helix n'est pas installé : voir https://docs.helix-editor.com/install.html" = "Helix is not installed: see https://docs.helix-editor.com/install.html"
+"Pour installer Helix, lance dans un terminal : {cmd}" = "To install Helix, run in a terminal: {cmd}"
+"Aucun éditeur trouvé : appuie sur Entrée dans ce terminal pour installer Helix (ton mot de passe sera demandé)." = "No editor found: press Enter in this terminal to install Helix (your password will be asked)."
+"Appuie sur Entrée dans ce terminal pour installer Helix (ton mot de passe sera demandé)." = "Press Enter in this terminal to install Helix (your password will be asked)."
 "editor ignoré : {err}" = "editor ignored: {err}"
 "editor invalide : utilisation de l'éditeur par défaut" = "invalid editor: using the default editor"
 "editor_placement inconnu (« {val} ») : utilisation de « split »" = "unknown editor_placement (\"{val}\"): using \"split\""

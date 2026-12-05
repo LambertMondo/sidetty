@@ -270,6 +270,8 @@ pub struct SetupOutcome {
     pub editor: Option<String>,
     /// Vrai si l'utilisateur garde sa valeur actuelle de `editor` : rien n'est réécrit.
     pub editor_keep: bool,
+    /// Helix choisi mais absent : un terminal s'ouvre à la fin avec la commande d'installation tapée.
+    pub install_helix: bool,
 }
 
 impl SetupOutcome {
@@ -527,6 +529,7 @@ impl SetupState {
             instruction_files_to_write,
             editor,
             editor_keep,
+            install_helix: self.helix_install_needed(),
         }
     }
 
@@ -724,9 +727,11 @@ mod tests {
         assert!(s.helix_install_needed());
         assert_eq!(s.finish().editor.as_deref(), Some("hx"));
         assert_eq!(s.finish().editor_toml().as_deref(), Some("\"hx\""));
+        assert!(s.finish().install_helix, "le terminal d'installation s'ouvre à la fin");
         s.move_down(); // vim
         assert!(!s.helix_install_needed());
         assert_eq!(s.finish().editor.as_deref(), Some("vim"));
+        assert!(!s.finish().install_helix);
         s.click_item(0); // retour sur Automatique
         assert_eq!(s.finish().editor, None);
 
