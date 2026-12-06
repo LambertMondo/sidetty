@@ -198,6 +198,32 @@ class FilesTest(unittest.TestCase):
             files_nogit = files.list_project_files(ng, False)
             self.assertEqual(files_nogit, ["README.md", "src/app.py"])
 
+    def test_preview_rejects_fifo_and_markdown_dedups_conflicts(self):
+        with tempfile.TemporaryDirectory() as root:
+            fifo = os.path.join(root, "pipe.md")
+            os.mkfifo(fifo)
+            # Ne bloque pas sur un tube nommé et l'écarte du parcours Markdown.
+            self.assertEqual(files.read_preview(fifo).kind, "error")
+            self.assertEqual(files.list_markdown_files(root, False), [])
+
+        with tempfile.TemporaryDirectory() as repo:
+            _git(repo, "init", "-q")
+            _git(repo, "config", "user.name", "Test")
+            _git(repo, "config", "user.email", "test@example.com")
+            _write(os.path.join(repo, "README.md"), "base\n")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "-q", "-m", "base")
+            _git(repo, "checkout", "-q", "-b", "other")
+            _write(os.path.join(repo, "README.md"), "other\n")
+            _git(repo, "commit", "-q", "-am", "other")
+            _git(repo, "checkout", "-q", "-")
+            _write(os.path.join(repo, "README.md"), "main\n")
+            _git(repo, "commit", "-q", "-am", "main")
+            # Crée un conflit de fusion (plusieurs stages dans `git ls-files`).
+            subprocess.run(["git", "merge", "other"], cwd=repo, capture_output=True, check=False)
+            mds = files.list_markdown_files(repo, True)
+            self.assertEqual([m.rel_path for m in mds], ["README.md"])
+
 
 if __name__ == "__main__":
     unittest.main()

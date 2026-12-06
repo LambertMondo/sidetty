@@ -316,12 +316,13 @@ fn list_markdown_git(project_root: &Path) -> Option<Vec<MdFile>> {
         return None;
     }
     let mut results = Vec::new();
+    let mut seen = HashSet::new();
     for part in out.stdout.split(|b| *b == 0) {
         if part.is_empty() {
             continue;
         }
         let rel = String::from_utf8_lossy(part).into_owned();
-        if !is_markdown_path(&rel) {
+        if !is_markdown_path(&rel) || !seen.insert(rel.clone()) {
             continue;
         }
         let full = project_root.join(&rel);
@@ -497,6 +498,11 @@ pub fn read_preview(path: &Path) -> PreviewData {
             };
         }
     };
+    if !meta.is_file() {
+        return PreviewData::Error {
+            message: i18n::trf("Lecture impossible : {error}", &[("error", "not a regular file")]),
+        };
+    }
     let size = meta.len();
     if size > MAX_PREVIEW_BYTES {
         let formatted = format_size(size);
@@ -786,6 +792,32 @@ mod tests {
         let huge = root.join("huge.md");
         fs::write(&huge, vec![b'a'; (MAX_PREVIEW_BYTES as usize) + 10]).unwrap();
         assert!(matches!(read_preview(&huge), PreviewData::TooLarge { .. }));
+
+        // Tube nommé (FIFO) : refusé immédiatement sans bloquer.
+        let fifo = root.join("pipe.md");
+        let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(matches!(read_preview(&fifo), PreviewData::Error { .. }));
+    }
+
+    #[test]
+    fn list_markdown_deduplicates_merge_conflicts() {
+        let tmp = TempDir::new("md-conflict");
+        let root = tmp.path();
+        run_git_ok(root, &["init", "-q"]);
+        fs::write(root.join("README.md"), "base\n").unwrap();
+        run_git_ok(root, &["add", "README.md"]);
+        run_git_ok(root, &["commit", "-q", "-m", "base"]);
+        run_git_ok(root, &["checkout", "-q", "-b", "other"]);
+        fs::write(root.join("README.md"), "other\n").unwrap();
+        run_git_ok(root, &["commit", "-q", "-am", "other"]);
+        run_git_ok(root, &["checkout", "-q", "-"]);
+        fs::write(root.join("README.md"), "main\n").unwrap();
+        run_git_ok(root, &["commit", "-q", "-am", "main"]);
+        let _ = Command::new("git").args(["merge", "other"]).current_dir(root).output();
+        let mds = list_markdown_files(root, true);
+        let rels: Vec<&str> = mds.iter().map(|m| m.rel_path.as_str()).collect();
+        assert_eq!(rels, vec!["README.md"]);
     }
 
     #[test]

@@ -7,6 +7,7 @@ prendre le verrou de l'index pendant que l'utilisateur (ou Claude) lance git.
 
 import os
 import signal
+import stat
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -575,11 +576,14 @@ class Repo:
         if change.group == "untracked":
             full = os.path.join(self.root, change.path)
             try:
-                size = os.path.getsize(full)
+                st = os.lstat(full)
             except OSError:
-                size = 0
-            if size > MAX_OUTPUT_CHARS:
-                return tr("Fichier non suivi trop volumineux pour l'aperçu ({size} Kio).", size=size // 1024) + "\n"
+                st = None
+            if st is not None:
+                if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                    return tr("(aucune différence de contenu : changement de mode ou de type)") + "\n"
+                if stat.S_ISREG(st.st_mode) and st.st_size > MAX_OUTPUT_CHARS:
+                    return tr("Fichier non suivi trop volumineux pour l'aperçu ({size} Kio).", size=st.st_size // 1024) + "\n"
             out = self.git("diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", change.path, check=False)
             return self._limit(out) or tr("(fichier vide)") + "\n"
         args = ["diff", "--no-color", "--no-ext-diff", "-M"]
@@ -595,7 +599,7 @@ class Repo:
         out = self.git(
             "show", "--no-color", "--no-ext-diff", "-M", "--patch-with-stat",
             "--diff-merges=first-parent", f"--date=format:{date_fmt}",
-            f"--format={fmt}", sha,
+            f"--format={fmt}", sha, "--",
         )
         return self._limit(out)
 
