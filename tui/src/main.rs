@@ -76,7 +76,10 @@ fn main() -> std::io::Result<()> {
     let dirs: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
 
     let mut terminal = ratatui::init();
-    execute!(stdout(), EnableMouseCapture, EnableBracketedPaste, EnableFocusChange)?;
+    if let Err(e) = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste, EnableFocusChange) {
+        ratatui::restore();
+        return Err(e);
+    }
     // Protocole clavier de kitty (distingue Maj+Entrée d'Entrée), avant le fil de lecture.
     let enhanced_keys = matches!(ratatui::crossterm::terminal::supports_keyboard_enhancement(), Ok(true))
         && execute!(stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)).is_ok();
@@ -98,9 +101,16 @@ fn main() -> std::io::Result<()> {
     let (tx, rx) = mpsc::channel();
     {
         let tx = tx.clone();
-        thread::spawn(move || {
-            while let Ok(ev) = event::read() {
-                if tx.send(AppEvent::Input(ev)).is_err() {
+        thread::spawn(move || loop {
+            match event::read() {
+                Ok(ev) => {
+                    if tx.send(AppEvent::Input(ev)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = tx.send(AppEvent::InputClosed);
                     break;
                 }
             }
@@ -109,11 +119,15 @@ fn main() -> std::io::Result<()> {
 
     let mut app = App::new(tx, dirs, settings, config_warning);
     let mut applied_cursor = SetCursorStyle::DefaultUserShape;
-    let mut last_draw = Instant::now() - FRAME;
+    let mut last_draw: Option<Instant> = None;
     let result = loop {
         // Attente : jusqu'à la prochaine image si l'écran doit être redessiné,
         // sinon un « tick » lent (rafraîchissements git, pastilles).
-        let timeout = if app.dirty { FRAME.saturating_sub(last_draw.elapsed()) } else { IDLE_TICK };
+        let timeout = if app.dirty {
+            last_draw.map(|t| FRAME.saturating_sub(t.elapsed())).unwrap_or(Duration::ZERO)
+        } else {
+            IDLE_TICK
+        };
         match rx.recv_timeout(timeout) {
             Ok(ev) => app.handle(ev),
             Err(RecvTimeoutError::Timeout) => {}
@@ -126,7 +140,7 @@ fn main() -> std::io::Result<()> {
         if app.quit {
             break Ok(());
         }
-        if app.dirty && last_draw.elapsed() >= FRAME {
+        if app.dirty && last_draw.is_none_or(|t| t.elapsed() >= FRAME) {
             if let Err(e) = terminal.draw(|f| app.render(f)) {
                 break Err(e);
             }
@@ -138,7 +152,7 @@ fn main() -> std::io::Result<()> {
                 applied_cursor = wanted_cursor;
             }
             app.dirty = false;
-            last_draw = Instant::now();
+            last_draw = Some(Instant::now());
         }
     };
 
