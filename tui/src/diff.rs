@@ -103,17 +103,33 @@ fn path_from_marker(line: &str) -> Option<String> {
     Some(rest.strip_prefix("a/").or_else(|| rest.strip_prefix("b/")).unwrap_or(rest).to_string())
 }
 
-/// Numéros de début d'un en-tête de bloc `@@ -a,b +c,d @@`.
-fn hunk_starts(line: &str) -> Option<(usize, usize)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let (old, rest) = rest.split_once(' ')?;
-    let rest = rest.strip_prefix('+')?;
-    let new = rest.split(' ').next()?;
+/// Numéros de début `(old, new, prefix_len)` d'un en-tête de bloc `@@ -a,b +c,d @@` ou `@@@ … @@@`.
+fn hunk_starts(line: &str) -> Option<(usize, usize, usize)> {
+    let at_count = line.bytes().take_while(|&b| b == b'@').count();
+    if at_count < 2 || line.as_bytes().get(at_count) != Some(&b' ') {
+        return None;
+    }
+    let mut old = None;
+    let mut new = None;
     let first = |s: &str| s.split(',').next().and_then(|n| n.parse::<usize>().ok());
-    Some((first(old)?, first(new)?))
+    for word in line[at_count + 1..].split_whitespace() {
+        if word.starts_with('@') {
+            break;
+        }
+        if let Some(rest) = word.strip_prefix('-') {
+            if old.is_none() {
+                old = Some(first(rest)?);
+            }
+        } else if let Some(rest) = word.strip_prefix('+') {
+            if new.is_none() {
+                new = Some(first(rest)?);
+            }
+        }
+    }
+    Some((old?, new?, at_count - 1))
 }
 
-/// Analyse un diff unifié.
+/// Analyse un diff unifié (standard ou combiné `diff --cc`).
 pub fn parse(text: &str) -> Model {
     let mut lines: Vec<&str> = text.split('\n').collect();
     if lines.last() == Some(&"") {
@@ -122,19 +138,14 @@ pub fn parse(text: &str) -> Model {
     let mut model = Model { truncated: lines.len().saturating_sub(MAX_LINES), ..Model::default() };
     let (mut old, mut new) = (0usize, 0usize);
     let mut in_hunk = false;
+    let mut prefix_len = 1usize;
     let mut file: Option<usize> = None;
     for raw in lines.into_iter().take(MAX_LINES) {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let expanded = line.replace('\t', "    ");
-        let code = |kind: Kind, old: Option<usize>, new: Option<usize>| Row {
-            kind,
-            text: line.get(1..).unwrap_or("").replace('\t', "    "),
-            old,
-            new,
-            file,
-        };
         let row = if line.starts_with("diff --git") || line.starts_with("diff --cc") || line.starts_with("diff --combined") {
             in_hunk = false;
+            prefix_len = if line.starts_with("diff --cc") || line.starts_with("diff --combined") { 2 } else { 1 };
             model.files.push(path_from_diff_line(line));
             file = Some(model.files.len() - 1);
             Row { kind: Kind::File, text: expanded, old: None, new: None, file }
@@ -148,26 +159,35 @@ pub fn parse(text: &str) -> Model {
             }
             Row { kind: Kind::Meta, text: expanded, old: None, new: None, file }
         } else if line.starts_with("@@") {
-            if let Some((o, n)) = hunk_starts(line) {
+            if let Some((o, n, plen)) = hunk_starts(line) {
                 old = o;
                 new = n;
+                prefix_len = plen;
             }
             in_hunk = true;
             Row { kind: Kind::Hunk, text: expanded, old: None, new: None, file }
-        } else if in_hunk && line.starts_with('+') {
-            new += 1;
-            code(Kind::Add, None, Some(new - 1))
-        } else if in_hunk && line.starts_with('-') {
-            old += 1;
-            code(Kind::Del, Some(old - 1), None)
-        } else if in_hunk && line.starts_with(' ') {
-            old += 1;
-            new += 1;
-            code(Kind::Context, Some(old - 1), Some(new - 1))
         } else if in_hunk && line.starts_with('\\') {
             Row { kind: Kind::NoNewline, text: expanded, old: None, new: None, file }
+        } else if in_hunk
+            && line.len() >= prefix_len
+            && line.as_bytes()[..prefix_len].iter().all(|b| matches!(b, b' ' | b'+' | b'-'))
+        {
+            let prefix = &line.as_bytes()[..prefix_len];
+            let content = line[prefix_len..].replace('\t', "    ");
+            if prefix.contains(&b'+') {
+                new += 1;
+                Row { kind: Kind::Add, text: content, old: None, new: Some(new - 1), file }
+            } else if prefix.contains(&b'-') {
+                old += 1;
+                Row { kind: Kind::Del, text: content, old: Some(old - 1), new: None, file }
+            } else {
+                old += 1;
+                new += 1;
+                Row { kind: Kind::Context, text: content, old: Some(old - 1), new: Some(new - 1), file }
+            }
         } else {
             in_hunk = false;
+            prefix_len = 1;
             file = None;
             Row { kind: Kind::Header, text: expanded, old: None, new: None, file: None }
         };
@@ -185,7 +205,8 @@ pub fn parse(text: &str) -> Model {
     model
 }
 
-/// Groupes de lignes modifiées : lignes retirées puis lignes ajoutées qui les suivent.
+/// Groupes de lignes modifiées : lignes retirées puis lignes ajoutées qui les suivent
+/// (en sautant un éventuel `\ No newline at end of file` intercalé).
 fn change_groups(rows: &[Row]) -> Vec<(Vec<usize>, Vec<usize>)> {
     let mut groups = Vec::new();
     let mut i = 0;
@@ -197,6 +218,9 @@ fn change_groups(rows: &[Row]) -> Vec<(Vec<usize>, Vec<usize>)> {
         let mut dels = Vec::new();
         while i < rows.len() && rows[i].kind == Kind::Del {
             dels.push(i);
+            i += 1;
+        }
+        while i < rows.len() && rows[i].kind == Kind::NoNewline {
             i += 1;
         }
         let mut adds = Vec::new();
@@ -225,6 +249,11 @@ pub fn split_rows(rows: &[Row]) -> Vec<SplitRow> {
                     dels.push(i);
                     i += 1;
                 }
+                let mut trail_nnl = Vec::new();
+                while i < rows.len() && rows[i].kind == Kind::NoNewline {
+                    trail_nnl.push(i);
+                    i += 1;
+                }
                 let mut adds = Vec::new();
                 while i < rows.len() && rows[i].kind == Kind::Add {
                     adds.push(i);
@@ -232,6 +261,9 @@ pub fn split_rows(rows: &[Row]) -> Vec<SplitRow> {
                 }
                 for t in 0..dels.len().max(adds.len()) {
                     out.push(SplitRow::Pair(dels.get(t).copied(), adds.get(t).copied()));
+                }
+                for n_idx in trail_nnl {
+                    out.push(SplitRow::Full(n_idx));
                 }
             }
             _ => {
@@ -245,7 +277,18 @@ pub fn split_rows(rows: &[Row]) -> Vec<SplitRow> {
 
 /// Débuts des blocs modifiés (lignes retirées ou ajoutées qui se suivent), en indices de lignes.
 pub fn change_starts(rows: &[Row]) -> Vec<usize> {
-    (0..rows.len()).filter(|&i| rows[i].kind.is_change() && (i == 0 || !rows[i - 1].kind.is_change())).collect()
+    (0..rows.len())
+        .filter(|&i| {
+            if !rows[i].kind.is_change() {
+                return false;
+            }
+            let mut prev = i;
+            while prev > 0 && rows[prev - 1].kind == Kind::NoNewline {
+                prev -= 1;
+            }
+            prev == 0 || !rows[prev - 1].kind.is_change()
+        })
+        .collect()
 }
 
 /// Débuts des blocs modifiés de l'affichage côte à côte, en indices de `split`.

@@ -87,6 +87,20 @@ class DiffModelTest(unittest.TestCase):
         self.assertEqual(kinds.get("# un"), highlight.DIM)
         self.assertIsNone(syntax[0], "en-tête de fichier : pas de coloration")
 
+    def test_syntax_spans_new_script_with_shebang(self):
+        from sidetty import highlight
+
+        if not highlight.AVAILABLE:
+            self.skipTest("Pygments absent")
+        diff = (
+            "diff --git a/bin/run b/bin/run\nnew file mode 100755\n--- /dev/null\n+++ b/bin/run\n"
+            "@@ -0,0 +1,2 @@\n+#!/bin/sh\n+echo ok\n"
+        )
+        model = diff_model.parse(diff)
+        syntax = diff_model.syntax_spans(model, highlight.spans)
+        self.assertIsNotNone(syntax[5], "nouveau script sans extension avec #! doit être coloré")
+        self.assertIsNotNone(syntax[6])
+
     def test_jump_target_keeps_context_above(self):
         self.assertEqual(diff_model.jump_target([10, 40], 0, True), 7)
         self.assertEqual(diff_model.jump_target([10, 40], 7, True), 37)

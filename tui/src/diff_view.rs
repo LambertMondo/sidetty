@@ -69,8 +69,11 @@ fn syntax_pieces(model: &Model) -> Vec<Option<Vec<(Style, String)>>> {
         let Some(path) = model.rows[start].file.and_then(|f| model.files.get(f)) else { continue };
         for side in [Kind::Del, Kind::Add] {
             let rows: Vec<usize> = (start..i).filter(|&r| model.rows[r].kind == side || model.rows[r].kind == Kind::Context).collect();
+            if rows.is_empty() {
+                continue;
+            }
             let texts: Vec<&str> = rows.iter().map(|&r| model.rows[r].text.as_str()).collect();
-            let Some(pieces) = highlight::highlight_lines(&texts, path) else { break };
+            let Some(pieces) = highlight::highlight_lines(&texts, path) else { continue };
             for (r, p) in rows.into_iter().zip(pieces) {
                 // Le contexte garde la coloration du côté « après ».
                 if model.rows[r].kind == side || side == Kind::Add {
@@ -133,8 +136,8 @@ fn push_code(
     }
 }
 
-fn number(n: Option<usize>) -> String {
-    n.map(|v| format!("{v:>5}")).unwrap_or_else(|| " ".repeat(5))
+fn number(n: Option<usize>, width: usize) -> String {
+    n.map(|v| format!("{v:>width$}")).unwrap_or_else(|| " ".repeat(width))
 }
 
 impl DiffDoc {
@@ -159,6 +162,8 @@ impl DiffDoc {
         self.side_by_side = split;
         let t = tints(dark);
         let w = width as usize;
+        let max_line = self.model.rows.iter().filter_map(|r| r.old.max(r.new)).max().unwrap_or(0);
+        let num_w = max_line.to_string().len().max(5);
         let mut lines = Vec::new();
         let mut starts = Vec::new();
         if split {
@@ -171,7 +176,7 @@ impl DiffDoc {
                 }
                 match *row {
                     SplitRow::Full(i) => self.full_row(i, &mut lines),
-                    SplitRow::Pair(l, r) => lines.push(self.pair_line(l, r, w, &t)),
+                    SplitRow::Pair(l, r) => lines.push(self.pair_line(l, r, w, num_w, &t)),
                 }
             }
         } else {
@@ -183,7 +188,7 @@ impl DiffDoc {
                     starts.push(lines.len());
                 }
                 if self.model.rows[i].kind.is_code() {
-                    lines.push(self.unified_line(i, w, &t));
+                    lines.push(self.unified_line(i, w, num_w, &t));
                 } else {
                     self.full_row(i, &mut lines);
                 }
@@ -238,22 +243,22 @@ impl DiffDoc {
         }
     }
 
-    fn unified_line(&self, i: usize, w: usize, t: &Tints) -> Line<'static> {
+    fn unified_line(&self, i: usize, w: usize, num_w: usize, t: &Tints) -> Line<'static> {
         let row = &self.model.rows[i];
         let (sign, gutter_style, bg, emph) = self.decor(i, t);
-        let mut spans = vec![Span::styled(format!("{} {} ", number(row.old), number(row.new)), gutter_style)];
+        let mut spans = vec![Span::styled(format!("{} {} ", number(row.old, num_w), number(row.new, num_w)), gutter_style)];
         let sign_style = match bg {
             Some(c) => gutter_style.bg(c).add_modifier(Modifier::BOLD),
             None => gutter_style,
         };
         spans.push(Span::styled(sign, sign_style));
-        let budget = w.saturating_sub(13);
+        let budget = w.saturating_sub(2 * num_w + 3);
         push_code(&mut spans, &self.pieces(i), &self.model.emphasis[i], bg, emph, budget, bg.is_some());
         Line::from(spans)
     }
 
     /// Un côté de l'affichage côte à côte (`old` : côté « avant »), sur `width` colonnes.
-    fn side(&self, row: Option<usize>, old: bool, width: usize, t: &Tints, spans: &mut Vec<Span<'static>>) {
+    fn side(&self, row: Option<usize>, old: bool, width: usize, num_w: usize, t: &Tints, spans: &mut Vec<Span<'static>>) {
         let Some(i) = row else {
             spans.push(Span::raw(" ".repeat(width)));
             return;
@@ -261,21 +266,21 @@ impl DiffDoc {
         let r = &self.model.rows[i];
         let (sign, gutter_style, bg, emph) = self.decor(i, t);
         let n = if old { r.old } else { r.new };
-        spans.push(Span::styled(format!("{} ", number(n)), gutter_style));
+        spans.push(Span::styled(format!("{} ", number(n, num_w)), gutter_style));
         let sign_style = match bg {
             Some(c) => gutter_style.bg(c).add_modifier(Modifier::BOLD),
             None => gutter_style,
         };
         spans.push(Span::styled(sign, sign_style));
-        push_code(spans, &self.pieces(i), &self.model.emphasis[i], bg, emph, width.saturating_sub(SIDE_GUTTER + 1), true);
+        push_code(spans, &self.pieces(i), &self.model.emphasis[i], bg, emph, width.saturating_sub(num_w + 2), true);
     }
 
-    fn pair_line(&self, left: Option<usize>, right: Option<usize>, w: usize, t: &Tints) -> Line<'static> {
+    fn pair_line(&self, left: Option<usize>, right: Option<usize>, w: usize, num_w: usize, t: &Tints) -> Line<'static> {
         let half = (w - 1) / 2;
         let mut spans = Vec::new();
-        self.side(left, true, half, t, &mut spans);
+        self.side(left, true, half, num_w, t, &mut spans);
         spans.push(Span::styled("│", dim()));
-        self.side(right, false, w - 1 - half, t, &mut spans);
+        self.side(right, false, w - 1 - half, num_w, t, &mut spans);
         Line::from(spans)
     }
 }
@@ -357,5 +362,20 @@ mod tests {
         let lines = doc.layout(80, true, true).unwrap();
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::Yellow));
         assert_eq!(lines[1].spans[0].style, Style::new());
+    }
+
+    #[test]
+    fn new_script_shebang_highlighted_and_large_line_numbers_fit_width() {
+        let script_diff = "diff --git a/bin/run b/bin/run\nnew file mode 100755\n--- /dev/null\n+++ b/bin/run\n@@ -0,0 +1,2 @@\n+#!/bin/sh\n+echo ok\n";
+        let mut doc = DiffDoc::new(script_diff, true);
+        let lines = doc.layout(80, false, true).unwrap();
+        let echo_line = lines.iter().find(|l| text(l).contains("echo")).unwrap();
+        assert!(echo_line.spans.iter().any(|s| s.content.contains("echo") && s.style.fg != Some(Color::Green)));
+
+        let big_diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -123456,2 +123456,2 @@\n-let x = 1;\n+let x = 2;\n";
+        let mut big = DiffDoc::new(big_diff, false);
+        let split_lines = big.layout(MIN_SPLIT_WIDTH, true, true).unwrap();
+        let pair = split_lines.iter().find(|l| text(l).contains("let x = 1")).unwrap();
+        assert_eq!(pair.width(), MIN_SPLIT_WIDTH as usize);
     }
 }
