@@ -1,4 +1,4 @@
-//! Ouverture d'un fichier dans l'éditeur de l'utilisateur (Helix par défaut).
+//! Ouverture d'un fichier dans l'éditeur de l'utilisateur (nano par défaut, sinon Helix).
 //!
 //! sidetty ne lance pas l'éditeur lui-même : il tape la commande dans un shell neuf du projet,
 //! qui garde ainsi l'environnement de l'utilisateur. Ce module ne fait que des calculs purs
@@ -47,7 +47,7 @@ pub fn resolve(config: Option<&[String]>, visual: Option<&str>, env_editor: Opti
             }
         }
     }
-    ["hx", "helix"].into_iter().find(|name| in_path(name)).map(|name| vec![name.to_string()])
+    ["nano", "hx", "helix"].into_iter().find(|name| in_path(name)).map(|name| vec![name.to_string()])
 }
 
 /// Vrai si `program` est exécutable : chemin donné tel quel, sinon cherché dans le `PATH`.
@@ -301,6 +301,71 @@ pub fn apply_helix_theme(argv: Vec<String>) -> Vec<String> {
         return argv;
     }
     themed
+}
+
+// ------------------------------------------------------------------ //
+// Réglages confort pour nano et rappel de commandes des éditeurs
+// ------------------------------------------------------------------ //
+
+/// Fichiers de configuration de nano de l'utilisateur (`~/.nanorc` et `$XDG_CONFIG_HOME/nano/nanorc`).
+pub fn user_nano_configs(config_home: Option<&str>, home: &str) -> [PathBuf; 2] {
+    let base = match config_home.filter(|d| d.starts_with('/')) {
+        Some(d) => PathBuf::from(d),
+        None => Path::new(home).join(".config"),
+    };
+    [Path::new(home).join(".nanorc"), base.join("nano").join("nanorc")]
+}
+
+/// Ajoute `-l -m -i` (numéros de ligne, souris, indentation auto) quand la commande lance
+/// `nano` sans options et que l'utilisateur n'a pas de configuration nano à lui. Sans `-f`,
+/// `/etc/nanorc` reste lu : la coloration syntaxique du système reste active.
+pub fn with_nano_defaults(argv: Vec<String>, user_config: bool) -> Vec<String> {
+    if user_config || argv.len() != 1 || program_name(&argv) != "nano" {
+        return argv;
+    }
+    vec![argv[0].clone(), "-l".to_string(), "-m".to_string(), "-i".to_string()]
+}
+
+/// `with_nano_defaults` avec l'environnement réel.
+pub fn apply_nano_defaults(argv: Vec<String>) -> Vec<String> {
+    if argv.len() != 1 || program_name(&argv) != "nano" {
+        return argv;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let config_home = std::env::var("XDG_CONFIG_HOME").ok();
+    let user_config = if home.is_empty() {
+        config_home
+            .as_deref()
+            .filter(|d| d.starts_with('/'))
+            .is_some_and(|d| Path::new(d).join("nano").join("nanorc").is_file())
+    } else {
+        user_nano_configs(config_home.as_deref(), &home).iter().any(|p| p.is_file())
+    };
+    with_nano_defaults(argv, user_config)
+}
+
+/// Court rappel des commandes essentielles de l'éditeur, traduit (`None` si inconnu).
+pub fn command_hint(program: &str) -> Option<&'static str> {
+    let raw = program.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = crate::config::split_command(raw).ok();
+    let first = parsed
+        .as_deref()
+        .and_then(|v| v.first().map(String::as_str))
+        .or_else(|| raw.split_whitespace().next())
+        .unwrap_or("");
+    let name = first.rsplit('/').next().unwrap_or(first);
+    match name {
+        "nano" => Some(i18n::tr("nano : Ctrl+S enregistrer · Ctrl+X quitter · Ctrl+W chercher · Alt+u annuler · Ctrl+G aide")),
+        "hx" | "helix" => Some(i18n::tr("Helix : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter · Espace menu")),
+        "nvim" | "vim" | "vi" => Some(i18n::tr("Vim : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter · / chercher")),
+        "micro" => Some(i18n::tr("micro : Ctrl+S enregistrer · Ctrl+Q quitter · Ctrl+F chercher · Ctrl+Z annuler")),
+        "emacs" => Some(i18n::tr("Emacs : Ctrl+X Ctrl+S enregistrer · Ctrl+X Ctrl+C quitter · Ctrl+S chercher")),
+        "kak" => Some(i18n::tr("Kakoune : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter")),
+        _ => None,
+    }
 }
 
 /// Commande complète qui ouvre `target` dans `editor`.
@@ -627,6 +692,36 @@ mod tests {
             let got = user_helix_config(case.get("config_home").and_then(|v| v.as_str()), case["home"].as_str().unwrap());
             assert_eq!(got, PathBuf::from(case["expected"].as_str().unwrap()), "cas {name}");
         }
+    }
+
+    #[test]
+    fn shared_fixtures_nano_defaults() {
+        for case in cases("nano_defaults") {
+            let name = case["name"].as_str().unwrap();
+            let user_config = case.get("user_config").and_then(|v| v.as_bool()).unwrap_or(false);
+            let got = with_nano_defaults(strings(&case["argv"]), user_config);
+            assert_eq!(got, strings(&case["expected"]), "cas {name}");
+        }
+        for case in cases("nano_user_configs") {
+            let name = case["name"].as_str().unwrap();
+            let got = user_nano_configs(case.get("config_home").and_then(|v| v.as_str()), case["home"].as_str().unwrap());
+            let expected: Vec<PathBuf> = strings(&case["expected"]).into_iter().map(PathBuf::from).collect();
+            assert_eq!(got.to_vec(), expected, "cas {name}");
+        }
+    }
+
+    #[test]
+    fn command_hint_known_and_unknown() {
+        assert!(command_hint("nano").is_some_and(|h| h.contains("Ctrl+S")));
+        assert!(command_hint("/usr/bin/nano -l").is_some_and(|h| h.contains("Ctrl+S")));
+        assert!(command_hint("hx").is_some_and(|h| h.contains(":wq")));
+        assert!(command_hint("/opt/helix").is_some_and(|h| h.contains(":wq")));
+        assert!(command_hint("nvim").is_some_and(|h| h.contains(":wq")));
+        assert!(command_hint("micro").is_some_and(|h| h.contains("Ctrl+Q")));
+        assert!(command_hint("emacs").is_some_and(|h| h.contains("Ctrl+X")));
+        assert!(command_hint("kak").is_some_and(|h| h.contains(":wq")));
+        assert!(command_hint("joe").is_none());
+        assert!(command_hint("   ").is_none());
     }
 
     #[test]

@@ -119,6 +119,29 @@ class EditorFixturesTest(unittest.TestCase):
         self.assertIsNotNone(theme)
         self.assertGreater(len(tomllib.loads(theme)), 40)
 
+    def test_shared_fixtures_nano_defaults(self):
+        cases = _load_cases("nano_defaults")
+        self.assertGreaterEqual(len(cases), 4)
+        for case in cases:
+            with self.subTest(case=case["name"]):
+                got = editor.with_nano_defaults(case["argv"], case.get("user_config", False))
+                self.assertEqual(got, case["expected"])
+        for case in _load_cases("nano_user_configs"):
+            with self.subTest(case=case["name"]):
+                self.assertEqual(editor.user_nano_configs(case.get("config_home"), case["home"]), case["expected"])
+
+    def test_command_hint(self):
+        self.assertIn("Ctrl+S", editor.command_hint("nano"))
+        self.assertIn("Ctrl+S", editor.command_hint("/usr/bin/nano -l"))
+        self.assertIn(":wq", editor.command_hint("hx"))
+        self.assertIn(":wq", editor.command_hint("/opt/helix"))
+        self.assertIn(":wq", editor.command_hint("nvim"))
+        self.assertIn("Ctrl+Q", editor.command_hint("micro"))
+        self.assertIn("Ctrl+X", editor.command_hint("emacs"))
+        self.assertIn(":wq", editor.command_hint("kak"))
+        self.assertIsNone(editor.command_hint("joe"))
+        self.assertIsNone(editor.command_hint(None))
+
     def test_in_path_finds_sh_and_rejects_missing(self):
         self.assertTrue(editor.in_path("sh"))
         self.assertFalse(editor.in_path("sidetty-programme-introuvable"))

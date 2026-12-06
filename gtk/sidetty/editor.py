@@ -1,4 +1,4 @@
-"""Ouverture d'un fichier dans l'éditeur de l'utilisateur (Helix par défaut).
+"""Ouverture d'un fichier dans l'éditeur de l'utilisateur (nano par défaut, sinon Helix).
 
 Bibliothèque standard uniquement, sans dépendance à GTK/gi. Même logique que
 `tui/src/editor.rs`, vérifiée sur les mêmes données (`tests/fixtures/editor/cases.toml`).
@@ -92,7 +92,7 @@ def resolve(
         if argv:
             return argv
     check = in_path_fn if in_path_fn is not None else in_path
-    for name in ("hx", "helix"):
+    for name in ("nano", "hx", "helix"):
         if check(name):
             return [name]
     return None
@@ -328,6 +328,68 @@ def apply_helix_theme(argv: list[str]) -> list[str]:
     except OSError:
         return list(argv)
     return themed
+
+
+# ------------------------------------------------------------------ #
+# Réglages confort pour nano et rappel de commandes des éditeurs
+# ------------------------------------------------------------------ #
+
+
+def user_nano_configs(config_home: str | None, home: str) -> list[str]:
+    """Fichiers de configuration de nano de l'utilisateur (`~/.nanorc` et `$XDG_CONFIG_HOME/nano/nanorc`)."""
+    base = config_home if config_home and config_home.startswith("/") else os.path.join(home, ".config")
+    return [os.path.join(home, ".nanorc"), os.path.join(base, "nano", "nanorc")]
+
+
+def with_nano_defaults(argv: list[str], user_config: bool) -> list[str]:
+    """Ajoute `-l -m -i` (numéros de ligne, souris, indentation auto) quand la commande lance
+    `nano` sans options et que l'utilisateur n'a pas de configuration nano à lui. Sans `-f`,
+    `/etc/nanorc` reste lu : la coloration syntaxique du système reste active."""
+    if user_config or len(argv) != 1 or _program_name(argv) != "nano":
+        return list(argv)
+    return [argv[0], "-l", "-m", "-i"]
+
+
+def apply_nano_defaults(argv: list[str]) -> list[str]:
+    """`with_nano_defaults` avec l'environnement réel."""
+    if len(argv) != 1 or _program_name(argv) != "nano":
+        return list(argv)
+    home = os.environ.get("HOME", "")
+    config_home = os.environ.get("XDG_CONFIG_HOME")
+    if home:
+        user_config = any(os.path.isfile(path) for path in user_nano_configs(config_home, home))
+    elif config_home and config_home.startswith("/"):
+        user_config = os.path.isfile(os.path.join(config_home, "nano", "nanorc"))
+    else:
+        user_config = False
+    return with_nano_defaults(argv, user_config)
+
+
+def command_hint(program: str | None) -> str | None:
+    """Court rappel des commandes essentielles de l'éditeur, traduit (`None` si inconnu)."""
+    if not program:
+        return None
+    raw = program.strip()
+    if not raw:
+        return None
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        parts = raw.split()
+    name = _program_name(parts)
+    if name == "nano":
+        return tr("nano : Ctrl+S enregistrer · Ctrl+X quitter · Ctrl+W chercher · Alt+u annuler · Ctrl+G aide")
+    if _is_helix(name):
+        return tr("Helix : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter · Espace menu")
+    if name in ("nvim", "vim", "vi"):
+        return tr("Vim : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter · / chercher")
+    if name == "micro":
+        return tr("micro : Ctrl+S enregistrer · Ctrl+Q quitter · Ctrl+F chercher · Ctrl+Z annuler")
+    if name == "emacs":
+        return tr("Emacs : Ctrl+X Ctrl+S enregistrer · Ctrl+X Ctrl+C quitter · Ctrl+S chercher")
+    if name == "kak":
+        return tr("Kakoune : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter")
+    return None
 
 
 def build_argv(editor: Sequence[str], target: Target) -> list[str]:

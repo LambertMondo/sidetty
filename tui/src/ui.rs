@@ -2166,8 +2166,18 @@ impl App {
         let active_tab = self.project().and_then(|p| p.tabs.get(p.active_tab));
         let in_doc = matches!(active_tab, Some(Tab::Doc { .. }));
         let in_agent = matches!(active_tab, Some(Tab::Agent { .. }));
+        let editor_hint = if matches!(self.modal, Modal::PaneMode { .. }) || self.focus != Focus::Main || in_doc || in_agent {
+            None
+        } else {
+            self.active_pane()
+                .and_then(|id| self.panes.get(&id))
+                .and_then(|p| p.foreground_cached())
+                .and_then(|fg| editor::command_hint(&fg))
+        };
         let (badge, color, hints) = if let Modal::PaneMode { kind, .. } = self.modal {
             pane_mode_badge_and_hints(kind)
+        } else if let Some(hint) = editor_hint {
+            (i18n::tr(" ÉDITEUR "), ACCENT, hint)
         } else {
             status_badge_and_hints(self.focus, self.section, self.git_tab, in_doc, in_agent)
         };
@@ -3323,6 +3333,15 @@ fn setup_editor_label(setup: &SetupState, idx: usize) -> String {
             };
             format!("{} — {sub}", i18n::tr("Automatique"))
         }
+        EditorChoiceKind::Nano => {
+            let status = if choice.installed {
+                i18n::tr("installé")
+            } else {
+                i18n::tr("non installé")
+            };
+            let bin = choice.command.as_deref().unwrap_or("nano");
+            format!("{} — {bin} · {status}", i18n::tr("nano (recommandé)"))
+        }
         EditorChoiceKind::Helix => {
             let status = if choice.installed {
                 i18n::tr("installé")
@@ -3330,7 +3349,7 @@ fn setup_editor_label(setup: &SetupState, idx: usize) -> String {
                 i18n::tr("non installé")
             };
             let bin = choice.command.as_deref().unwrap_or("hx");
-            format!("{} — {bin} · {status}", i18n::tr("Helix (recommandé)"))
+            format!("{} — {bin} · {status}", i18n::tr("Helix (modal)"))
         }
         EditorChoiceKind::Current => {
             format!("{} — {}", i18n::tr("Garder la valeur actuelle"), choice.command.as_deref().unwrap_or(""))
@@ -3379,7 +3398,7 @@ fn render_setup_editor(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &
     let hint_text = if setup.helix_install_needed() {
         Some(setup_helix_install_text(setup.distro.as_deref(), setup.helix_download))
     } else {
-        None
+        setup.selected_editor_hint().map(String::from)
     };
     let hint_h: u16 = hint_text
         .as_deref()
@@ -3998,7 +4017,7 @@ mod tests {
                     Some("ubuntu".into()),
                 );
                 state.step = Step::Editor;
-                state.editor_idx = 1; // Helix absent → affiche la commande d'installation
+                state.editor_idx = 1; // nano (recommandé) → affiche le guide de commandes
                 let mut hit = HitMap::default();
                 let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 30)).unwrap();
                 let now = state.opened_at + setup::LOGO_ANIM_DURATION;
@@ -4010,6 +4029,21 @@ mod tests {
                     .unwrap();
                 let card = card_out.expect("assistant 72×30 doit dessiner la carte");
                 assert_eq!(hit.setup_items.len(), state.editor_choices.len(), "{lang:?} tous les choix d'éditeur doivent tenir dans 72×30");
+                let buf = terminal.backend().buffer();
+                let screen: String = (card.y..card.bottom())
+                    .map(|row| (card.x..card.right()).map(|col| buf[(col, row)].symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(screen.contains("Ctrl+S"), "{lang:?} le guide de commandes de nano doit apparaître : {screen}");
+
+                state.editor_idx = 2; // Helix absent → affiche la commande d'installation
+                hit = HitMap::default();
+                terminal
+                    .draw(|f| {
+                        card_out = render_setup(f, f.area(), &mut state, &mut hit, now);
+                    })
+                    .unwrap();
+                let card = card_out.expect("assistant 72×30 doit dessiner la carte");
                 let buf = terminal.backend().buffer();
                 let screen: String = (card.y..card.bottom())
                     .map(|row| (card.x..card.right()).map(|col| buf[(col, row)].symbol()).collect::<String>())
@@ -4206,7 +4240,8 @@ mod tests {
                             );
                             state.step = step;
                             if step == Step::Editor && with_items {
-                                state.editor_idx = 1; // Helix absent → affiche l'indice d'installation
+                                // nano en 1 (guide commandes), Helix absent en 2 (indice d'installation)
+                                state.editor_idx = 2;
                             }
                             let mut hit = HitMap::default();
                             let backend = TestBackend::new(w, h);

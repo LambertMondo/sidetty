@@ -383,6 +383,15 @@ class SetupWindow(Adw.Window):
         scroller.set_child(listbox)
         box.append(scroller)
 
+        self.editor_hint_label = Gtk.Label(
+            xalign=0,
+            wrap=True,
+            margin_top=4,
+            visible=False,
+        )
+        self.editor_hint_label.add_css_class("dim-label")
+        box.append(self.editor_hint_label)
+
         self.editor_install_label = Gtk.Label(
             xalign=0,
             wrap=True,
@@ -546,14 +555,19 @@ class SetupWindow(Adw.Window):
             elif choice.kind == "current":
                 row.set_title(tr("Garder la valeur actuelle"))
                 row.set_subtitle(choice.command or "")
+            elif choice.kind == "nano":
+                row.set_title(tr("nano (recommandé)"))
+                status = tr("installé") if choice.installed else tr("non installé")
+                row.set_subtitle(f"{choice.command} · {status}")
             elif choice.kind == "helix":
-                row.set_title(tr("Helix (recommandé)"))
+                row.set_title(tr("Helix (modal)"))
                 status = tr("installé") if choice.installed else tr("non installé")
                 row.set_subtitle(f"{choice.command} · {status}")
             else:
                 row.set_title(choice.label or "")
                 status = tr("installé") if choice.installed else tr("non installé")
                 row.set_subtitle(f"{choice.command} · {status}")
+        self._refresh_editor_hint()
         hint = editor.helix_install_hint(self.setup.distro)
         if self.setup.helix_download:
             install_text = tr(
@@ -628,10 +642,16 @@ class SetupWindow(Adw.Window):
     def _on_instruction_toggled(self, check, idx):
         self.setup.toggle_instruction(idx, check.get_active())
 
+    def _refresh_editor_hint(self):
+        cmd_hint = self.setup.selected_editor_hint()
+        self.editor_hint_label.set_label(cmd_hint or "")
+        self.editor_hint_label.set_visible(cmd_hint is not None)
+
     def _on_editor_toggled(self, radio, idx):
         if self._syncing or not radio.get_active():
             return
         self.setup.select_editor(idx)
+        self._refresh_editor_hint()
         self.editor_install_label.set_visible(self.setup.helix_install_needed())
 
     def _on_key_pressed(self, _ctl, keyval, _keycode, _state):

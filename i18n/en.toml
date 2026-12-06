@@ -629,7 +629,8 @@
 "Automatique" = "Automatic"
 "actuellement : {cmd}" = "currently: {cmd}"
 "aucun éditeur trouvé" = "no editor found"
-"Helix (recommandé)" = "Helix (recommended)"
+"nano (recommandé)" = "nano (recommended)"
+"Helix (modal)" = "Helix (modal)"
 "Garder la valeur actuelle" = "Keep the current value"
 "Clic sur un fichier" = "Clicking a file"
 "Que faire quand tu cliques sur un fichier (chemin dans un terminal, fichiers du projet, ouverture rapide, recherche) ?" = "What should happen when you click a file (a path in a terminal, project files, quick open, search)?"
@@ -733,6 +734,13 @@
 "Supprimer ce worktree…" = "Remove this worktree…"
 
 # Éditeur
+" ÉDITEUR " = " EDITOR "
+"nano : Ctrl+S enregistrer · Ctrl+X quitter · Ctrl+W chercher · Alt+u annuler · Ctrl+G aide" = "nano: Ctrl+S save · Ctrl+X quit · Ctrl+W find · Alt+u undo · Ctrl+G help"
+"Helix : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter · Espace menu" = "Helix: i insert · Esc normal · :wq save and quit · :q! quit · Space menu"
+"Vim : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter · / chercher" = "Vim: i insert · Esc normal · :wq save and quit · :q! quit · / search"
+"micro : Ctrl+S enregistrer · Ctrl+Q quitter · Ctrl+F chercher · Ctrl+Z annuler" = "micro: Ctrl+S save · Ctrl+Q quit · Ctrl+F find · Ctrl+Z undo"
+"Emacs : Ctrl+X Ctrl+S enregistrer · Ctrl+X Ctrl+C quitter · Ctrl+S chercher" = "Emacs: Ctrl+X Ctrl+S save · Ctrl+X Ctrl+C quit · Ctrl+S search"
+"Kakoune : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter" = "Kakoune: i insert · Esc normal · :wq save and quit · :q! quit"
 "Ouvrir dans l'éditeur" = "Open in editor"
 "Éditeur introuvable : {name}" = "Editor not found: {name}"
 "Éditeur : ouvrir le fichier affiché" = "Editor: open the displayed file"

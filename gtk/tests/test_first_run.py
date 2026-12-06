@@ -111,13 +111,21 @@ class SetupStateTest(unittest.TestCase):
         self.assertFalse(empty[1].installed)
 
         arch = first_run.collect_editor_choices(lambda p: p in ("helix", "nano", "nvim", "micro"))
-        self.assertEqual([c.command for c in arch], [None, "helix", "nvim", "micro", "nano"])
+        self.assertEqual([c.command for c in arch], [None, "nano", "helix", "nvim", "micro"])
+        self.assertEqual(arch[1].kind, "nano")
         self.assertTrue(arch[1].installed)
+        self.assertEqual(arch[2].kind, "helix")
         self.assertTrue(arch[2].installed)
 
         both = first_run.collect_editor_choices(lambda p: p in ("hx", "helix", "vim", "kak", "emacs"))
         self.assertEqual([c.command for c in both], [None, "hx", "vim", "kak", "emacs"])
         self.assertTrue(both[1].installed)
+
+        # Guide de commandes adapté à l'éditeur sélectionné (y compris en mode Automatique).
+        state = self._make_state(first_run_mode=False, editor_choices=arch, auto_editor="nano")
+        self.assertIn("Ctrl+S", state.selected_editor_hint())
+        state.select_editor(2)  # Helix
+        self.assertIn(":wq", state.selected_editor_hint())
 
     def test_editor_preselection_and_config_writes(self):
         choices = first_run.collect_editor_choices(lambda p: p in ("helix", "nvim", "vim"))

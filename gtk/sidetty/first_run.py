@@ -111,15 +111,15 @@ def collect_instruction_items(home: str | Path | None = None) -> list[Instructio
 
 @dataclass(frozen=True)
 class EditorChoice:
-    kind: str  # "auto", "helix", "other", "current"
+    kind: str  # "auto", "nano", "helix", "other", "current"
     label: str | None
     command: str | None
     installed: bool
 
 
 def collect_editor_choices(in_path_fn: Callable[[str], bool] | None = None) -> list[EditorChoice]:
-    """Construit la liste des choix d'éditeur : Automatique, Helix (toujours proposé), puis les
-    éditeurs installés parmi `nvim`, `vim`, `micro`, `kak`, `emacs`, `nano`."""
+    """Construit la liste des choix d'éditeur : Automatique, nano (si installé, recommandé),
+    Helix (toujours proposé), puis les éditeurs installés parmi `nvim`, `vim`, `micro`, `kak`, `emacs`."""
     if in_path_fn is None:
         # Helix téléchargé par sidetty compte comme installé (il sert pour `editor = "hx"`).
         managed = editor.managed_hx_from_env() is not None
@@ -129,6 +129,8 @@ def collect_editor_choices(in_path_fn: Callable[[str], bool] | None = None) -> l
     else:
         check = in_path_fn
     choices = [EditorChoice(kind="auto", label=None, command=None, installed=False)]
+    if check("nano"):
+        choices.append(EditorChoice(kind="nano", label=None, command="nano", installed=True))
     if check("hx"):
         choices.append(EditorChoice(kind="helix", label=None, command="hx", installed=True))
     elif check("helix"):
@@ -141,7 +143,6 @@ def collect_editor_choices(in_path_fn: Callable[[str], bool] | None = None) -> l
         ("micro", "micro"),
         ("kak", "Kakoune"),
         ("emacs", "Emacs"),
-        ("nano", "nano"),
     ):
         if check(binary):
             choices.append(EditorChoice(kind="other", label=name, command=binary, installed=True))
@@ -153,7 +154,7 @@ def detect_auto_editor(
     env_editor: str | None = None,
     in_path_fn: Callable[[str], bool] | None = None,
 ) -> str | None:
-    """Ce que donnerait la résolution automatique (`$VISUAL`, `$EDITOR`, puis Helix)."""
+    """Ce que donnerait la résolution automatique (`$VISUAL`, `$EDITOR`, puis `nano` ou Helix)."""
     resolved = editor.resolve(None, visual, env_editor, in_path_fn)
     return " ".join(resolved) if resolved else None
 
@@ -288,6 +289,12 @@ class SetupState:
         if 0 <= index < len(self.editor_choices):
             self.editor_idx = index
         return self.selected_editor()
+
+    def selected_editor_hint(self) -> str | None:
+        """Court guide de commandes pour l'éditeur actuellement sélectionné (`None` si inconnu)."""
+        choice = self.selected_editor()
+        cmd = self.auto_editor if choice.kind == "auto" else choice.command
+        return editor.command_hint(cmd)
 
     def helix_install_needed(self) -> bool:
         choice = self.selected_editor()

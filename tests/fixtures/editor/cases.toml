@@ -34,6 +34,16 @@ env_editor = "vim"
 expected = ["vim"]
 
 [[resolve]]
+name = "nano prioritaire sur hx dans le PATH"
+in_path = ["nano", "hx"]
+expected = ["nano"]
+
+[[resolve]]
+name = "nano trouvé dans le PATH"
+in_path = ["nano"]
+expected = ["nano"]
+
+[[resolve]]
 name = "hx trouvé dans le PATH"
 in_path = ["hx"]
 expected = ["hx"]
@@ -547,3 +557,49 @@ theme = "sidetty"
 [editor]
 popup-border = "all"
 """
+
+# Réglages confort pour nano : `-l -m -i` ajoutés seulement quand nano est lancé sans options
+# et que l'utilisateur n'a pas sa propre configuration nano.
+
+[[nano_defaults]]
+name = "nano seul, sans configuration à soi"
+argv = ["nano"]
+expected = ["nano", "-l", "-m", "-i"]
+
+[[nano_defaults]]
+name = "chemin complet de nano, sans configuration à soi"
+argv = ["/usr/bin/nano"]
+expected = ["/usr/bin/nano", "-l", "-m", "-i"]
+
+[[nano_defaults]]
+name = "configuration nano de l'utilisateur : rien d'ajouté"
+argv = ["nano"]
+user_config = true
+expected = ["nano"]
+
+[[nano_defaults]]
+name = "options déjà présentes : rien d'ajouté"
+argv = ["nano", "-c"]
+expected = ["nano", "-c"]
+
+[[nano_defaults]]
+name = "autre éditeur : inchangé"
+argv = ["hx"]
+expected = ["hx"]
+
+[[nano_user_configs]]
+name = "par défaut"
+home = "/home/alice"
+expected = ["/home/alice/.nanorc", "/home/alice/.config/nano/nanorc"]
+
+[[nano_user_configs]]
+name = "XDG_CONFIG_HOME"
+config_home = "/cfg/alice"
+home = "/home/alice"
+expected = ["/home/alice/.nanorc", "/cfg/alice/nano/nanorc"]
+
+[[nano_user_configs]]
+name = "XDG_CONFIG_HOME relatif ignoré"
+config_home = "cfg"
+home = "/home/alice"
+expected = ["/home/alice/.nanorc", "/home/alice/.config/nano/nanorc"]

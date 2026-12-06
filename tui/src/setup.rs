@@ -180,6 +180,7 @@ pub enum SetupAction {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EditorChoiceKind {
     Auto,
+    Nano,
     Helix,
     Other(&'static str),
     /// Valeur actuelle de `editor` qui ne correspond à aucun autre choix (options, modèle,
@@ -196,8 +197,8 @@ pub struct EditorChoice {
     pub installed: bool,
 }
 
-/// Construit la liste des choix d'éditeur : Automatique, Helix (toujours proposé), puis les
-/// éditeurs installés parmi `nvim`, `vim`, `micro`, `kak`, `emacs`, `nano`.
+/// Construit la liste des choix d'éditeur : Automatique, nano (si installé, recommandé),
+/// Helix (toujours proposé), puis les éditeurs installés parmi `nvim`, `vim`, `micro`, `kak`, `emacs`.
 pub fn collect_editor_choices(in_path: &dyn Fn(&str) -> bool) -> Vec<EditorChoice> {
     let mut choices = Vec::new();
     choices.push(EditorChoice {
@@ -205,6 +206,13 @@ pub fn collect_editor_choices(in_path: &dyn Fn(&str) -> bool) -> Vec<EditorChoic
         command: None,
         installed: false,
     });
+    if in_path("nano") {
+        choices.push(EditorChoice {
+            kind: EditorChoiceKind::Nano,
+            command: Some("nano".into()),
+            installed: true,
+        });
+    }
     let (helix_cmd, helix_installed) = if in_path("hx") {
         ("hx", true)
     } else if in_path("helix") {
@@ -217,13 +225,12 @@ pub fn collect_editor_choices(in_path: &dyn Fn(&str) -> bool) -> Vec<EditorChoic
         command: Some(helix_cmd.into()),
         installed: helix_installed,
     });
-    const OTHERS: [(&str, &str); 6] = [
+    const OTHERS: [(&str, &str); 5] = [
         ("nvim", "Neovim"),
         ("vim", "Vim"),
         ("micro", "micro"),
         ("kak", "Kakoune"),
         ("emacs", "Emacs"),
-        ("nano", "nano"),
     ];
     for (bin, label) in OTHERS {
         if in_path(bin) {
@@ -237,15 +244,9 @@ pub fn collect_editor_choices(in_path: &dyn Fn(&str) -> bool) -> Vec<EditorChoic
     choices
 }
 
-/// Ce que donnerait aujourd'hui la résolution automatique (`$VISUAL`, `$EDITOR`, puis Helix).
-pub fn detect_auto_editor(visual: Option<&str>, env_editor: Option<&str>, in_path: &dyn Fn(&str) -> bool) -> Option<String> {
-    editor::resolve(None, visual, env_editor, in_path).map(|argv| argv.join(" "))
-}
-
+/// Ce que donnerait aujourd'hui la résolution automatique (`$VISUAL`, `$EDITOR`, puis `nano` ou Helix).
 pub fn detect_auto_editor_from_env() -> Option<String> {
-    let visual = std::env::var("VISUAL").ok();
-    let env_editor = std::env::var("EDITOR").ok();
-    detect_auto_editor(visual.as_deref(), env_editor.as_deref(), &editor::in_path)
+    editor::resolve_from_env(None).map(|argv| argv.join(" "))
 }
 
 fn initial_editor_index(choices: &[EditorChoice], current_editor: Option<&[String]>) -> usize {
@@ -411,6 +412,15 @@ impl SetupState {
 
     pub fn selected_editor(&self) -> Option<&EditorChoice> {
         self.editor_choices.get(self.editor_idx)
+    }
+
+    pub fn selected_editor_hint(&self) -> Option<&'static str> {
+        let choice = self.selected_editor()?;
+        let cmd = match choice.kind {
+            EditorChoiceKind::Auto => self.auto_editor.as_deref(),
+            _ => choice.command.as_deref(),
+        }?;
+        editor::command_hint(cmd)
     }
 
     pub fn helix_install_needed(&self) -> bool {
@@ -689,18 +699,39 @@ mod tests {
         assert_eq!(empty[1].command.as_deref(), Some("hx"));
         assert!(!empty[1].installed);
 
-        // Nom Arch (`helix`) + quelques éditeurs installés, ordre conservé.
+        // Nom Arch (`helix`) + nano + quelques éditeurs installés : nano prioritaire avant Helix.
         let arch = collect_editor_choices(&|p| matches!(p, "helix" | "nano" | "nvim" | "micro"));
         let cmds: Vec<Option<&str>> = arch.iter().map(|c| c.command.as_deref()).collect();
-        assert_eq!(cmds, vec![None, Some("helix"), Some("nvim"), Some("micro"), Some("nano")]);
+        assert_eq!(cmds, vec![None, Some("nano"), Some("helix"), Some("nvim"), Some("micro")]);
+        assert_eq!(arch[1].kind, EditorChoiceKind::Nano);
         assert!(arch[1].installed);
+        assert_eq!(arch[2].kind, EditorChoiceKind::Helix);
         assert!(arch[2].installed);
 
-        // `hx` prioritaire sur `helix` si les deux existent.
+        // `hx` prioritaire sur `helix` si les deux existent (sans nano).
         let both = collect_editor_choices(&|p| matches!(p, "hx" | "helix" | "vim" | "kak" | "emacs"));
         let cmds: Vec<Option<&str>> = both.iter().map(|c| c.command.as_deref()).collect();
         assert_eq!(cmds, vec![None, Some("hx"), Some("vim"), Some("kak"), Some("emacs")]);
         assert!(both[1].installed);
+
+        // Guide de commandes adapté à l'éditeur sélectionné (y compris Automatique).
+        let mut s = SetupState::new(
+            false,
+            Some("fr"),
+            Lang::Fr,
+            Lang::Fr,
+            None,
+            true,
+            themes::all(),
+            vec![],
+            None,
+            arch,
+            Some("nano".into()),
+            Some("arch".into()),
+        );
+        assert!(s.selected_editor_hint().is_some_and(|h| h.contains("Ctrl+S")));
+        s.editor_idx = 2; // Helix
+        assert!(s.selected_editor_hint().is_some_and(|h| h.contains(":wq")));
     }
 
     #[test]

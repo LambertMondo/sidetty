@@ -1776,7 +1776,7 @@ impl App {
     fn open_in_editor_from(&mut self, target: editor::Target, preview: Option<u16>) {
         let Some(index) = self.active else { return };
         let Some(argv) = editor::resolve_from_env(self.settings.editor.as_deref()) else {
-            // Aucun éditeur : on installe Helix, l'éditeur par défaut, puis on ouvre le fichier.
+            // Aucun éditeur trouvé : on installe Helix, puis on ouvre le fichier.
             self.pending_editor_target = Some((target, preview));
             self.open_helix_install(true);
             return;
@@ -1830,7 +1830,8 @@ impl App {
                 }
             }
         }
-        let line = editor::shell_line(&editor::build_argv(&editor::apply_helix_theme(argv), &target));
+        let configured = editor::apply_nano_defaults(editor::apply_helix_theme(argv));
+        let line = editor::shell_line(&editor::build_argv(&configured, &target));
         if let Some(width) = preview {
             if self.spawn_editor_in_preview(&line, width) {
                 return;

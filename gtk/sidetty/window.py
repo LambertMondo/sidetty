@@ -913,7 +913,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             return
         argv = editor_mod.resolve_from_env(self.settings.get("editor"))
         if not argv:
-            # Aucun éditeur : on propose d'installer Helix, l'éditeur par défaut.
+            # Aucun éditeur trouvé : on propose d'installer Helix.
             self._pending_editor_target = (target, preview)
             self.open_helix_install(missing=True)
             return
@@ -949,12 +949,18 @@ class SidettyWindow(Adw.ApplicationWindow):
                             )
                         self.preview_panel.close_preview()
                     return
-        line = editor_mod.shell_line(editor_mod.build_argv(editor_mod.apply_helix_theme(argv), target))
+        hint = editor_mod.command_hint(argv[0])
+        configured = editor_mod.apply_nano_defaults(editor_mod.apply_helix_theme(argv))
+        line = editor_mod.shell_line(editor_mod.build_argv(configured, target))
         if preview is not None and self._spawn_editor_in_preview(project, view, line, preview):
+            if hint is not None:
+                self.toast(hint, timeout=6)
             return
         term = view.spawn_program(self.settings.get("editor_placement", "split"), line)
         if term is not None:
             project.editor_terminal = term
+            if hint is not None:
+                self.toast(hint, timeout=6)
 
     def _spawn_editor_in_preview(self, project, view, line, width):
         """Lance l'éditeur à la place de la colonne d'aperçu : l'aperçu se ferme et un terminal de
