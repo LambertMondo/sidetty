@@ -898,6 +898,42 @@ class AgentCliTest(unittest.TestCase):
             self.assertEqual(res_i.returncode, 0)
             self.assertEqual(res_i.stdout.strip(), agents.INSTRUCTIONS_TEXT)
 
+            # Commande introuvable : aucun dossier orphelin laissé dans SIDETTY_AGENTS_DIR.
+            d_missing = base / "missing-cmd"
+            res_missing = self._run_py_cli(d_missing, ["agent", "--name", "absent", "--", "commande-introuvable-xyz-999"])
+            self.assertEqual(res_missing.returncode, 127)
+            self.assertEqual(list(d_missing.iterdir()), [])
+
+            # Lien symbolique cassé hors du dossier d'agent : rejeté au balayage.
+            d_sym = base / "broken-log-symlink"
+            sub = d_sym / "20260417T100000Z-abc123"
+            sub.mkdir(parents=True)
+            (sub / "output.log").symlink_to(base / "outside-future.log")
+            (sub / "agent.json").write_text(
+                json.dumps(
+                    {
+                        "protocol": 1,
+                        "id": "20260417T100000Z-abc123",
+                        "name": "escape",
+                        "project": str(base),
+                        "started_at": "2026-04-17T10:00:00Z",
+                        "state": "succeeded",
+                        "log": "output.log",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(agents.scan_generic_agents(d_sym, [str(base)], 1_776_420_000), [])
+
+            # Marqueur de fin isolé plus haut dans le fichier : le vrai bloc est quand même remplacé.
+            instr = base / "STRAY.md"
+            instr.write_text(
+                f"{agents.INSTRUCTIONS_END}\n# Docs\n{agents.INSTRUCTIONS_START}\nancien\n{agents.INSTRUCTIONS_END}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(agents.upsert_instructions(instr), "replaced")
+            self.assertEqual(instr.read_text(encoding="utf-8").count(agents.INSTRUCTIONS_START), 1)
+
             # Parité des clés de agent.json entre Python et Rust (si le binaire debug est présent).
             if TUI_BIN.is_file():
                 d_rs = base / "rust"

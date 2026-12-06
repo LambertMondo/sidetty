@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from . import agents, i18n
 
 MAX_CMD_ARGS = 20
 MAX_CMD_CHARS = 2000
+MAX_PENDING_LOG_BYTES = 65_536
 PR_SET_PDEATHSIG = 1
 
 _LIBC = None
@@ -180,6 +182,14 @@ def _tee_stream(pipe, caller_stream, log_file, lock: threading.Lock | None) -> N
                         except OSError:
                             pass
                     del pending[: nl + 1]
+                elif len(pending) >= MAX_PENDING_LOG_BYTES:
+                    with lock:
+                        try:
+                            log_file.write(pending)
+                            log_file.flush()
+                        except OSError:
+                            pass
+                    pending.clear()
     finally:
         if pending and log_file is not None and lock is not None:
             with lock:
@@ -353,6 +363,8 @@ def _cmd_run(args: list[str]) -> int:
             signal.signal(sig, prev)
         if log_file is not None:
             log_file.close()
+        if record_path is not None:
+            shutil.rmtree(record_path.parent, ignore_errors=True)
         sys.stderr.write(i18n.tr("agent : impossible de lancer « {cmd} » : {err}", cmd=command[0], err=exc) + "\n")
         return 127 if isinstance(exc, FileNotFoundError) else 126
 

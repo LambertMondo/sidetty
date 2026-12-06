@@ -18,6 +18,7 @@ use crate::util;
 
 const MAX_CMD_ARGS: usize = 20;
 const MAX_CMD_CHARS: usize = 2000;
+const MAX_PENDING_LOG_BYTES: usize = 65_536;
 
 static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 static CAUGHT_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -225,6 +226,12 @@ fn tee_stream<R: Read, W: Write>(mut reader: R, mut caller: W, log: Option<Arc<M
                             let _ = f.flush();
                         }
                         pending.drain(..=last_nl);
+                    } else if pending.len() >= MAX_PENDING_LOG_BYTES {
+                        if let Ok(mut f) = log_file.lock() {
+                            let _ = f.write_all(&pending);
+                            let _ = f.flush();
+                        }
+                        pending.clear();
                     }
                 }
             }
@@ -399,6 +406,12 @@ fn cmd_run(args: &[String]) -> i32 {
         Ok(c) => c,
         Err(e) => {
             restore_signal_handlers();
+            drop(log_arc);
+            if let Some(ref json_path) = record_path {
+                if let Some(dir) = json_path.parent() {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
             eprintln!("{}", i18n::trf("agent : impossible de lancer « {cmd} » : {err}", &[("cmd", &command[0]), ("err", &e.to_string())]));
             return if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 };
         }
