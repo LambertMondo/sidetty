@@ -293,10 +293,6 @@ pub struct Project {
     pub viewer: Option<ViewerState>,
     /// Dernier terminal où sidetty a lancé l'éditeur (réutilisé s'il y tourne encore).
     pub editor_pane: Option<PaneId>,
-    /// Vrai si ce terminal lance `nano -F` (multibuffer garanti pour `Ctrl+R`).
-    editor_nano_multibuffer: bool,
-    /// Dernier fichier canonique ouvert dans `editor_pane` (évite de rouvrir le même fichier dans nano).
-    editor_file: Option<PathBuf>,
     /// Terminal de l'éditeur ouvert à la place de l'aperçu, et l'aperçu qu'il remplace (il
     /// revient quand on quitte l'éditeur).
     pub preview_editor: Option<PaneId>,
@@ -358,8 +354,6 @@ impl Project {
             md_inflight: false,
             viewer: None,
             editor_pane: None,
-            editor_nano_multibuffer: false,
-            editor_file: None,
             preview_editor: None,
             viewer_stash: None,
             viewer_prev_tab: None,
@@ -997,6 +991,8 @@ pub struct App {
     persist: bool,
     pub quit: bool,
     pub dirty: bool,
+    /// Le terminal extérieur rapporte les touches en protocole kitty (voir `keys::encode`).
+    pub enhanced_keys: bool,
     last_others_poll: Instant,
     last_git_watch: Instant,
     /// Dernière empreinte (git_dir, mtime de git_dir, mtime de refs/heads) du projet actif.
@@ -1078,6 +1074,7 @@ impl App {
             persist: true,
             quit: false,
             dirty: true,
+            enhanced_keys: false,
             last_others_poll: now,
             last_git_watch: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
             git_watch_state: None,
@@ -1831,74 +1828,10 @@ impl App {
             self.toast(i18n::trf("Fichier introuvable dans le projet : {path}", &[("path", &target.file)]));
             return;
         }
-        let target_path = Path::new(&target.file);
-        let target_is_dir = target_path.is_dir();
-        let target_canon = (!target_is_dir).then(|| std::fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf()));
         if self.settings.editor_reuse {
             if let Some(id) = self.projects[index].editor_pane {
-                let names = editor::process_names(&argv);
-                let running = self.panes.get(&id).and_then(|p| p.foreground_process());
-                if running.is_some_and(|fg| names.contains(&fg.as_str())) {
-                    if let Some(cmd) = editor::reuse_command(&argv, &target) {
-                        if self.reveal_pane(id) {
-                            if let Some(pane) = self.panes.get(&id) {
-                                if pane.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES) {
-                                    pane.write(&b"\x1b[27u"[..]);
-                                } else {
-                                    pane.write(&b"\x1b"[..]);
-                                }
-                            }
-                            // Échap et `:` envoyés d'un bloc seraient lus comme Alt+: par l'éditeur.
-                            let tx = self.tx.clone();
-                            thread::spawn(move || {
-                                thread::sleep(EDITOR_ESC_DELAY);
-                                let _ = tx.send(AppEvent::PaneWrite(id, format!("{cmd}\r").into_bytes()));
-                            });
-                            self.projects[index].editor_file = target_canon;
-                            if preview.is_some() && self.projects[index].preview_editor == Some(id) {
-                                if let Some(viewer) = self.projects[index].viewer.take() {
-                                    self.projects[index].viewer_stash = Some(viewer);
-                                }
-                                if self.focus == Focus::Viewer {
-                                    self.focus = Focus::Main;
-                                }
-                                self.dirty = true;
-                            }
-                            return;
-                        }
-                    } else if self.projects[index].editor_nano_multibuffer && !target_is_dir {
-                        let same_file = target_canon.is_some() && self.projects[index].editor_file == target_canon;
-                        if let Some(steps) = editor::nano_reuse_steps(&argv, &target, same_file) {
-                            if self.reveal_pane(id) {
-                                if !steps.is_empty() {
-                                    if let Some(pane) = self.panes.get(&id) {
-                                        pane.write(steps[0].clone());
-                                    }
-                                    if steps.len() > 1 {
-                                        let tx = self.tx.clone();
-                                        let rest: Vec<Vec<u8>> = steps.into_iter().skip(1).collect();
-                                        thread::spawn(move || {
-                                            for (i, payload) in rest.into_iter().enumerate() {
-                                                thread::sleep(if i == 0 { EDITOR_ESC_DELAY } else { Duration::from_millis(80) });
-                                                let _ = tx.send(AppEvent::PaneWrite(id, payload));
-                                            }
-                                        });
-                                    }
-                                }
-                                self.projects[index].editor_file = target_canon;
-                                if preview.is_some() && self.projects[index].preview_editor == Some(id) {
-                                    if let Some(viewer) = self.projects[index].viewer.take() {
-                                        self.projects[index].viewer_stash = Some(viewer);
-                                    }
-                                    if self.focus == Focus::Viewer {
-                                        self.focus = Focus::Main;
-                                    }
-                                    self.dirty = true;
-                                }
-                                return;
-                            }
-                        }
-                    }
+                if self.reuse_editor(index, id, &argv, &target, preview) {
+                    return;
                 }
             }
         }
@@ -1906,22 +1839,71 @@ impl App {
             editor::apply_nano_defaults(editor::apply_helix_theme(argv)),
             self.settings.editor_reuse,
         );
-        let nano_multi = editor::has_nano_multibuffer(&configured);
         let line = editor::shell_line(&editor::build_argv(&configured, &target));
         if let Some(width) = preview {
             if self.spawn_editor_in_preview(&line, width) {
-                self.projects[index].editor_nano_multibuffer = nano_multi;
-                self.projects[index].editor_file = target_canon;
                 return;
             }
         }
         if let Some(id) = self.spawn_program(self.settings.editor_placement, None, &line) {
             if let Some(project) = self.project_mut() {
                 project.editor_pane = Some(id);
-                project.editor_nano_multibuffer = nano_multi;
-                project.editor_file = target_canon;
             }
         }
+    }
+
+    /// Ouvre `target` dans l'éditeur qui tourne déjà dans le terminal `id` (Helix, Vim, ou
+    /// `nano -F`). Renvoie false si ce n'est pas possible : il faut alors lancer un nouvel éditeur.
+    fn reuse_editor(&mut self, index: usize, id: PaneId, argv: &[String], target: &editor::Target, preview: Option<u16>) -> bool {
+        let Some(pane) = self.panes.get(&id) else { return false };
+        if !pane.foreground_process().is_some_and(|fg| editor::process_names(argv).contains(&fg.as_str())) {
+            return false;
+        }
+        let steps = if let Some(cmd) = editor::reuse_command(argv, target) {
+            // Échap et `:` envoyés d'un bloc seraient lus comme Alt+: par l'éditeur.
+            let esc = if pane.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES) { b"\x1b[27u".to_vec() } else { b"\x1b".to_vec() };
+            vec![esc, format!("{cmd}\r").into_bytes()]
+        } else {
+            // nano : seulement s'il tourne vraiment avec -F (sinon Ctrl+R insérerait le fichier
+            // dans le texte en cours), et sans rouvrir le fichier que sa barre de titre affiche.
+            if Path::new(&target.file).is_dir() || !pane.foreground_argv().is_some_and(|a| editor::has_nano_multibuffer(&a)) {
+                return false;
+            }
+            let same_file = editor::nano_title_shows(&pane.screen_top_text(), &target.file);
+            match editor::nano_reuse_steps(argv, target, same_file) {
+                Some(steps) => steps,
+                None => return false,
+            }
+        };
+        if !self.reveal_pane(id) {
+            return false;
+        }
+        let mut steps = steps.into_iter();
+        if let (Some(first), Some(pane)) = (steps.next(), self.panes.get(&id)) {
+            pane.write(first);
+        }
+        let rest: Vec<Vec<u8>> = steps.collect();
+        if !rest.is_empty() {
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                for (i, payload) in rest.into_iter().enumerate() {
+                    thread::sleep(if i == 0 { EDITOR_ESC_DELAY } else { Duration::from_millis(80) });
+                    let _ = tx.send(AppEvent::PaneWrite(id, payload));
+                }
+            });
+        }
+        if preview.is_some() && self.projects[index].preview_editor == Some(id) {
+            // L'éditeur réutilisé remplace déjà l'aperçu : celui affiché se range (il reviendra
+            // à la fermeture de l'éditeur).
+            if let Some(viewer) = self.projects[index].viewer.take() {
+                self.projects[index].viewer_stash = Some(viewer);
+            }
+            if self.focus == Focus::Viewer {
+                self.focus = Focus::Main;
+            }
+            self.dirty = true;
+        }
+        true
     }
 
     /// Lance l'éditeur à la place de la colonne d'aperçu : l'aperçu se ferme et un terminal de
@@ -2046,8 +2028,6 @@ impl App {
         }
         if project.editor_pane == Some(id) {
             project.editor_pane = None;
-            project.editor_nano_multibuffer = false;
-            project.editor_file = None;
         }
         let mut restored_tab = None;
         if project.preview_editor == Some(id) {
@@ -2158,8 +2138,6 @@ impl App {
                 if let Some(project) = self.project_mut() {
                     if project.editor_pane.is_some_and(|ed| ids.contains(&ed)) {
                         project.editor_pane = None;
-                        project.editor_nano_multibuffer = false;
-                        project.editor_file = None;
                     }
                     let mut restored_tab = None;
                     if project.preview_editor.is_some_and(|ed| ids.contains(&ed)) {
@@ -4844,7 +4822,7 @@ impl App {
                     }
                     if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT && !mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
                         pane.send_input(keys::shift_enter_bytes(pane.foreground_process().is_some()).to_vec());
-                    } else if let Some(bytes) = keys::encode(key, mode) {
+                    } else if let Some(bytes) = keys::encode(key, mode, self.enhanced_keys) {
                         pane.send_input(bytes);
                     }
                 }
@@ -7618,6 +7596,7 @@ pub(crate) mod tests {
             persist: false,
             quit: false,
             dirty: false,
+            enhanced_keys: false,
             last_others_poll: now,
             last_git_watch: now,
             git_watch_state: None,
@@ -7842,6 +7821,7 @@ pub(crate) mod tests {
             persist: false,
             quit: false,
             dirty: false,
+            enhanced_keys: false,
             last_others_poll: now,
             last_git_watch: now,
             git_watch_state: None,

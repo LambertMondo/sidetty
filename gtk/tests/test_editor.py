@@ -148,6 +148,9 @@ class EditorFixturesTest(unittest.TestCase):
                 got = editor.nano_reuse_steps(case["editor"], _target(case), same_file=case["same_file"])
                 expected = [s.encode("utf-8") for s in case["steps"]] if "steps" in case else None
                 self.assertEqual(got, expected)
+        for case in _load_cases("nano_title"):
+            with self.subTest(case=case["name"]):
+                self.assertEqual(editor.nano_title_shows(case["title"], case["file"]), case["expected"])
         self.assertEqual(editor.process_names(["nano"]), ("nano",))
 
     def test_command_hint(self):

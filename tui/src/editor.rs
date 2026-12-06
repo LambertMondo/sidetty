@@ -500,6 +500,35 @@ pub fn process_names(editor: &[String]) -> &'static [&'static str] {
     }
 }
 
+/// Vrai si la barre de titre de nano (`title`, première ligne de son écran) affiche `file`, le
+/// chemin tel que sidetty l'a passé à nano : le tampon courant est alors ce fichier. nano y tronque
+/// à gauche (`...`) un chemin trop long ; il faut alors en voir au moins le dernier dossier.
+pub fn nano_title_shows(title: &str, file: &str) -> bool {
+    if file.is_empty() {
+        return false;
+    }
+    let row = title.trim_end();
+    let bounded = |start: usize, end: usize| {
+        (start == 0 || row[..start].ends_with(' ')) && (end == row.len() || row[end..].starts_with(' '))
+    };
+    if row.char_indices().any(|(i, _)| row[i..].starts_with(file) && bounded(i, i + file.len())) {
+        return true;
+    }
+    let file_chars: Vec<char> = file.chars().collect();
+    let base = file.rsplit('/').next().unwrap_or(file).chars().count();
+    for mark in ["...", "…"] {
+        if let Some(rest) = row.strip_prefix(mark) {
+            let rest: Vec<char> = rest.chars().collect();
+            for k in (base + 1..=rest.len().min(file_chars.len())).rev() {
+                if (k == rest.len() || rest[k] == ' ') && file_chars.ends_with(&rest[..k]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Séquences d'octets à envoyer à un `nano -F` déjà ouvert pour ouvrir `target` (ou aller à sa
 /// ligne si c'est déjà le fichier courant). `None` si l'éditeur n'est pas `nano` ou si le chemin
 /// contient un caractère de contrôle.
@@ -835,6 +864,11 @@ mod tests {
             let got = nano_reuse_steps(&strings(&case["editor"]), &target(&case), case["same_file"].as_bool().unwrap());
             let expected = case.get("steps").map(|v| strings(v).into_iter().map(String::into_bytes).collect::<Vec<_>>());
             assert_eq!(got, expected, "cas {name}");
+        }
+        for case in cases("nano_title") {
+            let name = case["name"].as_str().unwrap();
+            let got = nano_title_shows(case["title"].as_str().unwrap(), case["file"].as_str().unwrap());
+            assert_eq!(got, case["expected"].as_bool().unwrap(), "cas {name}");
         }
         assert_eq!(process_names(&["nano".to_string()]), &["nano"]);
     }

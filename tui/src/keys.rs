@@ -51,12 +51,19 @@ fn kitty_u(codepoint: u32, mods: KeyModifiers) -> Vec<u8> {
     if m > 1 { format!("\x1b[{codepoint};{m}u").into_bytes() } else { format!("\x1b[{codepoint}u").into_bytes() }
 }
 
-pub fn encode(key: KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
+/// Octets envoyés au programme du terminal pour `key`. `outer_enhanced` : le terminal qui
+/// affiche sidetty-tui rapporte les touches avec le protocole kitty (sinon crossterm lit les
+/// octets 0x1c à 0x1f, envoyés par Ctrl+\, Ctrl+], Ctrl+^ et Ctrl+_ ou Ctrl+/, comme Ctrl+4 à 7).
+pub fn encode(key: KeyEvent, mode: TermMode, outer_enhanced: bool) -> Option<Vec<u8>> {
     let mods = key.modifiers;
     let alt = mods.contains(KeyModifiers::ALT);
     let ctrl = mods.contains(KeyModifiers::CONTROL);
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let kitty = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
+    // Ctrl+4 à 7 lus ainsi viennent de l'octet de contrôle d'une autre touche, qu'on ne sait pas
+    // nommer à coup sûr (Ctrl+/ et Ctrl+_ donnent le même) : on renvoie cet octet tel quel, comme
+    // le programme le recevrait directement du terminal, plutôt que Ctrl+4 à 7 en CSI u.
+    let legacy_c0 = |c: char| ctrl && !outer_enhanced && matches!(c, '4'..='7');
     let with_alt = |mut bytes: Vec<u8>| {
         if alt {
             bytes.insert(0, 0x1b);
@@ -65,7 +72,7 @@ pub fn encode(key: KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
     };
     let bytes = match key.code {
         KeyCode::Char(c) => {
-            if kitty && (ctrl || alt) {
+            if kitty && (ctrl || alt) && !legacy_c0(c) {
                 let base = if mods.contains(KeyModifiers::SHIFT) && c.is_ascii_uppercase() {
                     c.to_ascii_lowercase()
                 } else {
@@ -188,6 +195,25 @@ mod tests {
 
     fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, mods)
+    }
+
+    /// `super::encode` avec un terminal extérieur qui rapporte les touches en protocole kitty.
+    fn encode(key: KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
+        super::encode(key, mode, true)
+    }
+
+    #[test]
+    fn kitty_pane_keeps_legacy_c0_from_non_kitty_outer_terminal() {
+        let kitty = TermMode::DISAMBIGUATE_ESC_CODES;
+        let ctrl = KeyModifiers::CONTROL;
+        // Terminal extérieur sans protocole kitty : 0x1c à 0x1f lus comme Ctrl+4 à 7.
+        for (c, byte) in [('4', 0x1c), ('5', 0x1d), ('6', 0x1e), ('7', 0x1f)] {
+            assert_eq!(super::encode(key(KeyCode::Char(c), ctrl), kitty, false), Some(vec![byte]));
+            assert_eq!(super::encode(key(KeyCode::Char(c), ctrl | KeyModifiers::ALT), kitty, false), Some(vec![0x1b, byte]));
+        }
+        assert_eq!(super::encode(key(KeyCode::Char('c'), ctrl), kitty, false), Some(b"\x1b[99;5u".to_vec()));
+        // Terminal extérieur en protocole kitty : Ctrl+4 est bien Ctrl+4.
+        assert_eq!(super::encode(key(KeyCode::Char('4'), ctrl), kitty, true), Some(b"\x1b[52;5u".to_vec()));
     }
 
     #[test]

@@ -727,3 +727,78 @@ name = "autre éditeur : None"
 editor = ["hx"]
 file = "/p/a.rs"
 same_file = false
+
+# Barre de titre de nano (première ligne de l'écran) : le tampon courant est-il `file` ?
+# nano y affiche le chemin tel qu'on le lui a passé, tronqué à gauche par « ... » s'il est long.
+
+[[nano_title]]
+name = "chemin complet au centre"
+title = "  GNU nano 8.7.1                /p/src/app.rs                          "
+file = "/p/src/app.rs"
+expected = true
+
+[[nano_title]]
+name = "autre fichier courant"
+title = "  GNU nano 8.7.1                /p/src/lib.rs                          "
+file = "/p/src/app.rs"
+expected = false
+
+[[nano_title]]
+name = "même nom dans un autre dossier"
+title = "  GNU nano 8.7.1                /q/src/app.rs                          "
+file = "/p/src/app.rs"
+expected = false
+
+[[nano_title]]
+name = "le chemin n'est qu'un préfixe du fichier affiché"
+title = "  GNU nano 8.7.1              /p/src/app.rs.bak                        "
+file = "/p/src/app.rs"
+expected = false
+
+[[nano_title]]
+name = "fichier modifié, chemin avec espace"
+title = "  GNU nano 8.7.1          /p/mes notes/a b.md          Modifié"
+file = "/p/mes notes/a b.md"
+expected = true
+
+[[nano_title]]
+name = "plusieurs tampons"
+title = "  [2/3]                    /p/a.rs                     "
+file = "/p/a.rs"
+expected = true
+
+[[nano_title]]
+name = "chemin tronqué à gauche"
+title = "...ng/path/très long/file.rs"
+file = "/very/long/path/très long/file.rs"
+expected = true
+
+[[nano_title]]
+name = "chemin tronqué et modifié"
+title = "...ng/path/très long/file.rs Modified"
+file = "/very/long/path/très long/file.rs"
+expected = true
+
+[[nano_title]]
+name = "chemin tronqué, autre dossier"
+title = "...ng/path/autre/file.rs"
+file = "/very/long/path/très long/file.rs"
+expected = false
+
+[[nano_title]]
+name = "chemin tronqué avec points de suspension Unicode"
+title = "…ng/path/file.rs"
+file = "/very/long/path/file.rs"
+expected = true
+
+[[nano_title]]
+name = "seul le nom reste visible : incertain"
+title = "...file.rs"
+file = "/very/long/path/file.rs"
+expected = false
+
+[[nano_title]]
+name = "pas de barre de titre (minibar)"
+title = "fn main() {"
+file = "/p/src/main.rs"
+expected = false

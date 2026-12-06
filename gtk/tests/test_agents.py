@@ -12,7 +12,7 @@ import tempfile
 import time
 import unittest
 
-from sidetty import agents, i18n
+from sidetty import agent_cli, agents, i18n
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_ROOT = REPO_ROOT / "tests" / "fixtures" / "agents"
@@ -987,6 +987,43 @@ class AgentCliTest(unittest.TestCase):
             rec = json.loads((next(agents_dir.iterdir()) / "agent.json").read_text(encoding="utf-8"))
             self.assertEqual(rec["state"], "cancelled")
             self.assertEqual(rec["exit_code"], 143)
+
+
+class SharedLogTests(unittest.TestCase):
+    """Journal commun à stdout et stderr du lanceur : jamais de ligne coupée par l'autre flux."""
+
+    def _log(self):
+        import io
+
+        out = io.BytesIO()
+        return agent_cli._SharedLog(out), out
+
+    def test_whole_lines_only(self):
+        log, out = self._log()
+        log.feed("stdout", b"ab")
+        log.feed("stderr", b"warn\n")
+        log.feed("stdout", b"c\nd")
+        self.assertEqual(out.getvalue(), b"warn\nabc\n")
+        log.feed("stdout", end=True)
+        self.assertEqual(out.getvalue(), b"warn\nabc\nd\n")
+
+    def test_long_line_keeps_other_stream_waiting(self):
+        log, out = self._log()
+        big = b"x" * agent_cli.MAX_PENDING_LOG_BYTES
+        log.feed("stdout", big)
+        self.assertEqual(out.getvalue(), big)
+        log.feed("stderr", b"warn\n")
+        self.assertEqual(out.getvalue(), big)
+        log.feed("stdout", b"fin}\n")
+        self.assertEqual(out.getvalue(), big + b"fin}\nwarn\n")
+
+    def test_end_closes_open_line_before_other_stream(self):
+        log, out = self._log()
+        big = b"x" * agent_cli.MAX_PENDING_LOG_BYTES
+        log.feed("stdout", big)
+        log.feed("stderr", b"warn\n", end=True)
+        log.feed("stdout", end=True)
+        self.assertEqual(out.getvalue(), big + b"\nwarn\n")
 
 
 if __name__ == "__main__":

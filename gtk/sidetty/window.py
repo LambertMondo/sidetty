@@ -70,8 +70,6 @@ class Project:
         self.viewer_path = None
         self.viewer_scroll = 0.0
         self.editor_terminal = None
-        self.editor_nano_multibuffer = False
-        self.editor_file = None
         # Éditeur ouvert à la place de l'aperçu, et l'aperçu qu'il remplace (chemin, défilement) :
         # il revient quand on quitte l'éditeur.
         self.preview_editor = None
@@ -948,76 +946,73 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.toast(tr("Fichier introuvable dans le projet : {path}", path=target.file))
             return
         reuse_on = bool(self.settings.get("editor_reuse", True))
-        target_is_dir = os.path.isdir(target.file)
-        target_canon = None if target_is_dir else os.path.realpath(target.file)
         if reuse_on:
             term = project.editor_terminal
-            if term is not None and not term.has_exited:
-                fg = term.foreground_process()
-                if fg in editor_mod.process_names(argv):
-                    cmd = editor_mod.reuse_command(argv, target)
-                    if cmd is not None and view.reveal_terminal(term):
-                        term.feed_child(b"\x1b")
-
-                        def send_cmd(t=term, payload=f"{cmd}\r".encode("utf-8")):
-                            if not t.has_exited:
-                                t.feed_child(payload)
-                            return False
-
-                        GLib.timeout_add(EDITOR_ESC_DELAY_MS, send_cmd)
-                        project.editor_file = target_canon
-                        if preview is not None and project.preview_editor is term:
-                            if project.viewer_path is not None:
-                                project.viewer_stash = (
-                                    project.viewer_path,
-                                    self.preview_panel.scroller.get_vadjustment().get_value(),
-                                )
-                            self.preview_panel.close_preview()
-                        return
-                    if cmd is None and project.editor_nano_multibuffer and not target_is_dir:
-                        same_file = target_canon is not None and project.editor_file == target_canon
-                        steps = editor_mod.nano_reuse_steps(argv, target, same_file=same_file)
-                        if steps is not None and view.reveal_terminal(term):
-                            if steps:
-                                term.feed_child(steps[0])
-                                delay = EDITOR_ESC_DELAY_MS
-                                for step in steps[1:]:
-                                    def send_step(t=term, payload=step):
-                                        if not t.has_exited:
-                                            t.feed_child(payload)
-                                        return False
-
-                                    GLib.timeout_add(delay, send_step)
-                                    delay += 80
-                            project.editor_file = target_canon
-                            if preview is not None and project.preview_editor is term:
-                                if project.viewer_path is not None:
-                                    project.viewer_stash = (
-                                        project.viewer_path,
-                                        self.preview_panel.scroller.get_vadjustment().get_value(),
-                                    )
-                                self.preview_panel.close_preview()
-                            return
+            if term is not None and not term.has_exited and self._reuse_editor(project, view, term, argv, target, preview):
+                return
         hint = editor_mod.command_hint(argv[0])
         configured = editor_mod.with_nano_multibuffer(
             editor_mod.apply_nano_defaults(editor_mod.apply_helix_theme(argv)),
             reuse_on,
         )
-        nano_multi = editor_mod.has_nano_multibuffer(configured)
         line = editor_mod.shell_line(editor_mod.build_argv(configured, target))
         if preview is not None and self._spawn_editor_in_preview(project, view, line, preview):
-            project.editor_nano_multibuffer = nano_multi
-            project.editor_file = target_canon
             if hint is not None:
                 self.toast(hint, timeout=6)
             return
         term = view.spawn_program(self.settings.get("editor_placement", "split"), line)
         if term is not None:
             project.editor_terminal = term
-            project.editor_nano_multibuffer = nano_multi
-            project.editor_file = target_canon
             if hint is not None:
                 self.toast(hint, timeout=6)
+
+    def _reuse_editor(self, project, view, term, argv, target, preview):
+        """Ouvre `target` dans l'éditeur qui tourne déjà dans `term` (Helix, Vim, ou `nano -F`).
+        Renvoie False si ce n'est pas possible : il faut alors lancer un nouvel éditeur."""
+        fg = term.foreground_process()
+        if fg not in editor_mod.process_names(argv):
+            return False
+        cmd = editor_mod.reuse_command(argv, target)
+        if cmd is not None:
+            if not view.reveal_terminal(term):
+                return False
+            term.feed_child(b"\x1b")
+
+            def send_cmd(t=term, payload=f"{cmd}\r".encode("utf-8")):
+                if not t.has_exited:
+                    t.feed_child(payload)
+                return False
+
+            GLib.timeout_add(EDITOR_ESC_DELAY_MS, send_cmd)
+        else:
+            # nano : seulement s'il tourne vraiment avec -F (sinon Ctrl+R insérerait le fichier
+            # dans le texte en cours), et sans rouvrir le fichier que sa barre de titre affiche.
+            if os.path.isdir(target.file) or not editor_mod.has_nano_multibuffer(term.foreground_argv() or []):
+                return False
+            same_file = editor_mod.nano_title_shows(term.screen_top_text(), target.file)
+            steps = editor_mod.nano_reuse_steps(argv, target, same_file=same_file)
+            if steps is None or not view.reveal_terminal(term):
+                return False
+            if steps:
+                term.feed_child(steps[0])
+            for i, step in enumerate(steps[1:]):
+
+                def send_step(t=term, payload=step):
+                    if not t.has_exited:
+                        t.feed_child(payload)
+                    return False
+
+                GLib.timeout_add(EDITOR_ESC_DELAY_MS + 80 * i, send_step)
+        if preview is not None and project.preview_editor is term:
+            # L'éditeur réutilisé remplace déjà l'aperçu : celui affiché se range (il reviendra
+            # à la fermeture de l'éditeur).
+            if project.viewer_path is not None:
+                project.viewer_stash = (
+                    project.viewer_path,
+                    self.preview_panel.scroller.get_vadjustment().get_value(),
+                )
+            self.preview_panel.close_preview()
+        return True
 
     def _spawn_editor_in_preview(self, project, view, line, width):
         """Lance l'éditeur à la place de la colonne d'aperçu : l'aperçu se ferme et un terminal de

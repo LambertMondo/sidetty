@@ -539,6 +539,29 @@ def nano_reuse_steps(editor: Sequence[str], target: Target, same_file: bool = Fa
     return steps
 
 
+def nano_title_shows(title: str, file: str) -> bool:
+    """Vrai si la barre de titre de nano (`title`, première ligne de son écran) affiche `file`, le
+    chemin tel que sidetty l'a passé à nano : le tampon courant est alors ce fichier. nano y tronque
+    à gauche (`...`) un chemin trop long ; il faut alors en voir au moins le dernier dossier."""
+    if not file:
+        return False
+    row = title.rstrip()
+    start = row.find(file)
+    while start != -1:
+        end = start + len(file)
+        if (start == 0 or row[start - 1] == " ") and (end == len(row) or row[end] == " "):
+            return True
+        start = row.find(file, start + 1)
+    base = len(file.rsplit("/", 1)[-1])
+    for mark in ("...", "…"):
+        if row.startswith(mark):
+            rest = row[len(mark):]
+            for k in range(min(len(rest), len(file)), base, -1):
+                if (k == len(rest) or rest[k] == " ") and file.endswith(rest[:k]):
+                    return True
+    return False
+
+
 def reuse_command(editor: Sequence[str], target: Target) -> str | None:
     """Commande à taper (après Échap, sans Entrée) dans un éditeur déjà ouvert ; None si impossible."""
     file = target.file

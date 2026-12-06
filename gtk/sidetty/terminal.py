@@ -199,6 +199,30 @@ class Terminal(Vte.Terminal):
             comm = None
         return resolve_foreground_process(pgrp, self.child_pid, comm, self._shell_comms)
 
+    def foreground_argv(self):
+        """Arguments du programme au premier plan (`/proc/<pgrp>/cmdline`), ou None."""
+        pty = self.get_pty()
+        if pty is None or self.child_pid <= 0 or self.has_exited:
+            return None
+        try:
+            pgrp = os.tcgetpgrp(pty.get_fd())
+            if pgrp <= 0:
+                return None
+            with open(f"/proc/{pgrp}/cmdline", "rb") as handle:
+                raw = handle.read()
+        except OSError:
+            return None
+        return [os.fsdecode(arg) for arg in raw.split(b"\0")[:-1]] or None
+
+    def screen_top_text(self):
+        """Texte de la première ligne de l'écran (barre de titre d'un éditeur plein écran)."""
+        get_text = getattr(self, "get_text_format", None)
+        if get_text is None:
+            return ""
+        res = get_text(Vte.Format.TEXT)
+        text = res[0] if isinstance(res, tuple) else res
+        return (text or "").split("\n", 1)[0]
+
     def current_dir(self):
         try:
             uri = self.ref_termprop_uri(Vte.TERMPROP_CURRENT_DIRECTORY_URI)

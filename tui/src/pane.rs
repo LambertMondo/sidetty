@@ -341,6 +341,37 @@ impl Pane {
         resolve_foreground_process(pgrp, self.child_pid, comm.as_deref(), &self.shell_comms)
     }
 
+    /// Arguments du programme au premier plan (`/proc/<pgrp>/cmdline`), ou None.
+    pub fn foreground_argv(&self) -> Option<Vec<String>> {
+        if self.exited {
+            return None;
+        }
+        let pgrp = unsafe { libc::tcgetpgrp(self.master_fd) };
+        if pgrp <= 0 {
+            return None;
+        }
+        let raw = std::fs::read(format!("/proc/{pgrp}/cmdline")).ok()?;
+        let argv: Vec<String> = raw.split(|&b| b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        let argv = argv[..argv.len().saturating_sub(1)].to_vec();
+        (!argv.is_empty()).then_some(argv)
+    }
+
+    /// Texte de la première ligne de l'écran (barre de titre d'un éditeur plein écran).
+    pub fn screen_top_text(&self) -> String {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let row = &grid[Line(0)];
+        let mut text = String::new();
+        for col in 0..grid.columns() {
+            let cell = &row[Column(col)];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            text.push(cell.c);
+        }
+        text
+    }
+
     pub fn current_dir(&self) -> PathBuf {
         std::fs::read_link(format!("/proc/{}/cwd", self.child_pid)).unwrap_or_else(|_| self.start_dir.clone())
     }

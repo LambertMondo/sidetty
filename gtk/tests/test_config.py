@@ -185,7 +185,10 @@ class EditorConfigTest(unittest.TestCase):
 
         settings2, _stderr2 = self._load("scrollback = true\npoll_interval = -2\n")
         self.assertEqual(settings2["scrollback"], 10000)
-        self.assertEqual(settings2["poll_interval"], 3)
+        self.assertEqual(settings2["poll_interval"], 1)
+
+        settings3, _stderr3 = self._load("poll_interval = 5000000000\n")
+        self.assertEqual(settings3["poll_interval"], config.MAX_POLL_INTERVAL)
 
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state.json"

@@ -290,9 +290,12 @@ agent instructions
    l'enfant reçoit `SIGTERM` si le lanceur meurt (`PR_SET_PDEATHSIG`).
 3. Écrit la fiche (`state = running`, `pid` et `pid_start` de l'enfant).
 4. **Recopie** : la sortie standard de l'enfant vers la sienne **et** vers le journal ; l'erreur
-   standard vers la sienne **et** vers le journal (écritures du journal par lignes, sous verrou, pour
-   ne pas mélanger deux lignes). L'appelant (par ex. l'outil Bash d'une IA) voit donc la sortie
-   comme d'habitude.
+   standard vers la sienne **et** vers le journal. Le journal ne reçoit que des lignes entières :
+   tant qu'un des deux flux est au milieu d'une ligne, les lignes de l'autre attendent qu'elle se
+   termine, si bien qu'une ligne de la sortie et une ligne d'erreur ne se mélangent jamais. Une ligne
+   de plus de 64 Kio est écrite en plusieurs morceaux, et l'autre flux attend quand même sa fin. Une
+   dernière ligne sans retour à la ligne en reçoit un à la fermeture du flux. L'appelant (par ex.
+   l'outil Bash d'une IA) voit donc la sortie comme d'habitude.
 5. Relaie `SIGINT`, `SIGTERM` et `SIGHUP` à l'enfant.
 6. À la fin : `state` = `succeeded` (code 0), `failed` (code ≠ 0) ou `cancelled` (tué par
    `SIGINT`/`SIGTERM`/`SIGHUP`) ; `ended_at`, `exit_code` ; puis **sort avec le même code** que

@@ -287,8 +287,11 @@ agent instructions
    if the launcher dies (`PR_SET_PDEATHSIG`).
 3. Writes `agent.json` (`state = running`, child `pid` and `pid_start`).
 4. **Tees output**: forwards child stdout to its own stdout **and** to `output.log`; forwards
-   child stderr to its own stderr **and** to `output.log` (line-buffered under a lock so lines do
-   not interleave). The caller (e.g. an AI tool's Bash tool) receives output as usual.
+   child stderr to its own stderr **and** to `output.log`. The log only receives whole lines: while
+   one stream is in the middle of a line, the other stream's lines wait for it to end, so a stdout
+   line and a stderr line never get mixed. A line longer than 64 KiB is written in pieces, and the
+   other stream still waits until it ends. A last line without a newline gets one when the stream
+   closes. The caller (e.g. an AI tool's Bash tool) receives output as usual.
 5. Relays `SIGINT`, `SIGTERM` and `SIGHUP` to the child.
 6. On exit: `state` = `succeeded` (exit 0), `failed` (non-zero) or `cancelled` (killed by
    `SIGINT`/`SIGTERM`/`SIGHUP`); records `ended_at` and `exit_code`; then **exits with the same

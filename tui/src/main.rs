@@ -118,6 +118,7 @@ fn main() -> std::io::Result<()> {
     }
 
     let mut app = App::new(tx, dirs, settings, config_warning);
+    app.enhanced_keys = enhanced_keys;
     let mut applied_cursor = SetCursorStyle::DefaultUserShape;
     let mut last_draw: Option<Instant> = None;
     let result = loop {

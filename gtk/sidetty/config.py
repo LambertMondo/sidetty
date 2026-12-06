@@ -49,6 +49,8 @@ def _migrate_old_config():
 
 _migrate_old_config()
 
+MAX_POLL_INTERVAL = 3600  # secondes entre deux sondages git, au plus
+
 DEFAULT_SETTINGS = {
     # Police du terminal ; vide = police à chasse fixe du système.
     "font": "",
@@ -146,9 +148,13 @@ def load_settings(config_dir=None):
     raw_scrollback = settings.get("scrollback")
     if isinstance(raw_scrollback, bool) or not isinstance(raw_scrollback, int) or raw_scrollback < 1:
         settings["scrollback"] = DEFAULT_SETTINGS["scrollback"]
+    # Même règle que la TUI : 0 (ou un type invalide) = valeur par défaut, sinon borné entre 1 s
+    # et `MAX_POLL_INTERVAL` (au-delà, `GLib.timeout_add_seconds` déborderait au démarrage).
     raw_poll = settings.get("poll_interval")
-    if isinstance(raw_poll, bool) or not isinstance(raw_poll, int) or raw_poll < 1:
+    if isinstance(raw_poll, bool) or not isinstance(raw_poll, int) or raw_poll == 0:
         settings["poll_interval"] = DEFAULT_SETTINGS["poll_interval"]
+    else:
+        settings["poll_interval"] = min(max(raw_poll, 1), MAX_POLL_INTERVAL)
     if not isinstance(settings.get("agents"), bool):
         settings["agents"] = DEFAULT_SETTINGS["agents"]
     raw_retention = settings.get("agents_retention_days")

@@ -14,6 +14,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const DEFAULT_SCROLLBACK: usize = 10_000;
 const DEFAULT_POLL_SECS: u64 = 3;
+const MAX_POLL_SECS: u64 = 3600;
 const DEFAULT_AGENTS_RETENTION_DAYS: u64 = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,10 +202,10 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
         }
     }
 
-    // Même règle que GTK : `max(1, int(… or 3))`.
+    // Même règle que GTK : 0 = valeur par défaut, sinon borné entre 1 s et `MAX_POLL_SECS`.
     if let Some(n) = table.get("poll_interval").and_then(|v| v.as_integer()) {
         if n != 0 {
-            settings.poll_interval = Duration::from_secs(n.max(1) as u64);
+            settings.poll_interval = Duration::from_secs(n.clamp(1, MAX_POLL_SECS as i64) as u64);
         }
     }
 
@@ -907,6 +908,8 @@ mod tests {
         assert_eq!(s.shell, None);
         // 0 = valeur par défaut, comme côté GTK.
         assert_eq!(s.poll_interval, Duration::from_secs(3));
+        assert_eq!(parse("poll_interval = -2").unwrap().0.poll_interval, Duration::from_secs(1));
+        assert_eq!(parse("poll_interval = 5000000000").unwrap().0.poll_interval, Duration::from_secs(MAX_POLL_SECS));
         assert_eq!(s.commit_message_command, Some(vec!["llm".into(), "-m".into(), "haiku".into()]));
 
         // Types incorrects : gardent le défaut sans invalider les autres clés.
