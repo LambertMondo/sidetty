@@ -1244,6 +1244,7 @@ class TerminalTab(Gtk.Box):
         sibling = parent.get_end_child() if parent.get_start_child() is pane else parent.get_start_child()
         root = self.get_root()
         focus = root.get_focus() if root is not None else None
+        pane_had_focus = focus is not None and (focus is pane or focus.is_ancestor(pane))
         active_pane = self._pane_of(self.active) if (not was_active and self.active is not None) else None
         active_had_focus = (
             focus is not None
@@ -1251,23 +1252,28 @@ class TerminalTab(Gtk.Box):
             and (focus is active_pane or focus.is_ancestor(active_pane))
         )
         # Sortir le focus du panneau avant de le démonter (sinon GTK avertit).
-        if root is not None and focus is not None and (focus is pane or focus.is_ancestor(pane)):
+        if root is not None and pane_had_focus:
             root.set_focus(None)
         parent.set_start_child(None)
         parent.set_end_child(None)
         self._replace(parent, sibling)
-        # Si le panneau fermé était actif (ou si l'actif a disparu), le focus passe au voisin.
+        # Si le panneau fermé était actif (ou si l'actif a disparu), le voisin devient actif ;
+        # on ne lui donne le focus que si le panneau fermé l'avait (ou si rien n'avait le focus),
+        # pour ne pas voler la saisie ailleurs (message de commit, barre latérale, aperçu).
+        should_focus = False
         if was_active or self.active is None or not self._is_attached(self.active):
             neighbour = sibling
             while isinstance(neighbour, Gtk.Paned):
                 neighbour = neighbour.get_start_child()
             self.active = neighbour.terminal if isinstance(neighbour, Pane) else None
-            if self.active is not None:
+            should_focus = self.active is not None and (pane_had_focus or focus is None)
+            if should_focus:
                 self.active.grab_focus()
         elif active_had_focus and self.active is not None:
+            should_focus = True
             self.active.grab_focus()
         if self.active is not None:
-            self.queue_rebalance(focus=self.active if (was_active or active_had_focus) else None)
+            self.queue_rebalance(focus=self.active if should_focus else None)
             self.emit("title-updated")
             self.emit("layout-changed")
 

@@ -1,6 +1,7 @@
 """Réglages (config.toml, écrit à la main) et état (state.json, géré par l'app)."""
 
 import json
+import math
 import os
 import shlex
 import sys
@@ -255,6 +256,40 @@ def load_settings(config_dir=None):
     if not settings.get("font"):
         settings["font"] = system_monospace_font()
     return settings
+
+
+def safe_float(value, default, *, min_value=None, max_value=None):
+    """Convertit une valeur JSON en flottant fini borné ; renvoie `default` sinon."""
+    if isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(num):
+        return default
+    if min_value is not None and num < min_value:
+        num = min_value
+    if max_value is not None and num > max_value:
+        num = max_value
+    return num
+
+
+def safe_int(value, default, *, min_value=None, max_value=None):
+    """Convertit une valeur JSON en entier borné (sans OverflowError sur inf/1e999) ; renvoie `default` sinon."""
+    if isinstance(value, bool):
+        return default
+    try:
+        if isinstance(value, float) and not math.isfinite(value):
+            return default
+        num = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if min_value is not None and num < min_value:
+        num = min_value
+    if max_value is not None and num > max_value:
+        num = max_value
+    return num
 
 
 class State:

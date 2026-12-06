@@ -223,8 +223,6 @@ class GraphView(Gtk.Box):
                 return
             self.loading = False
             if error is not None:
-                if project.graph_key == key:
-                    project.graph_key = None
                 self.window.show_error(tr("Graphe git"), str(error))
                 return
             rows, lanes, count = result

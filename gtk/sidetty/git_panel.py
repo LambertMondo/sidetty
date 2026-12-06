@@ -8,6 +8,7 @@ import subprocess
 
 from gi.repository import Adw, Gdk, Gio, Gtk, Pango
 
+from .config import safe_int
 from .files_panel import FilesTreeView, MarkdownListView
 from .gitrepo import GitError
 from .graph_view import GraphView
@@ -400,11 +401,7 @@ class GitPanel(Gtk.Box):
         self._git_collapsed = False
         self._graph_collapsed = False
         self._layout_mode = None
-        raw_split = self.window.state.get("graph_split", 230)
-        try:
-            self._graph_split = max(60, int(raw_split))
-        except (TypeError, ValueError):
-            self._graph_split = 230
+        self._graph_split = safe_int(self.window.state.get("graph_split", 230), 230, min_value=60, max_value=16384)
 
         self._install_actions()
 
@@ -447,6 +444,7 @@ class GitPanel(Gtk.Box):
 
     def _refresh_all(self):
         self.window.git_ctl.request(self.project, 0)
+        self.graph.reload(force=True)
         self.refresh_active_tab()
 
     def _build_placeholder(self):

@@ -48,8 +48,12 @@ cp "$HERE/sidetty/data/icons/hicolor/scalable/apps/$APP_ID.svg" "$ICON_DIR/$APP_
 import sys
 src, dst, bin_path = sys.argv[1], sys.argv[2], sys.argv[3]
 val = bin_path.replace("%", "%%")
-if any(c in val for c in " \t\n\"'\''\\><~|&;$*?#()`"):
-    val = "\"" + val.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$").replace("`", "\\`") + "\""
+reserved = " \t\n\"'\''\\><~|&;$*?#()`="
+if any(c in val for c in reserved):
+    # 1) Quoting d'\''argument Exec="..." (Desktop Entry Spec), 2) échappement de chaîne .desktop (\ -> \\).
+    val = val.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "\\$").replace("`", "\\`")
+    val = "\"" + val + "\""
+    val = val.replace("\\", "\\\\")
 with open(src, encoding="utf-8") as f:
     text = f.read().replace("@BIN@", val)
 with open(dst, "w", encoding="utf-8") as f:

@@ -50,6 +50,7 @@ class ForegroundProcessLogicTest(unittest.TestCase):
         shells = tl.shell_comm_names("/bin/bash")
         self.assertIsNone(tl.resolve_foreground_process(100, 100, "bash\n", shells))
         self.assertEqual(tl.resolve_foreground_process(100, 100, "hx\n", shells), "hx")
+        self.assertEqual(tl.resolve_foreground_process(100, 100, "python3\n", shells), "python3")
         self.assertEqual(tl.resolve_foreground_process(200, 100, "bash\n", shells), "bash")
         self.assertEqual(tl.resolve_foreground_process(200, 100, None, shells), "?")
         self.assertIsNone(tl.resolve_foreground_process(0, 100, "hx", shells))

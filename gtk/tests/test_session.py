@@ -134,6 +134,32 @@ class SessionLogicTest(unittest.TestCase):
             st = config.State(Path(tmp))
             self.assertIsNone(st.get("sessions"))
 
+    def test_state_numeric_helpers_and_session_handle_inf_and_overflow(self):
+        for bad in (float("inf"), float("-inf"), float("nan"), 10**400, True, "bad", None):
+            self.assertEqual(config.safe_float(bad, 1.0, min_value=0.5, max_value=3.0), 1.0)
+        for bad in (float("inf"), float("-inf"), float("nan"), True, "1e999", None):
+            self.assertEqual(config.safe_int(bad, 340, min_value=250, max_value=16384), 340)
+        self.assertEqual(config.safe_int(10**400, 340, min_value=250, max_value=16384), 16384)
+        self.assertEqual(config.safe_int(100, 340, min_value=250, max_value=16384), 250)
+
+        for bad_ratio in (float("inf"), float("-inf"), float("nan"), 10**400, True, "0.5"):
+            raw = {
+                "tabs": [
+                    {
+                        "root": {
+                            "kind": "split",
+                            "orientation": "horizontal",
+                            "ratio": bad_ratio,
+                            "start": {"kind": "pane", "cwd": "/tmp"},
+                            "end": {"kind": "pane", "cwd": "/tmp"},
+                        }
+                    }
+                ]
+            }
+            norm = session.normalize_session(raw)
+            self.assertIsNotNone(norm)
+            self.assertEqual(norm["tabs"][0]["root"]["ratio"], 0.5)
+
     def test_initial_command_and_resolve_cwd(self):
         self.assertEqual(session.initial_command_for_program("claude"), "claude --continue")
         self.assertIsNone(session.initial_command_for_program("vim"))

@@ -15,8 +15,8 @@ _KNOWN_SHELLS = frozenset((
 
 
 def shell_comm_names(shell: str | None) -> frozenset[str]:
-    """Noms `/proc/<pid>/comm` qui correspondent au shell lancé (ou au processus parent
-    juste avant `execve`), pour distinguer le shell au repos d'un programme lancé par `exec`."""
+    """Noms `/proc/<pid>/comm` qui correspondent au shell lancé, pour distinguer le shell au repos
+    d'un programme lancé par `exec` (ex. `exec hx`, `exec python3`)."""
     names = set(_KNOWN_SHELLS)
     if shell:
         base = os.path.basename(shell)
@@ -28,13 +28,6 @@ def shell_comm_names(shell: str | None) -> frozenset[str]:
                 names.add(real_base[:15])
         except OSError:
             pass
-    try:
-        with open("/proc/self/comm", encoding="utf-8") as handle:
-            own = handle.read().strip()
-            if own:
-                names.add(own)
-    except OSError:
-        pass
     return frozenset(names)
 
 
