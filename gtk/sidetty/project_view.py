@@ -136,13 +136,17 @@ class ProjectView(Gtk.Box):
         return tab.active
 
     def spawn_in_preview(self, line, width):
-        """Lance `line` (avec `exec`) dans un terminal ajouté à droite de l'onglet courant, large de
-        `width` pixels : l'éditeur prend la place de l'aperçu. Ce terminal n'est pas gardé dans la
-        session. None si l'onglet courant n'est pas un onglet de terminaux."""
+        """Lance `line` (avec `exec`) dans un terminal à la place de l'aperçu : en colonne à droite
+        de l'onglet de terminaux courant (large de `width` pixels), ou dans un onglet temporaire si
+        l'onglet actif n'est pas un onglet de terminaux. Ce terminal n'est pas gardé dans la session."""
         tab = self.current_tab()
-        if tab is None or self.current_terminal() is None:
+        if tab is not None and self.current_terminal() is not None:
+            term = tab.attach_right(self.project_dir(), f"exec {line}\r", width)
+        else:
+            new_tab = self.new_tab(self.project_dir(), save=False, initial_input=f"exec {line}\r")
+            term = new_tab.active
+        if term is None:
             return None
-        term = tab.attach_right(self.project_dir(), f"exec {line}\r", width)
         term.transient = True
         return term
 

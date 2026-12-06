@@ -37,6 +37,7 @@ class HelixDownload:
         self.dialog: Adw.AlertDialog | None = None
         self.bar: Gtk.ProgressBar | None = None
         self.step: Gtk.Label | None = None
+        self._done = False
         self.cancel = threading.Event()
         found = editor_mod.helix_asset(platform.machine())
         self.total = found[2] if found else 0
@@ -51,7 +52,7 @@ class HelixDownload:
         cancel = self.cancel
 
         def report(*step):
-            GLib.idle_add(self._on_progress, step)
+            GLib.idle_add(self._on_progress, cancel, step)
 
         def work():
             try:
@@ -63,18 +64,22 @@ class HelixDownload:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_progress(self, step) -> bool:
+    def _on_progress(self, cancel: threading.Event, step) -> bool:
+        if self._done or cancel is not self.cancel:
+            return False
         self.progress = step
         self._refresh()
         return False
 
     def _on_finished(self, cancel: threading.Event, error: str | None) -> bool:
-        if cancel is not self.cancel:
-            return False  # fin d'un essai déjà remplacé
+        if self._done or cancel is not self.cancel:
+            return False  # fin d'un essai déjà remplacé ou annulé
         if error is None:
+            self._done = True
             self._close_dialog()
             self.on_done(True)
         elif cancel.is_set():
+            self._done = True
             self.window.toast(tr("Téléchargement de Helix annulé."))
             self.on_done(False)
         elif self.dialog is not None:
@@ -82,6 +87,7 @@ class HelixDownload:
             self.error = error
             self._show_error()
         else:
+            self._done = True
             self.window.toast(error)
             self.on_done(False)
         return False
@@ -90,7 +96,7 @@ class HelixDownload:
 
     def present(self) -> None:
         """Montre la fenêtre de progression (de nouveau, si elle a été masquée)."""
-        if self.dialog is not None:
+        if self._done or self.dialog is not None:
             return
         size = str(editor_mod.HELIX_DOWNLOAD_MB)
         if self.missing:
@@ -160,9 +166,15 @@ class HelixDownload:
         self.bar = self.step = None
         if response == "cancel":
             self.cancel.set()
+            if not self._done:
+                self._done = True
+                self.window.toast(tr("Téléchargement de Helix annulé."))
+                self.on_done(False)
         elif response == "retry":
             self.progress = ("download", 0, self.total)
             self._start()
             GLib.idle_add(lambda: (self.present(), False)[1])
         elif response == "close":
-            self.on_done(False)
+            if not self._done:
+                self._done = True
+                self.on_done(False)

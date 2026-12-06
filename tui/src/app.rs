@@ -81,9 +81,9 @@ pub enum AppEvent {
     /// Ouvre une cible dans l'éditeur, une fois calculée hors du fil de l'interface.
     OpenEditor { project: PathBuf, target: editor::Target },
     /// Étape du téléchargement de Helix par sidetty (fenêtre de progression).
-    HelixProgress(editor::HelixProgress),
+    HelixProgress(u64, editor::HelixProgress),
     /// Fin du téléchargement de Helix par sidetty : chemin de `hx`, ou message d'erreur.
-    HelixDownloaded(Result<PathBuf, String>),
+    HelixDownloaded(u64, Result<PathBuf, String>),
 }
 
 pub enum FilesMsg {
@@ -293,6 +293,7 @@ pub struct Project {
     /// revient quand on quitte l'éditeur).
     pub preview_editor: Option<PaneId>,
     viewer_stash: Option<ViewerState>,
+    viewer_prev_tab: Option<usize>,
     /// État git de chaque fichier et dossiers modifiés, en chemins relatifs au projet (pour l'arborescence).
     pub file_status: HashMap<String, (char, Group)>,
     pub dirty_dirs: HashSet<String>,
@@ -349,6 +350,7 @@ impl Project {
             editor_pane: None,
             preview_editor: None,
             viewer_stash: None,
+            viewer_prev_tab: None,
             file_status: HashMap::new(),
             dirty_dirs: HashSet::new(),
             project_files: None,
@@ -674,6 +676,7 @@ pub enum Modal {
 
 /// Téléchargement de Helix lancé par sidetty : étape, erreur éventuelle, demande d'arrêt.
 pub struct HelixDownload {
+    pub id: u64,
     pub progress: editor::HelixProgress,
     pub error: Option<String>,
     pub cancel: Arc<AtomicBool>,
@@ -1687,8 +1690,11 @@ impl App {
             }
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        static NEXT_DL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dl_id = NEXT_DL_ID.fetch_add(1, Ordering::Relaxed);
         let total = editor::helix_asset(std::env::consts::ARCH).map(|a| a.2).unwrap_or(0);
         self.helix_dl = Some(HelixDownload {
+            id: dl_id,
             progress: editor::HelixProgress::Download { done: 0, total },
             error: None,
             cancel: cancel.clone(),
@@ -1701,10 +1707,10 @@ impl App {
         std::thread::spawn(move || {
             let progress_tx = tx.clone();
             let report = move |p: editor::HelixProgress| {
-                let _ = progress_tx.send(AppEvent::HelixProgress(p));
+                let _ = progress_tx.send(AppEvent::HelixProgress(dl_id, p));
             };
             let result = editor::download_helix(std::env::consts::ARCH, &report, &cancel);
-            let _ = tx.send(AppEvent::HelixDownloaded(result));
+            let _ = tx.send(AppEvent::HelixDownloaded(dl_id, result));
         });
     }
 
@@ -1713,10 +1719,12 @@ impl App {
         match button {
             HelixButton::Hide => self.modal = Modal::None,
             HelixButton::Cancel => {
-                if let Some(dl) = &self.helix_dl {
+                if let Some(dl) = self.helix_dl.take() {
                     dl.cancel.store(true, Ordering::Relaxed);
                 }
+                self.pending_editor_target = None;
                 self.modal = Modal::None;
+                self.toast(i18n::tr("Téléchargement de Helix annulé."));
             }
             HelixButton::Retry => {
                 let missing = self.helix_dl.as_ref().is_some_and(|d| d.missing);
@@ -1756,9 +1764,11 @@ impl App {
     }
 
     /// Ouvre `target` dans l'éditeur : dans celui déjà lancé par sidetty s'il y tourne encore,
-    /// sinon dans un shell neuf (division ou onglet, selon `editor_placement`).
+    /// sinon à la place de l'aperçu s'il est ouvert, sinon dans un shell neuf (division ou onglet,
+    /// selon `editor_placement`).
     pub fn open_in_editor(&mut self, target: editor::Target) {
-        self.open_in_editor_from(target, None);
+        let preview = self.project().and_then(|p| p.viewer.as_ref()).map(|_| self.hit.viewer_area.map(|r| r.width + 1).unwrap_or(40));
+        self.open_in_editor_from(target, preview);
     }
 
     /// `open_in_editor`, avec `preview` = largeur de la colonne d'aperçu quand on ouvre le
@@ -1800,7 +1810,17 @@ impl App {
                         let _ = tx.send(AppEvent::PaneWrite(id, format!("{cmd}\r").into_bytes()));
                     });
                     if preview.is_some() {
-                        self.close_viewer();
+                        if self.projects[index].preview_editor == Some(id) {
+                            if let Some(viewer) = self.projects[index].viewer.take() {
+                                self.projects[index].viewer_stash = Some(viewer);
+                            }
+                            if self.focus == Focus::Viewer {
+                                self.focus = Focus::Main;
+                            }
+                            self.dirty = true;
+                        } else {
+                            self.close_viewer();
+                        }
                     }
                     return;
                 }
@@ -1820,25 +1840,34 @@ impl App {
     }
 
     /// Lance l'éditeur à la place de la colonne d'aperçu : l'aperçu se ferme et un terminal de
-    /// la même largeur s'ajoute à droite de l'onglet. `exec` remplace son shell par l'éditeur :
-    /// quand on le quitte, le terminal se ferme et l'aperçu revient (voir `close_pane`). Faux
-    /// si l'onglet actif n'est pas un onglet de terminaux.
+    /// la même largeur s'ajoute à droite de l'onglet (ou s'ouvre en onglet temporaire si l'onglet
+    /// actif n'est pas un onglet de terminaux). `exec` remplace son shell par l'éditeur : quand on
+    /// le quitte, le terminal se ferme et l'aperçu revient (voir `close_pane`).
     fn spawn_editor_in_preview(&mut self, line: &str, width: u16) -> bool {
         let Some(index) = self.active else { return false };
-        if self.active_pane().is_none() || self.projects[index].viewer.is_none() {
+        if self.projects[index].viewer.is_none() {
             return false;
         }
-        let main = self.hit.main_area;
-        let size = Size { cols: width.saturating_sub(1).max(10) as usize, lines: main.height.saturating_sub(1).max(3) as usize };
-        let project_path = self.projects[index].path.clone();
-        let Some(id) = self.spawn_pane(&project_path, &project_path, size) else { return false };
+        let (id, prev_tab) = if self.active_pane().is_some() {
+            let main = self.hit.main_area;
+            let size = Size { cols: width.saturating_sub(1).max(10) as usize, lines: main.height.saturating_sub(1).max(3) as usize };
+            let project_path = self.projects[index].path.clone();
+            let Some(id) = self.spawn_pane(&project_path, &project_path, size) else { return false };
+            let project = &mut self.projects[index];
+            if let Some(Tab::Term { root, active, zoomed, .. }) = project.tabs.get_mut(project.active_tab) {
+                root.attach_right(id, main.width.max(1), width.saturating_sub(1));
+                *active = id;
+                *zoomed = false;
+            }
+            (id, None)
+        } else {
+            let prev = (!self.projects[index].tabs.is_empty()).then_some(self.projects[index].active_tab);
+            let Some(id) = self.new_tab_named(None, None, false) else { return false };
+            (id, prev)
+        };
         let project = &mut self.projects[index];
-        if let Some(Tab::Term { root, active, zoomed, .. }) = project.tabs.get_mut(project.active_tab) {
-            root.attach_right(id, main.width.max(1), width.saturating_sub(1));
-            *active = id;
-            *zoomed = false;
-        }
         project.viewer_stash = project.viewer.take();
+        project.viewer_prev_tab = prev_tab;
         project.preview_editor = Some(id);
         project.editor_pane = Some(id);
         if let Some(pane) = self.panes.get(&id) {
@@ -1924,17 +1953,27 @@ impl App {
                 }
             }
         }
+        let mut restored_tab = None;
         if project.preview_editor == Some(id) {
             // L'éditeur ouvert à la place de l'aperçu s'est fermé : l'aperçu revient (il se
             // recharge tout seul si le fichier a changé).
             project.preview_editor = None;
             let stash = project.viewer_stash.take();
+            restored_tab = project.viewer_prev_tab.take();
             if project.viewer.is_none() {
                 project.viewer = stash;
             }
         }
         if let Some(t) = empty_tab {
             project.tabs.remove(t);
+            if let Some(mut prev) = restored_tab {
+                if t < prev {
+                    prev -= 1;
+                }
+                if prev < project.tabs.len() {
+                    project.active_tab = prev;
+                }
+            }
             if project.active_tab >= project.tabs.len() {
                 project.active_tab = project.tabs.len().saturating_sub(1);
             }
@@ -3944,13 +3983,16 @@ impl App {
                     self.open_in_editor(target);
                 }
             }
-            AppEvent::HelixProgress(progress) => {
-                if let Some(dl) = self.helix_dl.as_mut() {
+            AppEvent::HelixProgress(dl_id, progress) => {
+                if let Some(dl) = self.helix_dl.as_mut().filter(|d| d.id == dl_id) {
                     dl.progress = progress;
                     self.dirty = true;
                 }
             }
-            AppEvent::HelixDownloaded(result) => {
+            AppEvent::HelixDownloaded(dl_id, result) => {
+                if !self.helix_dl.as_ref().is_some_and(|d| d.id == dl_id) {
+                    return;
+                }
                 let cancelled = self.helix_dl.as_ref().is_some_and(|d| d.cancel.load(Ordering::Relaxed));
                 let shown = matches!(self.modal, Modal::HelixDownload);
                 match result {

@@ -9,19 +9,21 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import shlex
 import shutil
 import stat
 import tarfile
+import tempfile
 import threading
 import urllib.request
 
 from .i18n import tr
 
 _SAFE_SHELL_EXTRA = frozenset("_+:,./-")
-_REUSE_UNSAFE = frozenset("'\"\\%#|`")
+_REUSE_UNSAFE = frozenset("'\"\\%#|`*?[]${};")
 
 
 @dataclass(frozen=True)
@@ -77,7 +79,7 @@ def resolve(
     env_editor: str | None = None,
     in_path_fn: Callable[[str], bool] | None = None,
 ) -> list[str] | None:
-    """Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis Helix dans le `PATH`."""
+    """Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis `nano` ou Helix dans le `PATH`."""
     if config:
         return list(config)
     for var in (visual, env_editor):
@@ -189,11 +191,14 @@ def download_helix(
         raise OSError(tr("Pas de version officielle de Helix pour cette machine ({arch})", arch=arch))
     asset, sha256, total = found
     report = progress or (lambda *_args: None)
-    final_dir = managed_helix_dir(os.environ.get("XDG_DATA_HOME"), os.environ.get("HOME", ""))
+    data_home = os.environ.get("XDG_DATA_HOME")
+    home = os.environ.get("HOME")
+    if not (data_home and data_home.startswith("/")) and not home:
+        raise OSError("HOME")
+    final_dir = managed_helix_dir(data_home, home or "")
     root = os.path.dirname(final_dir)
-    tmp = os.path.join(root, f".download-{os.getpid()}")
-    shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp)
+    os.makedirs(root, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=f".download-{os.getpid()}-", dir=root)
 
     def check_cancel():
         if cancel is not None and cancel.is_set():
@@ -215,7 +220,7 @@ def download_helix(
                     report("download", min(done, total), total)
         except DownloadCancelled:
             raise
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise OSError(tr("Téléchargement de Helix impossible : vérifie ta connexion.")) from exc
         report("verify")
         digest = hashlib.sha256()
@@ -280,6 +285,8 @@ def with_helix_theme(argv: list[str], managed: str | None, user_config: bool) ->
     (`managed`, chemin de son `hx`) et que l'utilisateur n'a pas de configuration Helix à lui :
     Helix prend alors le thème « sidetty ». Sinon, la commande reste telle quelle."""
     if managed is None or user_config or not argv or argv[0] != managed:
+        return list(argv)
+    if any(arg in ("-c", "--config") or arg.startswith("--config=") for arg in argv[1:]):
         return list(argv)
     root = os.path.dirname(os.path.dirname(managed))
     return [argv[0], "-c", os.path.join(root, "config.toml"), *argv[1:]]
@@ -383,10 +390,12 @@ def process_names(editor: Sequence[str]) -> tuple[str, ...]:
 def reuse_command(editor: Sequence[str], target: Target) -> str | None:
     """Commande à taper (après Échap, sans Entrée) dans un éditeur déjà ouvert ; None si impossible."""
     file = target.file
-    if any(c.isspace() or c in _REUSE_UNSAFE for c in file):
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F or c in _REUSE_UNSAFE for c in file):
         return None
     name = _program_name(editor)
     if _is_helix(name):
+        if ":" in file:
+            return None
         if target.line is not None and target.col is not None:
             return f":open {file}:{target.line}:{target.col}"
         if target.line is not None:

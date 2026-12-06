@@ -248,6 +248,24 @@ editor = ["micro"]
 file = "/p/a.rs"
 names = []
 
+[[reuse]]
+name = "deux-points sous helix : pas de réutilisation"
+editor = ["hx"]
+file = "/p/foo:bar.rs"
+names = ["hx", "helix"]
+
+[[reuse]]
+name = "joker sous neovim : pas de réutilisation"
+editor = ["nvim"]
+file = "/p/a*.rs"
+names = ["nvim"]
+
+[[reuse]]
+name = "caractère de contrôle : pas de réutilisation"
+editor = ["nvim"]
+file = "/p/a\u0012b.rs"
+names = ["nvim"]
+
 # --- Raccourcis transmis au programme au premier plan ------------------------
 
 [[passthrough]]
@@ -495,6 +513,12 @@ expected = ["hx", "/p/a.rs"]
 name = "pas de Helix téléchargé"
 argv = ["nvim", "/p/a.rs"]
 expected = ["nvim", "/p/a.rs"]
+
+[[helix_theme]]
+name = "option -c déjà présente : rien d'ajouté"
+argv = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "-c", "/mon/helix.toml", "/p/a.rs"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+expected = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "-c", "/mon/helix.toml", "/p/a.rs"]
 
 [[helix_user_config]]
 name = "par défaut"

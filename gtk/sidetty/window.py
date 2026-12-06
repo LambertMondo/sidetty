@@ -73,6 +73,7 @@ class Project:
         # il revient quand on quitte l'éditeur.
         self.preview_editor = None
         self.viewer_stash = None
+        self.viewer_prev_page = None
         self.project_files = None
         self.project_files_inflight = False
         self._project_files_callbacks = []
@@ -896,8 +897,12 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.toast(tr("Appuie sur Entrée dans ce terminal pour installer Helix (ton mot de passe sera demandé)."))
 
     def open_in_editor(self, target):
-        """Ouvre `target` dans l'éditeur : réutilise celui déjà ouvert s'il tourne encore, sinon shell neuf."""
-        self._open_in_editor_from(target, None)
+        """Ouvre `target` dans l'éditeur : réutilise celui déjà ouvert s'il tourne encore, sinon
+        prend la place de l'aperçu s'il est ouvert, sinon ouvre un shell neuf."""
+        preview = None
+        if self.active is not None and self.preview_panel.get_visible() and self.active.viewer_path is not None:
+            preview = max(240, self.preview_panel.get_width())
+        self._open_in_editor_from(target, preview)
 
     def _open_in_editor_from(self, target, preview):
         """`open_in_editor`, avec `preview` = largeur de la colonne d'aperçu (en pixels) quand on
@@ -937,6 +942,11 @@ class SidettyWindow(Adw.ApplicationWindow):
 
                     GLib.timeout_add(EDITOR_ESC_DELAY_MS, send_cmd)
                     if preview is not None:
+                        if project.preview_editor is term and project.viewer_path is not None:
+                            project.viewer_stash = (
+                                project.viewer_path,
+                                self.preview_panel.scroller.get_vadjustment().get_value(),
+                            )
                         self.preview_panel.close_preview()
                     return
         line = editor_mod.shell_line(editor_mod.build_argv(editor_mod.apply_helix_theme(argv), target))
@@ -948,16 +958,22 @@ class SidettyWindow(Adw.ApplicationWindow):
 
     def _spawn_editor_in_preview(self, project, view, line, width):
         """Lance l'éditeur à la place de la colonne d'aperçu : l'aperçu se ferme et un terminal de
-        la même largeur s'ajoute à droite de l'onglet. `exec` remplace son shell par l'éditeur :
-        quand on le quitte, le terminal se ferme et l'aperçu revient. Faux si l'onglet actif
-        n'est pas un onglet de terminaux."""
+        la même largeur s'ajoute à droite de l'onglet (ou s'ouvre en onglet temporaire si l'onglet
+        actif n'est pas un terminal). `exec` remplace son shell par l'éditeur : quand on le quitte,
+        le terminal se ferme et l'aperçu revient."""
         if not self.preview_panel.get_visible() or project.viewer_path is None:
             return False
         stash = (project.viewer_path, self.preview_panel.scroller.get_vadjustment().get_value())
+        prev_page = (
+            None
+            if (view.current_tab() is not None and view.current_terminal() is not None)
+            else view.tab_view.get_selected_page()
+        )
         term = view.spawn_in_preview(line, width)
         if term is None:
             return False
         project.viewer_stash = stash
+        project.viewer_prev_page = prev_page
         project.preview_editor = term
         project.editor_terminal = term
         term.connect("exited", lambda t: GLib.idle_add(self._on_preview_editor_exited, project, t))
@@ -971,6 +987,13 @@ class SidettyWindow(Adw.ApplicationWindow):
             return False
         project.preview_editor = None
         stash, project.viewer_stash = project.viewer_stash, None
+        prev_page, project.viewer_prev_page = project.viewer_prev_page, None
+        if prev_page is not None and project.view is not None:
+            tv = project.view.tab_view
+            for i in range(tv.get_n_pages()):
+                if tv.get_nth_page(i) is prev_page:
+                    tv.set_selected_page(prev_page)
+                    break
         if stash is not None and project.viewer_path is None:
             project.viewer_path, project.viewer_scroll = stash
             if self.active is project:

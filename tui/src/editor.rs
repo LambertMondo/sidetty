@@ -7,7 +7,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static DL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::i18n;
 
@@ -32,8 +34,8 @@ fn is_template(editor: &[String]) -> bool {
     editor.iter().any(|a| a.contains("{file}"))
 }
 
-/// Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis Helix s'il est
-/// dans le `PATH` (`hx`, ou `helix` sous Arch).
+/// Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis `nano` ou Helix
+/// dans le `PATH` (`nano`, puis `hx`, ou `helix` sous Arch).
 pub fn resolve(config: Option<&[String]>, visual: Option<&str>, env_editor: Option<&str>, in_path: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
     if let Some(argv) = config.filter(|a| !a.is_empty()) {
         return Some(argv.to_vec());
@@ -178,11 +180,15 @@ pub fn download_helix(arch: &str, progress: &dyn Fn(HelixProgress), cancel: &Ato
     if !in_path("curl") && !in_path("wget") {
         return Err(i18n::tr("Pour télécharger Helix, installe curl ou wget.").to_string());
     }
-    let home = std::env::var("HOME").map_err(|_| "HOME".to_string())?;
     let data_home = std::env::var("XDG_DATA_HOME").ok();
-    let final_dir = managed_helix_dir(data_home.as_deref(), &home);
+    let home = std::env::var("HOME").ok();
+    if !data_home.as_deref().is_some_and(|d| d.starts_with('/')) && home.as_deref().unwrap_or("").is_empty() {
+        return Err("HOME".to_string());
+    }
+    let final_dir = managed_helix_dir(data_home.as_deref(), home.as_deref().unwrap_or(""));
     let root = final_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| final_dir.clone());
-    let tmp = root.join(format!(".download-{}", std::process::id()));
+    let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!(".download-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let cancelled = || i18n::tr("Téléchargement de Helix annulé.").to_string();
@@ -248,6 +254,9 @@ popup-border = \"all\"\n";
 pub fn with_helix_theme(argv: Vec<String>, managed: Option<&str>, user_config: bool) -> Vec<String> {
     let Some(managed) = managed else { return argv };
     if user_config || argv.first().map(String::as_str) != Some(managed) {
+        return argv;
+    }
+    if argv.iter().skip(1).any(|a| a == "-c" || a == "--config" || a.starts_with("--config=")) {
         return argv;
     }
     let Some(root) = Path::new(managed).parent().and_then(Path::parent) else { return argv };
@@ -359,11 +368,14 @@ pub fn process_names(editor: &[String]) -> &'static [&'static str] {
 /// la ligne de commande de l'éditeur interpréterait.
 pub fn reuse_command(editor: &[String], target: &Target) -> Option<String> {
     let file = &target.file;
-    if file.chars().any(|c| c.is_whitespace() || "'\"\\%#|`".contains(c)) {
+    if file.chars().any(|c| c.is_whitespace() || c.is_control() || "'\"\\%#|`*?[]${};".contains(c)) {
         return None;
     }
     let name = program_name(editor);
     if is_helix(name) {
+        if file.contains(':') {
+            return None;
+        }
         return Some(match (target.line, target.col) {
             (Some(l), Some(c)) => format!(":open {file}:{l}:{c}"),
             (Some(l), None) => format!(":open {file}:{l}"),

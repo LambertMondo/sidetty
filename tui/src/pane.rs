@@ -164,10 +164,11 @@ pub struct Pane {
     pub program_title: Option<String>,
     /// Dernière sortie reçue : « travaille » si récente.
     pub last_output: Instant,
-    fg_cache: RefCell<(Instant, Option<String>)>,
+    fg_cache: RefCell<(Instant, bool, Option<String>)>,
     pub cmd_watch: CommandWatch,
     pub start_dir: PathBuf,
     child_pid: u32,
+    shell_comms: Vec<String>,
     master_fd: i32,
     pub exited: bool,
     selecting: bool,
@@ -208,6 +209,7 @@ impl Pane {
             env.insert("SIDETTY_AGENTS_DIR".to_string(), crate::agents::agents_dir().to_string_lossy().into_owned());
             env.insert("SIDETTY_AGENT_CMD".to_string(), crate::agents::agent_cmd());
         }
+        let shell_comms = shell_comm_names(shell.as_deref());
         let options = tty::Options {
             shell: shell.map(|s| tty::Shell::new(s, Vec::new())),
             working_directory: Some(if cwd.is_dir() { cwd.to_path_buf() } else { crate::util::home_dir() }),
@@ -228,10 +230,11 @@ impl Pane {
             size,
             program_title: None,
             last_output: Instant::now(),
-            fg_cache: RefCell::new((Instant::now() - Duration::from_secs(1), None)),
+            fg_cache: RefCell::new((Instant::now() - Duration::from_secs(1), false, None)),
             cmd_watch: CommandWatch::default(),
             start_dir: cwd.to_path_buf(),
             child_pid,
+            shell_comms,
             master_fd,
             exited: false,
             selecting: false,
@@ -330,10 +333,11 @@ impl Pane {
             return None;
         }
         let pgrp = unsafe { libc::tcgetpgrp(self.master_fd) };
-        if pgrp <= 0 || pgrp as u32 == self.child_pid {
+        if pgrp <= 0 {
             return None;
         }
-        std::fs::read_to_string(format!("/proc/{pgrp}/comm")).ok().map(|s| s.trim().to_string()).or(Some("?".into()))
+        let comm = std::fs::read_to_string(format!("/proc/{pgrp}/comm")).ok();
+        resolve_foreground_process(pgrp, self.child_pid, comm.as_deref(), &self.shell_comms)
     }
 
     pub fn current_dir(&self) -> PathBuf {
@@ -342,11 +346,12 @@ impl Pane {
 
     /// Programme au premier plan, mis en cache 300 ms (appelé à chaque image).
     pub fn foreground_cached(&self) -> Option<String> {
+        let alt = self.mode().contains(TermMode::ALT_SCREEN);
         let mut cache = self.fg_cache.borrow_mut();
-        if cache.0.elapsed() > Duration::from_millis(300) {
-            *cache = (Instant::now(), self.foreground_process());
+        if cache.1 != alt || cache.0.elapsed() > Duration::from_millis(300) {
+            *cache = (Instant::now(), alt, self.foreground_process());
         }
-        cache.1.clone()
+        cache.2.clone()
     }
 
     pub fn state(&self) -> PaneState {
@@ -957,6 +962,66 @@ pub fn search_term_step<T: EventListener>(
     Some(found)
 }
 
+const KNOWN_SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh", "mksh", "oksh",
+];
+
+fn truncate_comm(name: &str) -> String {
+    let mut end = name.len().min(15);
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_string()
+}
+
+fn push_shell_comm(out: &mut Vec<String>, path: &Path) {
+    if let Some(base) = path.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) {
+        let truncated = truncate_comm(base);
+        if !out.contains(&truncated) {
+            out.push(truncated);
+        }
+    }
+    if let Ok(real) = path.canonicalize() {
+        if let Some(base) = real.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()) {
+            let truncated = truncate_comm(base);
+            if !out.contains(&truncated) {
+                out.push(truncated);
+            }
+        }
+    }
+}
+
+fn shell_comm_names(shell: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = KNOWN_SHELLS.iter().map(|s| (*s).to_string()).collect();
+    if let Some(s) = shell {
+        push_shell_comm(&mut names, Path::new(s));
+    }
+    if let Some(s) = std::env::var_os("SHELL") {
+        push_shell_comm(&mut names, Path::new(&s));
+    }
+    if let Ok(own) = std::fs::read_to_string("/proc/self/comm") {
+        let own = own.trim();
+        if !own.is_empty() && !names.iter().any(|n| n == own) {
+            names.push(own.to_string());
+        }
+    }
+    names
+}
+
+fn resolve_foreground_process(pgrp: i32, child_pid: u32, comm: Option<&str>, shell_comms: &[String]) -> Option<String> {
+    if pgrp <= 0 {
+        return None;
+    }
+    let cleaned = comm.map(str::trim).unwrap_or("");
+    if pgrp as u32 == child_pid {
+        if cleaned.is_empty() || shell_comms.iter().any(|s| s == cleaned) {
+            return None;
+        }
+        return Some(cleaned.to_string());
+    }
+    Some(if cleaned.is_empty() { "?".to_string() } else { cleaned.to_string() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1241,5 +1306,15 @@ mod tests {
         // search_term_step avec un match hors bornes ne panique pas et retombe sur l'origine visible.
         let fallback = search_term_step(&mut term, "alpha", Some(&oob), true);
         assert!(fallback.is_some());
+    }
+
+    #[test]
+    fn resolve_foreground_detects_exec_editor_on_child_pid() {
+        let shells = shell_comm_names(Some("/bin/bash"));
+        assert_eq!(resolve_foreground_process(100, 100, Some("bash\n"), &shells), None);
+        assert_eq!(resolve_foreground_process(100, 100, Some("hx\n"), &shells), Some("hx".into()));
+        assert_eq!(resolve_foreground_process(200, 100, Some("bash\n"), &shells), Some("bash".into()));
+        assert_eq!(resolve_foreground_process(200, 100, None, &shells), Some("?".into()));
+        assert_eq!(resolve_foreground_process(0, 100, Some("hx"), &shells), None);
     }
 }

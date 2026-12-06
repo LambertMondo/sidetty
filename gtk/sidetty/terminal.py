@@ -19,8 +19,10 @@ from .terminal_logic import (
     PCRE2_UCP,
     PCRE2_UTF,
     page_scroll_target,
+    resolve_foreground_process,
     scroll_offset_lines,
     search_flags,
+    shell_comm_names,
 )
 
 BUSY_WINDOW = 1.5  # secondes : un programme qui vient d'écrire est « au travail »
@@ -47,6 +49,7 @@ class Terminal(Vte.Terminal):
         self.settings = settings
         self.initial_input = initial_input
         self.child_pid = -1
+        self._shell_comms = frozenset()
         self.has_exited = False
         self.title = ""
         self.program_title = None  # titre posé par le programme en cours (ex. Claude Code)
@@ -125,6 +128,7 @@ class Terminal(Vte.Terminal):
 
     def spawn(self):
         shell = self.settings.get("shell") or Vte.get_user_shell() or os.environ.get("SHELL") or "/bin/sh"
+        self._shell_comms = shell_comm_names(shell)
         cwd = self.start_cwd if os.path.isdir(self.start_cwd) else os.path.expanduser("~")
         env = ["TERM_PROGRAM=sidetty", "COLORTERM=truecolor"]
         if self.settings.get("agents", True):
@@ -178,13 +182,14 @@ class Terminal(Vte.Terminal):
             pgrp = os.tcgetpgrp(pty.get_fd())
         except OSError:
             return None
-        if pgrp <= 0 or pgrp == self.child_pid:
+        if pgrp <= 0:
             return None
         try:
             with open(f"/proc/{pgrp}/comm", encoding="utf-8") as handle:
-                return handle.read().strip() or "?"
+                comm = handle.read()
         except OSError:
-            return "?"
+            comm = None
+        return resolve_foreground_process(pgrp, self.child_pid, comm, self._shell_comms)
 
     def current_dir(self):
         try:
