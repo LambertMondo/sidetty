@@ -1,5 +1,6 @@
 """Fenêtre principale : barre latérale (projets + git) et terminaux du projet actif."""
 
+import math
 import os
 import platform
 import time
@@ -244,6 +245,8 @@ class GitController:
         for monitor in self.monitors:
             monitor.cancel()
         self.monitors = []
+        if project is None:
+            return
         git_dir = project.repo.git_dir
         if not git_dir:
             return
@@ -282,15 +285,26 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.projects = []
         self.views = {}
         self.active = None
-        self.zoom = float(self.state.get("zoom", 1.0))
+        self.zoom = 1.0
+        raw_zoom = self.state.get("zoom", 1.0)
+        if not isinstance(raw_zoom, bool):
+            try:
+                parsed_zoom = float(raw_zoom)
+            except (TypeError, ValueError):
+                parsed_zoom = 1.0
+            if math.isfinite(parsed_zoom):
+                self.zoom = max(0.5, min(3.0, parsed_zoom))
         self.themes = theme_store.load()
-        self.theme_id = self.state.get("terminal_theme", "system")
-        if self.theme_id != "system" and self.theme_id not in self.themes:
-            self.theme_id = "system"
+        raw_theme = self.state.get("terminal_theme", "system")
+        self.theme_id = raw_theme if isinstance(raw_theme, str) and (raw_theme == "system" or raw_theme in self.themes) else "system"
         self._closing = False
         self._agent_stop_requests = {}  # clé d'agent -> instant monotonic du dernier SIGTERM
         self._sidebar_collapsed = bool(self.state.get("sidebar_collapsed", False))
-        self._expanded_sidebar_width = max(250, int(self.state.get("sidebar_width", 340)))
+        raw_sw = self.state.get("sidebar_width", 340)
+        try:
+            self._expanded_sidebar_width = 340 if isinstance(raw_sw, bool) else max(250, int(raw_sw))
+        except (TypeError, ValueError):
+            self._expanded_sidebar_width = 340
         self._collapsed_cards = normalize_collapsed_cards(self.state.get("collapsed_cards", []))
         self._syncing_sidebar = False
         self._syncing_paned = False
@@ -307,7 +321,16 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._pending_editor_target = None
         self._hints = None
 
-        width, height = self.state.get("window_size", [1300, 820])
+        width, height = 1300, 820
+        raw_size = self.state.get("window_size", [1300, 820])
+        if isinstance(raw_size, (list, tuple)) and len(raw_size) == 2:
+            if not any(isinstance(v, bool) for v in raw_size):
+                try:
+                    w, h = int(raw_size[0]), int(raw_size[1])
+                except (TypeError, ValueError):
+                    w, h = 0, 0
+                if w > 0 and h > 0:
+                    width, height = w, h
         self.set_default_size(width, height)
         if self.state.get("maximized"):
             self.maximize()
@@ -327,9 +350,11 @@ class SidettyWindow(Adw.ApplicationWindow):
         Adw.StyleManager.get_default().connect("notify::dark", self._on_theme_changed)
         GLib.timeout_add_seconds(1, self._tick_activity)
 
-        for path in self.state.get("projects", []):
-            if os.path.isdir(path):
-                self.add_project(path, activate=False, save=False)
+        raw_projects = self.state.get("projects", [])
+        if isinstance(raw_projects, list):
+            for path in raw_projects:
+                if isinstance(path, str) and os.path.isdir(path):
+                    self.add_project(path, activate=False, save=False)
         last = self.state.get("active_project")
         target = next((p for p in self.projects if p.path == last), None) or (self.projects[0] if self.projects else None)
         if not self.projects:
@@ -431,7 +456,15 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.main_stack.add_named(welcome, "__welcome__")
 
         self.preview_panel = PreviewPanel(self)
-        self._viewer_width = self.state.get("viewer_width")
+        raw_vw = self.state.get("viewer_width")
+        self._viewer_width = None
+        if raw_vw is not None and not isinstance(raw_vw, bool):
+            try:
+                parsed_vw = int(raw_vw)
+            except (TypeError, ValueError):
+                parsed_vw = 0
+            if parsed_vw >= 240:
+                self._viewer_width = parsed_vw
         self.workspace_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, vexpand=True)
         self.workspace_paned.set_start_child(self.main_stack)
         self.workspace_paned.set_end_child(self.preview_panel)
@@ -634,6 +667,10 @@ class SidettyWindow(Adw.ApplicationWindow):
     def _do_remove_project(self, project):
         view = self.views.get(project.path)
         self._exit_pane_mode()
+        timer_id = self.git_ctl.timers.pop(project.path, None)
+        if timer_id is not None:
+            GLib.source_remove(timer_id)
+        self.git_ctl.again.discard(project.path)
         if view is not None:
             view.terminate_all()
             self.main_stack.remove(view)
@@ -653,6 +690,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             if self.projects:
                 self.activate_project(self.projects[min(index, len(self.projects) - 1)])
             else:
+                self.git_ctl.watch(None)
                 self.main_stack.set_visible_child_name("__welcome__")
                 self.agents_panel.update(None)
                 self.git_panel.set_project(None)
@@ -774,24 +812,26 @@ class SidettyWindow(Adw.ApplicationWindow):
     def _notify(self, project):
         if self.is_active() and project is self.active:
             return
-        notification = Gio.Notification.new(f"Sidetty — {project.name}")
+        notification = Gio.Notification.new(f"Sidetty — {safe_text(project.name)}")
         notification.set_body(tr("Un terminal demande ton attention."))
         notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
         self.app.send_notification(f"bell-{project.path}", notification)
 
     def on_long_command_done(self, project, name, secs):
         duration = format_duration(secs)
+        safe_name = safe_text(name)
+        safe_proj = safe_text(project.name)
         if project is self.active:
-            message = tr("{name} terminé ({duration})", name=name, duration=duration)
+            message = tr("{name} terminé ({duration})", name=safe_name, duration=duration)
         else:
-            message = tr("{name} terminé dans {project} ({duration})", name=name, project=project.name, duration=duration)
+            message = tr("{name} terminé dans {project} ({duration})", name=safe_name, project=safe_proj, duration=duration)
         self.toast(message)
         if project is not self.active and project.activity != "bell":
             project.activity = "done"
             self.projects_panel.update(project)
             self.sidebar_rail.refresh()
         if not self.is_active():
-            notification = Gio.Notification.new(f"Sidetty — {project.name}")
+            notification = Gio.Notification.new(f"Sidetty — {safe_proj}")
             notification.set_body(message)
             notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
             self.app.send_notification(f"done-{project.path}", notification)
@@ -994,8 +1034,9 @@ class SidettyWindow(Adw.ApplicationWindow):
         project.preview_editor = None
         stash, project.viewer_stash = project.viewer_stash, None
         prev_page, project.viewer_prev_page = project.viewer_prev_page, None
-        if prev_page is not None and project.view is not None:
-            tv = project.view.tab_view
+        view = self.views.get(project.path)
+        if prev_page is not None and view is not None:
+            tv = view.tab_view
             for i in range(tv.get_n_pages()):
                 if tv.get_nth_page(i) is prev_page:
                     tv.set_selected_page(prev_page)
@@ -1158,12 +1199,13 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.set_title("Sidetty")
             return
         st = project.status
-        subtitle = shorten_home(project.path)
+        safe_name = safe_text(project.name)
+        subtitle = safe_text(shorten_home(project.path))
         if st is not None and st.branch:
-            subtitle += f"  ·  {st.branch}"
-        self.title_widget.set_title(project.name)
+            subtitle += f"  ·  {safe_text(st.branch)}"
+        self.title_widget.set_title(safe_name)
         self.title_widget.set_subtitle(subtitle)
-        self.set_title(f"{project.name} — Sidetty")
+        self.set_title(f"{safe_name} — Sidetty")
 
     def _focus_commit(self):
         self.set_sidebar_collapsed(False)
@@ -2005,7 +2047,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 self.git_ctl.request(project, 0)
                 self.toast(tr("Worktree créé : {path}", path=shorten_home(folder)))
 
-            self.git_panel.run_git(tr("Nouveau worktree"), work, on_done=on_done)
+            self.git_panel.run_git(tr("Nouveau worktree"), work, on_done=on_done, project=project)
 
         branch_entry.connect("activate", submit)
         folder_entry.connect("activate", submit)
@@ -2023,8 +2065,12 @@ class SidettyWindow(Adw.ApplicationWindow):
         dialog.set_child(toolbar)
         rebuild_suggestions()
 
+        dialog_closed = [False]
+        dialog.connect("closed", lambda *_: dialog_closed.__setitem__(0, True))
         if initial_branches is None:
             def on_branches(loaded, error):
+                if dialog_closed[0]:
+                    return
                 if error is None and loaded is not None:
                     branches[:] = sorted(loaded, key=lambda b: (b.remote, not b.current))
                     sync_folder()
@@ -2033,7 +2079,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             run_async(repo.branches, on_branches)
 
         dialog.present(self)
-        GLib.idle_add(lambda: (branch_entry.grab_focus(), False)[1])
+        GLib.idle_add(lambda: (not dialog_closed[0] and branch_entry.grab_focus(), False)[1])
 
     def show_open_worktree(self):
         project, repo = self._active_git_repo()
@@ -2418,5 +2464,13 @@ class SidettyWindow(Adw.ApplicationWindow):
         return True
 
     def _shutdown(self):
+        self.cancel_hints()
+        if self._project_popover is not None:
+            self._project_popover.unparent()
+            self._project_popover = None
+        self.git_ctl.watch(None)
+        for timer_id in self.git_ctl.timers.values():
+            GLib.source_remove(timer_id)
+        self.git_ctl.timers.clear()
         for view in self.views.values():
             view.terminate_all()

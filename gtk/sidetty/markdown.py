@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html.entities
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 # Ponctuation ASCII échappable par « \ » en CommonMark.
@@ -64,8 +65,6 @@ def _is_punct(ch: str) -> bool:
         return False
     if ch in ASCII_PUNCT:
         return True
-    import unicodedata
-
     return unicodedata.category(ch) in _UNICODE_PUNCT_CATS
 
 
@@ -77,10 +76,10 @@ def _decode_entity(match: re.Match) -> str:
     dec, hx, named = match.group(1), match.group(2), match.group(3)
     if dec is not None:
         cp = int(dec)
-        return "\ufffd" if cp == 0 or cp > 0x10FFFF else chr(cp)
+        return "\ufffd" if cp == 0 or cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF else chr(cp)
     if hx is not None:
         cp = int(hx, 16)
-        return "\ufffd" if cp == 0 or cp > 0x10FFFF else chr(cp)
+        return "\ufffd" if cp == 0 or cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF else chr(cp)
     val = html.entities.html5.get(named + ";")
     return val if val is not None else match.group(0)
 
@@ -828,6 +827,23 @@ def _parse_ref_bracket(s: str, pos: int) -> tuple[str, int] | None:
     return None
 
 
+def _remove_delims(
+    delims: list[_Delim],
+    openers_bottom: dict[tuple[str, int, bool], int],
+    start: int,
+    end: int,
+) -> None:
+    if start >= end:
+        return
+    del delims[start:end]
+    removed = end - start
+    for k, b in openers_bottom.items():
+        if b >= end:
+            openers_bottom[k] = b - removed
+        elif b > start:
+            openers_bottom[k] = start
+
+
 def _process_emphasis(nodes: list[_Node | None], delims: list[_Delim], stack_bottom: int = 0) -> None:
     openers_bottom: dict[tuple[str, int, bool], int] = {}
     closer_i = stack_bottom
@@ -858,9 +874,9 @@ def _process_emphasis(nodes: list[_Node | None], delims: list[_Delim], stack_bot
             opener_i -= 1
 
         if not found:
-            openers_bottom[key] = closer_i - 1
+            openers_bottom[key] = closer_i
             if not closer.can_open:
-                delims.pop(closer_i)
+                _remove_delims(delims, openers_bottom, closer_i, closer_i + 1)
             else:
                 closer_i += 1
             continue
@@ -899,16 +915,16 @@ def _process_emphasis(nodes: list[_Node | None], delims: list[_Delim], stack_bot
             d.node_idx += 1
 
         # Retire les délimiteurs entre opener et closer.
-        del delims[opener_i + 1 : closer_i]
+        _remove_delims(delims, openers_bottom, opener_i + 1, closer_i)
         closer_i = opener_i + 1
 
         if opener.count == 0:
             nodes[opener.node_idx] = None
-            delims.pop(opener_i)
+            _remove_delims(delims, openers_bottom, opener_i, opener_i + 1)
             closer_i -= 1
         if closer.count == 0:
             nodes[closer.node_idx] = None
-            delims.pop(closer_i)
+            _remove_delims(delims, openers_bottom, closer_i, closer_i + 1)
 
 
 def _flatten_plain(nodes: list[_Node]) -> str:

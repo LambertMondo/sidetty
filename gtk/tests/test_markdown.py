@@ -34,6 +34,57 @@ class MarkdownFixturesTest(unittest.TestCase):
             ],
         )
 
+    def test_surrogate_numeric_entities_replaced_with_fffd(self):
+        blocks = markdown.parse("&#55296; &#57343; &#xD800; &#xDFFF; &#x1F600;")
+        text = blocks[0]["inlines"][0]["text"]
+        self.assertEqual(text, "\ufffd \ufffd \ufffd \ufffd 😀")
+        text.encode("utf-8")  # ne doit pas lever UnicodeEncodeError
+
+    def test_emphasis_after_unmatched_closer_and_popped_delimiters(self):
+        self.assertEqual(
+            markdown.parse("**a *b c_ d* e** _f_"),
+            [
+                {
+                    "type": "paragraph",
+                    "inlines": [
+                        {"text": "a ", "bold": True},
+                        {"text": "b c_ d", "bold": True, "italic": True},
+                        {"text": " e", "bold": True},
+                        {"text": " "},
+                        {"text": "f", "italic": True},
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(
+            markdown.parse("**a *b c~ d* e** ~f~"),
+            [
+                {
+                    "type": "paragraph",
+                    "inlines": [
+                        {"text": "a ", "bold": True},
+                        {"text": "b c~ d", "bold": True, "italic": True},
+                        {"text": " e", "bold": True},
+                        {"text": " "},
+                        {"text": "f", "strike": True},
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(
+            markdown.parse("a**b c*d*e"),
+            [
+                {
+                    "type": "paragraph",
+                    "inlines": [
+                        {"text": "a**b c"},
+                        {"text": "d", "italic": True},
+                        {"text": "e"},
+                    ],
+                }
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

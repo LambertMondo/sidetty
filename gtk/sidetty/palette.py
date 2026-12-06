@@ -5,6 +5,7 @@ import unicodedata
 from gi.repository import Adw, Gdk, GLib, Gtk, Pango
 
 from .i18n import tr
+from .util import safe_text
 
 
 def fold(text):
@@ -18,11 +19,13 @@ class PaletteRow(Gtk.ListBoxRow):
 
     def __init__(self, label, keys, callback):
         super().__init__()
-        self.search_text = fold(label)
+        label_safe = safe_text(label)
+        keys_safe = safe_text(keys)
+        self.search_text = fold(label_safe)
         self.callback = callback
         box = Gtk.Box(spacing=12, margin_start=10, margin_end=10, margin_top=5, margin_bottom=5)
-        title = Gtk.Label(label=label, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
-        shortcut = Gtk.Label(label=keys)
+        title = Gtk.Label(label=label_safe, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        shortcut = Gtk.Label(label=keys_safe)
         shortcut.add_css_class("dim-label")
         shortcut.add_css_class("caption")
         box.append(title)
@@ -92,7 +95,7 @@ class CommandPalette(Adw.Dialog):
 
     def _on_search_changed(self, *_args):
         self.list.invalidate_filter()
-        GLib.idle_add(lambda: (self._select_first(), False)[1])
+        GLib.idle_add(lambda: (self.get_mapped() and self._select_first(), False)[1])
 
     def _move(self, step):
         rows = self._visible_rows()

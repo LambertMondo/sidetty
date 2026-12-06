@@ -51,6 +51,7 @@ class Terminal(Vte.Terminal):
         self.child_pid = -1
         self._shell_comms = frozenset()
         self.has_exited = False
+        self._terminated = False
         self.title = ""
         self.program_title = None  # titre posé par le programme en cours (ex. Claude Code)
         self.last_output = 0.0
@@ -158,6 +159,12 @@ class Terminal(Vte.Terminal):
             self.feed(f"\r\n{msg}\r\n".encode())
             return
         self.child_pid = pid
+        if self._terminated:
+            try:
+                os.kill(pid, signal.SIGHUP)
+            except (ProcessLookupError, PermissionError):
+                pass
+            return
         if self.initial_input:
             self.feed_child(self.initial_input.encode("utf-8"))
             self.initial_input = None
@@ -167,6 +174,7 @@ class Terminal(Vte.Terminal):
         self.emit("exited")
 
     def terminate(self):
+        self._terminated = True
         if self.child_pid > 0 and not self.has_exited:
             try:
                 os.kill(self.child_pid, signal.SIGHUP)
@@ -617,6 +625,7 @@ class Pane(Gtk.Overlay):
         self._search_entry.set_position(-1)
 
     def close_search(self):
+        self._cancel_bar_shift()
         if self._search_bar is None or not self._search_bar.get_visible():
             return
         self._closing_search = True
@@ -690,11 +699,15 @@ class Pane(Gtk.Overlay):
 
         def on_value_changed(a):
             self._cancel_bar_shift()
+            if self._search_bar is None or not self._search_bar.get_visible():
+                return
             if abs(a.get_value() - before) < 0.5:
                 return
             rows = math.ceil(self._search_bar.get_height() / max(1, self.terminal.get_char_height())) or 2
 
             def shift():
+                if self._search_bar is None or not self._search_bar.get_visible():
+                    return False
                 a.set_value(min(a.get_upper() - a.get_page_size(), a.get_value() + rows))
                 return False
 
@@ -765,6 +778,8 @@ class Pane(Gtk.Overlay):
     def _update_logo(self):
         self._logo_pending = False
         term = self.terminal
+        if self.get_root() is None or term.has_exited:
+            return False
         height = self.get_height()
         logo_h = self.logo.get_content_height()
         visible = False
@@ -1219,6 +1234,7 @@ class TerminalTab(Gtk.Box):
         terminal.terminate()
         if not self._is_attached(terminal):
             return  # déjà retiré (le signal de sortie du shell arrive après la fermeture)
+        was_active = terminal is self.active
         pane = self._pane_of(terminal)
         parent = pane.get_parent()
         if parent is self:
@@ -1226,25 +1242,38 @@ class TerminalTab(Gtk.Box):
             self.emit("empty")
             return
         sibling = parent.get_end_child() if parent.get_start_child() is pane else parent.get_start_child()
-        # Sortir le focus du panneau avant de le démonter (sinon GTK avertit).
         root = self.get_root()
-        if root is not None:
+        focus = root.get_focus() if root is not None else None
+        active_pane = self._pane_of(self.active) if (not was_active and self.active is not None) else None
+        active_had_focus = (
+            focus is not None
+            and active_pane is not None
+            and (focus is active_pane or focus.is_ancestor(active_pane))
+        )
+        # Sortir le focus du panneau avant de le démonter (sinon GTK avertit).
+        if root is not None and focus is not None and (focus is pane or focus.is_ancestor(pane)):
             root.set_focus(None)
         parent.set_start_child(None)
         parent.set_end_child(None)
         self._replace(parent, sibling)
-        # Le focus passe au voisin du panneau fermé.
-        neighbour = sibling
-        while isinstance(neighbour, Gtk.Paned):
-            neighbour = neighbour.get_start_child()
-        self.active = neighbour.terminal if isinstance(neighbour, Pane) else None
-        if self.active is not None:
+        # Si le panneau fermé était actif (ou si l'actif a disparu), le focus passe au voisin.
+        if was_active or self.active is None or not self._is_attached(self.active):
+            neighbour = sibling
+            while isinstance(neighbour, Gtk.Paned):
+                neighbour = neighbour.get_start_child()
+            self.active = neighbour.terminal if isinstance(neighbour, Pane) else None
+            if self.active is not None:
+                self.active.grab_focus()
+        elif active_had_focus and self.active is not None:
             self.active.grab_focus()
-            self.queue_rebalance(focus=self.active)
+        if self.active is not None:
+            self.queue_rebalance(focus=self.active if (was_active or active_had_focus) else None)
             self.emit("title-updated")
             self.emit("layout-changed")
 
     def _on_exited(self, terminal):
+        if self.closed:
+            return
         if self._is_attached(terminal):
             if len(self.terminals()) == 1:
                 self.force_close = True

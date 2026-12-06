@@ -12,7 +12,7 @@ from . import files as files_mod
 from . import highlight as highlight_mod
 from . import markdown as md_mod
 from .i18n import tr
-from .util import run_async
+from .util import run_async, safe_text
 
 RELOAD_INTERVAL_SECS = 1
 BULLETS = ("•", "◦", "▪")
@@ -625,8 +625,9 @@ class PreviewPanel(Gtk.Box):
         self._rel_path = rel_path
         self._full_path = os.path.join(self.project.path, rel_path)
         self._deleted = False
-        self.path_label.set_label(rel_path)
-        self.path_label.set_tooltip_text(rel_path)
+        safe_rel = safe_text(rel_path)
+        self.path_label.set_label(safe_rel)
+        self.path_label.set_tooltip_text(safe_rel)
         self.deleted_label.set_visible(False)
         self.edit_btn.set_visible(True)
         self.set_visible(True)
@@ -749,19 +750,19 @@ class PreviewPanel(Gtk.Box):
                 self._scroll_to_target = False
                 target = self._target_line
                 if data.kind == "text" and not data.is_markdown and target is not None:
-                    line_count = len(data.text.splitlines())
+                    line_count = data.text.count("\n") + (0 if not data.text or data.text.endswith("\n") else 1)
                     if 1 <= target <= line_count:
-                        GLib.idle_add(self._scroll_to_line, target)
+                        GLib.idle_add(self._scroll_to_line, target, token)
                     else:
-                        GLib.idle_add(self._scroll_to_bottom)
+                        GLib.idle_add(self._scroll_to_bottom, token)
                 elif preserve_scroll is not None:
-                    GLib.idle_add(self._restore_scroll_pos, preserve_scroll)
+                    GLib.idle_add(self._restore_scroll_pos, preserve_scroll, token)
                 else:
-                    GLib.idle_add(self._restore_scroll_pos, 0.0)
+                    GLib.idle_add(self._restore_scroll_pos, 0.0, token)
             elif keep_bottom:
-                GLib.idle_add(self._scroll_to_bottom)
+                GLib.idle_add(self._scroll_to_bottom, token)
             elif preserve_scroll is not None:
-                GLib.idle_add(self._restore_scroll_pos, preserve_scroll)
+                GLib.idle_add(self._restore_scroll_pos, preserve_scroll, token)
 
         run_async(work, done)
 
@@ -784,7 +785,8 @@ class PreviewPanel(Gtk.Box):
                         self.buffer.get_iter_at_offset(end),
                     )
                 target = self._target_line
-                if target is not None and 1 <= target <= len(data.text.splitlines()):
+                line_count = data.text.count("\n") + (0 if not data.text or data.text.endswith("\n") else 1)
+                if target is not None and 1 <= target <= line_count:
                     ok, start_it = self.buffer.get_iter_at_line(target - 1)
                     if ok:
                         end_it = start_it.copy()
@@ -809,18 +811,24 @@ class PreviewPanel(Gtk.Box):
             self.buffer.set_text(data.message)
             self.buffer.apply_tag_by_name("error", self.buffer.get_start_iter(), self.buffer.get_end_iter())
 
-    def _scroll_to_line(self, line_num: int) -> bool:
+    def _scroll_to_line(self, line_num: int, token=None) -> bool:
+        if token is not None and self._token is not token:
+            return False
         ok, it = self.buffer.get_iter_at_line(line_num - 1)
         if ok:
             self.view.scroll_to_iter(it, 0.0, True, 0.0, 0.15)
         return False
 
-    def _scroll_to_bottom(self) -> bool:
+    def _scroll_to_bottom(self, token=None) -> bool:
+        if token is not None and self._token is not token:
+            return False
         adj = self.scroller.get_vadjustment()
         adj.set_value(max(0.0, adj.get_upper() - adj.get_page_size()))
         return False
 
-    def _restore_scroll_pos(self, value: float) -> bool:
+    def _restore_scroll_pos(self, value: float, token=None) -> bool:
+        if token is not None and self._token is not token:
+            return False
         adj = self.scroller.get_vadjustment()
         max_val = max(0.0, adj.get_upper() - adj.get_page_size())
         adj.set_value(min(max(0.0, value), max_val))
