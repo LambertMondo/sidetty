@@ -542,12 +542,13 @@ impl TextInput {
     /// Gère les touches d'édition communes ; renvoie true si la touche a été utilisée.
     fn edit(&mut self, key: &KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('u') if ctrl => {
                 self.text.clear();
                 self.cursor = 0;
             }
-            KeyCode::Char(c) if !ctrl => self.insert(c),
+            KeyCode::Char(c) if !ctrl && !alt => self.insert(c),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete(),
             KeyCode::Left => self.left(),
@@ -1958,6 +1959,9 @@ impl App {
                 }
             }
         }
+        if project.editor_pane == Some(id) {
+            project.editor_pane = None;
+        }
         let mut restored_tab = None;
         if project.preview_editor == Some(id) {
             // L'éditeur ouvert à la place de l'aperçu s'est fermé : l'aperçu revient (il se
@@ -1971,6 +1975,15 @@ impl App {
         }
         if let Some(t) = empty_tab {
             project.tabs.remove(t);
+            if let Some(prev) = project.viewer_prev_tab {
+                project.viewer_prev_tab = if t == prev {
+                    None
+                } else if t < prev {
+                    Some(prev - 1)
+                } else {
+                    Some(prev)
+                };
+            }
             if let Some(mut prev) = restored_tab {
                 if t < prev {
                     prev -= 1;
@@ -1978,6 +1991,8 @@ impl App {
                 if prev < project.tabs.len() {
                     project.active_tab = prev;
                 }
+            } else if project.active_tab > t {
+                project.active_tab -= 1;
             }
             if project.active_tab >= project.tabs.len() {
                 project.active_tab = project.tabs.len().saturating_sub(1);
@@ -2019,8 +2034,17 @@ impl App {
             Some(Tab::Doc { .. } | Tab::Agent { .. }) => {
                 if let Some(project) = self.project_mut() {
                     project.tabs.remove(index);
-                    if project.active_tab >= project.tabs.len() {
-                        project.active_tab = project.tabs.len().saturating_sub(1);
+                    if let Some(prev) = project.viewer_prev_tab {
+                        project.viewer_prev_tab = if index == prev {
+                            None
+                        } else if index < prev {
+                            Some(prev - 1)
+                        } else {
+                            Some(prev)
+                        };
+                    }
+                    if project.active_tab > index || project.active_tab >= project.tabs.len() {
+                        project.active_tab = project.active_tab.saturating_sub(1).min(project.tabs.len().saturating_sub(1));
                     }
                 }
             }
@@ -2046,8 +2070,38 @@ impl App {
                     self.forget_pane_ui(*id);
                 }
                 if let Some(project) = self.project_mut() {
+                    if project.editor_pane.is_some_and(|ed| ids.contains(&ed)) {
+                        project.editor_pane = None;
+                    }
+                    let mut restored_tab = None;
+                    if project.preview_editor.is_some_and(|ed| ids.contains(&ed)) {
+                        project.preview_editor = None;
+                        let stash = project.viewer_stash.take();
+                        restored_tab = project.viewer_prev_tab.take();
+                        if project.viewer.is_none() {
+                            project.viewer = stash;
+                        }
+                    }
                     project.tabs.remove(index);
-                    if project.active_tab > index || project.active_tab >= project.tabs.len() {
+                    if let Some(prev) = project.viewer_prev_tab {
+                        project.viewer_prev_tab = if index == prev {
+                            None
+                        } else if index < prev {
+                            Some(prev - 1)
+                        } else {
+                            Some(prev)
+                        };
+                    }
+                    if let Some(mut prev) = restored_tab {
+                        if index < prev {
+                            prev -= 1;
+                        }
+                        if prev < project.tabs.len() {
+                            project.active_tab = prev;
+                        } else if project.active_tab >= project.tabs.len() {
+                            project.active_tab = project.tabs.len().saturating_sub(1);
+                        }
+                    } else if project.active_tab > index || project.active_tab >= project.tabs.len() {
                         project.active_tab = project.active_tab.saturating_sub(1).min(project.tabs.len().saturating_sub(1));
                     }
                 }
@@ -2274,6 +2328,11 @@ impl App {
                     let dst = target as usize;
                     project.tabs.swap(cur, dst);
                     project.active_tab = dst;
+                    if project.viewer_prev_tab == Some(cur) {
+                        project.viewer_prev_tab = Some(dst);
+                    } else if project.viewer_prev_tab == Some(dst) {
+                        project.viewer_prev_tab = Some(cur);
+                    }
                     moved = true;
                 }
             }
@@ -8579,5 +8638,47 @@ pub(crate) mod tests {
         assert_eq!(paths, vec![main.clone(), wt1, wt2, other]);
         assert_eq!(app.projects[1].worktree_of.as_ref(), Some(&main));
         assert_eq!(app.projects[2].worktree_of.as_ref(), Some(&main));
+    }
+
+    #[test]
+    fn text_input_ignores_alt_chars_and_close_tab_preserves_active_and_preview() {
+        // Alt+lettre ne doit pas insérer de caractère dans un champ texte.
+        let mut input = TextInput::new("abc");
+        assert!(!input.edit(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)));
+        assert_eq!(input.text, "abc");
+
+        // Fermer un onglet Doc situé avant l'onglet actif garde le même onglet actif.
+        let mut app = test_app_with_projects();
+        let make_doc = |key: &str| Tab::Doc {
+            key: key.into(),
+            title: key.into(),
+            subtitle: String::new(),
+            lines: Vec::new(),
+            scroll: 0,
+            loading: false,
+            diff: None,
+        };
+        app.projects[0].tabs = vec![make_doc("d0"), make_doc("d1"), make_doc("d2")];
+        app.projects[0].active_tab = 1;
+        app.close_tab(0, false);
+        assert_eq!(app.projects[0].active_tab, 0);
+        assert!(matches!(app.projects[0].tabs[0], Tab::Doc { ref key, .. } if key == "d1"));
+
+        // Fermer l'onglet contenant `preview_editor` restaure l'aperçu et l'onglet précédent.
+        let prev_viewer = ViewerState::new("README.md".into(), PathBuf::from("/tmp/README.md"), None);
+        app.projects[0].tabs = vec![
+            make_doc("diff"),
+            Tab::Term { root: Node::Leaf(42), active: 42, zoomed: false, done: false, name: None },
+        ];
+        app.projects[0].active_tab = 1;
+        app.projects[0].preview_editor = Some(42);
+        app.projects[0].editor_pane = Some(42);
+        app.projects[0].viewer_stash = Some(prev_viewer);
+        app.projects[0].viewer_prev_tab = Some(0);
+        app.close_tab(1, false);
+        assert_eq!(app.projects[0].preview_editor, None);
+        assert_eq!(app.projects[0].editor_pane, None);
+        assert_eq!(app.projects[0].active_tab, 0);
+        assert_eq!(app.projects[0].viewer.as_ref().map(|v| v.rel_path.as_str()), Some("README.md"));
     }
 }

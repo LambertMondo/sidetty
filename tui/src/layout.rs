@@ -85,7 +85,8 @@ impl Node {
         match self {
             Node::Split { dir: Dir::Horizontal, children, weights } => {
                 let sum: u64 = weights.iter().map(|w| *w as u64).sum::<u64>().max(1);
-                weights.push((sum * right / left).max(1) as u32);
+                let w = ((sum as u128 * right as u128) / left as u128).clamp(1, u32::MAX as u128) as u32;
+                weights.push(w);
                 children.push(Node::Leaf(new));
             }
             _ => {
@@ -373,26 +374,37 @@ impl Node {
     /// Déplace le séparateur `sep` à la position absolue `pos` (colonne ou ligne),
     /// sachant que la division occupe `area`.
     pub fn drag_separator(&mut self, sep: &Sep, area_of_split: Rect, pos: u16) {
-        let Some(Node::Split { dir, weights, .. }) = self.node_at_mut(&sep.path) else { return };
+        let Some(Node::Split { dir, children, weights }) = self.node_at_mut(&sep.path) else { return };
         let (origin, total) = match dir {
             Dir::Horizontal => (area_of_split.x, area_of_split.width),
             Dir::Vertical => (area_of_split.y, area_of_split.height),
         };
         let ext = extents(total, weights);
         let i = sep.index;
-        if i + 1 >= ext.len() {
+        if i + 1 >= ext.len() || i + 1 >= children.len() {
             return;
         }
         let (start_a, len_a) = ext[i];
         let (_, len_b) = ext[i + 1];
         let combined = len_a + len_b;
-        if combined < MIN_CELLS * 2 {
+        let min_a = children[i].min_extent(*dir);
+        let min_b = children[i + 1].min_extent(*dir);
+        let (lo, hi) = if combined >= min_a.saturating_add(min_b) {
+            (min_a, combined - min_b)
+        } else if combined >= MIN_CELLS * 2 {
+            (MIN_CELLS, combined - MIN_CELLS)
+        } else {
+            return;
+        };
+        let wanted = pos.saturating_sub(origin + start_a).clamp(lo, hi);
+        let pair = weights[i] as u64 + weights[i + 1] as u64;
+        if pair < 2 {
             return;
         }
-        let wanted = pos.saturating_sub(origin + start_a).clamp(MIN_CELLS, combined - MIN_CELLS);
-        let pair = weights[i] + weights[i + 1];
-        weights[i] = (pair as u64 * wanted as u64 / combined as u64) as u32;
-        weights[i + 1] = pair - weights[i];
+        let wa = (pair * wanted as u64 / combined as u64).clamp(1, pair - 1);
+        let wb = pair - wa;
+        weights[i] = wa.min(u32::MAX as u64) as u32;
+        weights[i + 1] = wb.min(u32::MAX as u64) as u32;
     }
 
     /// Zone occupée par la division au chemin `path`, si `area` est la zone de la racine.
@@ -579,5 +591,46 @@ mod tests {
         root.layout(area, &mut panes, &mut Vec::new());
         let w2_after = panes.iter().find(|(id, _)| *id == 2).unwrap().1.width;
         assert!(w2_after > w2_before);
+    }
+
+    #[test]
+    fn drag_separator_handles_large_weights_and_nested_min_extent() {
+        let area = Rect::new(0, 0, 81, 20);
+        // Grands poids u32 : pas de débordement ni de poids nul.
+        let mut big = Node::Split {
+            dir: Dir::Horizontal,
+            children: vec![Node::Leaf(1), Node::Leaf(2)],
+            weights: vec![u32::MAX - 10, u32::MAX - 20],
+        };
+        let mut seps = Vec::new();
+        big.layout(area, &mut Vec::new(), &mut seps);
+        big.drag_separator(&seps[0], area, 5);
+        if let Node::Split { weights, .. } = &big {
+            assert!(weights[0] > 0 && weights[1] > 0);
+        } else {
+            panic!("division attendue");
+        }
+
+        // Sous-arbre horizontal imbriqué : drag ne l'écrase pas sous son min_extent.
+        let mut nested = Node::Split {
+            dir: Dir::Horizontal,
+            children: vec![
+                Node::Split {
+                    dir: Dir::Horizontal,
+                    children: vec![Node::Leaf(1), Node::Leaf(2), Node::Leaf(3)],
+                    weights: vec![UNIT, UNIT, UNIT],
+                },
+                Node::Leaf(4),
+            ],
+            weights: vec![UNIT, UNIT],
+        };
+        seps.clear();
+        nested.layout(area, &mut Vec::new(), &mut seps);
+        let root_sep = seps.iter().find(|s| s.path.is_empty()).unwrap().clone();
+        nested.drag_separator(&root_sep, area, 1);
+        let mut panes = Vec::new();
+        nested.layout(area, &mut panes, &mut Vec::new());
+        let left_total: u16 = panes.iter().filter(|(id, _)| *id <= 3).map(|(_, r)| r.width).sum::<u16>() + 2;
+        assert!(left_total >= 3 * MIN_CELLS + 2, "sous-arbre écrasé : {left_total}");
     }
 }

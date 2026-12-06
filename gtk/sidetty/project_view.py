@@ -412,16 +412,23 @@ class ProjectView(Gtk.Box):
             return
         child = page.get_child()
         if isinstance(child, TerminalTab) and child.active is not None and len(child.terminals()) > 1:
-            name = child.active.foreground_process()
+            target = child.active
+
+            def do_close(t=target, tab=child):
+                tab.close_terminal(t)
+                if self.project.preview_editor is t:
+                    self.window._on_preview_editor_exited(self.project, t)
+
+            name = target.foreground_process()
             if name:
                 self.window.confirm(
                     tr("Fermer ce terminal ?"),
                     tr("« {name} » est encore en cours d'exécution dans ce terminal.", name=name),
                     tr("Fermer"),
-                    lambda: child.close_terminal(child.active),
+                    do_close,
                 )
             else:
-                child.close_terminal(child.active)
+                do_close()
         else:
             self.tab_view.close_page(page)
 
@@ -500,10 +507,17 @@ class ProjectView(Gtk.Box):
                 names = ", ".join(sorted(set(running)))
 
                 def confirmed():
+                    preview_ed = (
+                        self.project.preview_editor
+                        if self.project.preview_editor in child.terminals()
+                        else None
+                    )
                     child.force_close = True
                     child.closed = True
                     child.terminate_all()
                     view.close_page_finish(page, True)
+                    if preview_ed is not None:
+                        self.window._on_preview_editor_exited(self.project, preview_ed)
                     self.window.save_state()
 
                 self.window.confirm(
@@ -514,17 +528,33 @@ class ProjectView(Gtk.Box):
                     on_cancel=lambda: view.close_page_finish(page, False),
                 )
                 return True
+            preview_ed = (
+                self.project.preview_editor
+                if self.project.preview_editor in child.terminals()
+                else None
+            )
             child.closed = True
             child.terminate_all()
         elif was_term:
+            preview_ed = (
+                self.project.preview_editor
+                if self.project.preview_editor in child.terminals()
+                else None
+            )
             child.closed = True
             child.terminate_all()
         elif isinstance(child, DiffView):
+            preview_ed = None
             self.special_pages.pop(getattr(child, "page_key", None), None)
         elif isinstance(child, AgentView):
+            preview_ed = None
             child.stop()
             self.special_pages.pop(getattr(child, "page_key", None), None)
+        else:
+            preview_ed = None
         view.close_page_finish(page, True)
+        if preview_ed is not None:
+            self.window._on_preview_editor_exited(self.project, preview_ed)
         if was_term:
             self.window.save_state()
         return True

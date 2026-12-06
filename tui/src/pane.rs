@@ -416,6 +416,7 @@ impl Pane {
         let term = self.term.lock();
         let offset = term.grid().display_offset() as i32;
         let col = (col as usize).min(self.size.cols.saturating_sub(1));
+        let row = (row as usize).min(self.size.lines.saturating_sub(1));
         Point::new(Line(row as i32 - offset), Column(col))
     }
 
