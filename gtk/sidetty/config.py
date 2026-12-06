@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -141,6 +142,12 @@ def load_settings(config_dir=None):
     else:
         print(tr("sidetty : language invalide : utilisation de « auto »"), file=sys.stderr)
         settings["language"] = "auto"
+    raw_scrollback = settings.get("scrollback")
+    if isinstance(raw_scrollback, bool) or not isinstance(raw_scrollback, int) or raw_scrollback < 1:
+        settings["scrollback"] = DEFAULT_SETTINGS["scrollback"]
+    raw_poll = settings.get("poll_interval")
+    if isinstance(raw_poll, bool) or not isinstance(raw_poll, int) or raw_poll < 1:
+        settings["poll_interval"] = DEFAULT_SETTINGS["poll_interval"]
     if not isinstance(settings.get("agents"), bool):
         settings["agents"] = DEFAULT_SETTINGS["agents"]
     raw_retention = settings.get("agents_retention_days")
@@ -258,7 +265,8 @@ class State:
         self.path = self._dir / "state.json"
         self.data = {}
         try:
-            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            self.data = loaded if isinstance(loaded, dict) else {}
         except (OSError, ValueError):
             self.data = {}
 
@@ -269,10 +277,20 @@ class State:
         self.data[key] = value
 
     def save(self):
+        tmp = None
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=self._dir)
+            tmp = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(self.data, indent=2, ensure_ascii=False))
             tmp.replace(self.path)
+            tmp = None
         except OSError as exc:
             print(tr("sidetty : impossible d'enregistrer l'état ({err})", err=exc), file=sys.stderr)
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass

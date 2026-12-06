@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::layout::{Dir, Node, UNIT};
 use crate::pane::PaneId;
@@ -223,9 +226,14 @@ impl State {
             return;
         }
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let tmp = dir.join("tui-state.json.tmp");
+            let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".tui-state-{}-{seq}.tmp", std::process::id()));
             if fs::write(&tmp, text).is_ok() {
-                let _ = fs::rename(tmp, path());
+                if fs::rename(&tmp, path()).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
             }
         }
     }
