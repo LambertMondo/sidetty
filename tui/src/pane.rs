@@ -195,6 +195,7 @@ impl Pane {
         let config = Config {
             scrolling_history: scrollback,
             default_cursor_style: CursorStyle { shape: CursorShape::HollowBlock, blinking: false },
+            kitty_keyboard: true,
             ..Config::default()
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));

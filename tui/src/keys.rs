@@ -46,11 +46,17 @@ pub fn shift_enter_bytes(foreground: bool) -> &'static [u8] {
     if foreground { b"\x1b\r" } else { b"\r" }
 }
 
+fn kitty_u(codepoint: u32, mods: KeyModifiers) -> Vec<u8> {
+    let m = modifier_param(mods);
+    if m > 1 { format!("\x1b[{codepoint};{m}u").into_bytes() } else { format!("\x1b[{codepoint}u").into_bytes() }
+}
+
 pub fn encode(key: KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
     let mods = key.modifiers;
     let alt = mods.contains(KeyModifiers::ALT);
     let ctrl = mods.contains(KeyModifiers::CONTROL);
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
+    let kitty = mode.contains(TermMode::DISAMBIGUATE_ESC_CODES);
     let with_alt = |mut bytes: Vec<u8>| {
         if alt {
             bytes.insert(0, 0x1b);
@@ -59,7 +65,14 @@ pub fn encode(key: KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
     };
     let bytes = match key.code {
         KeyCode::Char(c) => {
-            if ctrl {
+            if kitty && (ctrl || alt) {
+                let base = if mods.contains(KeyModifiers::SHIFT) && c.is_ascii_uppercase() {
+                    c.to_ascii_lowercase()
+                } else {
+                    c
+                };
+                kitty_u(base as u32, mods)
+            } else if ctrl {
                 with_alt(vec![ctrl_char(c)?])
             } else {
                 // En protocole clavier kitty, crossterm peut rapporter une lettre minuscule + SHIFT (ex. Alt+Maj+m).
@@ -72,17 +85,43 @@ pub fn encode(key: KeyEvent, mode: TermMode) -> Option<Vec<u8>> {
                 with_alt(c.encode_utf8(&mut b).as_bytes().to_vec())
             }
         }
-        KeyCode::Enter => with_alt(vec![b'\r']),
-        KeyCode::Tab => with_alt(vec![b'\t']),
-        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Enter => {
+            if kitty && modifier_param(mods) > 1 {
+                kitty_u(13, mods)
+            } else {
+                with_alt(vec![b'\r'])
+            }
+        }
+        KeyCode::Tab => {
+            if kitty && modifier_param(mods) > 1 {
+                kitty_u(9, mods)
+            } else {
+                with_alt(vec![b'\t'])
+            }
+        }
+        KeyCode::BackTab => {
+            if kitty {
+                kitty_u(9, mods | KeyModifiers::SHIFT)
+            } else {
+                b"\x1b[Z".to_vec()
+            }
+        }
         KeyCode::Backspace => {
-            if ctrl {
+            if kitty && modifier_param(mods) > 1 {
+                kitty_u(127, mods)
+            } else if ctrl {
                 with_alt(vec![0x08])
             } else {
                 with_alt(vec![0x7f])
             }
         }
-        KeyCode::Esc => vec![0x1b],
+        KeyCode::Esc => {
+            if kitty {
+                kitty_u(27, mods)
+            } else {
+                vec![0x1b]
+            }
+        }
         KeyCode::Up => csi_key('A', mods, app_cursor),
         KeyCode::Down => csi_key('B', mods, app_cursor),
         KeyCode::Right => csi_key('C', mods, app_cursor),
@@ -210,5 +249,21 @@ mod tests {
             Some(vec![0x03])
         );
         assert_eq!(encode(key(KeyCode::Char(' '), KeyModifiers::CONTROL), normal), Some(vec![0x00]));
+
+        // Quand le programme dans le PTY active le protocole clavier kitty (ex. Helix : CSI > 5 u),
+        // Échap et les touches avec modificateurs sont encodés en CSI u sans ambiguïté.
+        let kitty = TermMode::DISAMBIGUATE_ESC_CODES;
+        assert_eq!(encode(key(KeyCode::Esc, KeyModifiers::NONE), kitty), Some(b"\x1b[27u".to_vec()));
+        assert_eq!(encode(key(KeyCode::Enter, KeyModifiers::NONE), kitty), Some(vec![b'\r']));
+        assert_eq!(encode(key(KeyCode::Enter, KeyModifiers::SHIFT), kitty), Some(b"\x1b[13;2u".to_vec()));
+        assert_eq!(encode(key(KeyCode::Tab, KeyModifiers::NONE), kitty), Some(vec![b'\t']));
+        assert_eq!(encode(key(KeyCode::BackTab, KeyModifiers::SHIFT), kitty), Some(b"\x1b[9;2u".to_vec()));
+        assert_eq!(encode(key(KeyCode::Backspace, KeyModifiers::NONE), kitty), Some(vec![0x7f]));
+        assert_eq!(encode(key(KeyCode::Backspace, KeyModifiers::CONTROL), kitty), Some(b"\x1b[127;5u".to_vec()));
+        assert_eq!(encode(key(KeyCode::Char('c'), KeyModifiers::CONTROL), kitty), Some(b"\x1b[99;5u".to_vec()));
+        assert_eq!(encode(key(KeyCode::Char('C'), KeyModifiers::ALT | KeyModifiers::SHIFT), kitty), Some(b"\x1b[99;4u".to_vec()));
+        assert_eq!(encode(key(KeyCode::Char('a'), KeyModifiers::NONE), kitty), Some(b"a".to_vec()));
+        assert_eq!(encode(key(KeyCode::Char('A'), KeyModifiers::SHIFT), kitty), Some(b"A".to_vec()));
+        assert_eq!(encode(key(KeyCode::Char('é'), KeyModifiers::NONE), kitty), Some("é".as_bytes().to_vec()));
     }
 }

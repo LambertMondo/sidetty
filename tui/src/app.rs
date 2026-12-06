@@ -1801,7 +1801,11 @@ impl App {
                 let running = self.panes.get(&id).and_then(|p| p.foreground_process());
                 if running.is_some_and(|fg| names.contains(&fg.as_str())) && self.reveal_pane(id) {
                     if let Some(pane) = self.panes.get(&id) {
-                        pane.write(&b"\x1b"[..]);
+                        if pane.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES) {
+                            pane.write(&b"\x1b[27u"[..]);
+                        } else {
+                            pane.write(&b"\x1b"[..]);
+                        }
                     }
                     // Échap et `:` envoyés d'un bloc seraient lus comme Alt+: par l'éditeur.
                     let tx = self.tx.clone();
@@ -4666,7 +4670,7 @@ impl App {
                         pane.scroll_to(scroll);
                         return;
                     }
-                    if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT {
+                    if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT && !mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
                         pane.send_input(keys::shift_enter_bytes(pane.foreground_process().is_some()).to_vec());
                     } else if let Some(bytes) = keys::encode(key, mode) {
                         pane.send_input(bytes);
