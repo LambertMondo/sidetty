@@ -603,3 +603,127 @@ name = "XDG_CONFIG_HOME relatif ignoré"
 config_home = "cfg"
 home = "/home/alice"
 expected = ["/home/alice/.nanorc", "/home/alice/.config/nano/nanorc"]
+
+# Résolution complète avec Helix téléchargé par sidetty : un réglage explicite passe avant tout,
+# sinon un Helix téléchargé passe avant nano (un Helix dans le PATH reste prioritaire).
+
+[[resolve_managed]]
+name = "Helix téléchargé préféré à nano quand rien n'est configuré"
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["nano"]
+expected = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx"]
+
+[[resolve_managed]]
+name = "hx du système prioritaire sur Helix téléchargé"
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["nano", "hx"]
+expected = ["hx"]
+
+[[resolve_managed]]
+name = "nano explicite dans config.toml reste prioritaire sur Helix téléchargé"
+config = ["nano"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["nano"]
+expected = ["nano"]
+
+[[resolve_managed]]
+name = "nano explicite dans VISUAL reste prioritaire sur Helix téléchargé"
+visual = "nano"
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["nano"]
+expected = ["nano"]
+
+[[resolve_managed]]
+name = "sans Helix téléchargé : nano par défaut"
+in_path = ["nano", "hx"]
+expected = ["nano"]
+
+[[resolve_managed]]
+name = "editor = hx absent du PATH : remplacé par Helix téléchargé"
+config = ["hx", "--vsplit"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["nano"]
+expected = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "--vsplit"]
+
+# Option -F (--multibuffer) pour réutiliser nano en toute sécurité.
+
+[[nano_multibuffer]]
+name = "nano avec reuse activé"
+argv = ["nano", "-l", "-m", "-i"]
+reuse = true
+expected = ["nano", "-F", "-l", "-m", "-i"]
+
+[[nano_multibuffer]]
+name = "nano avec reuse désactivé"
+argv = ["nano", "-l"]
+reuse = false
+expected = ["nano", "-l"]
+
+[[nano_multibuffer]]
+name = "nano ayant déjà -F"
+argv = ["nano", "-F", "-l"]
+reuse = true
+expected = ["nano", "-F", "-l"]
+
+[[nano_multibuffer]]
+name = "nano ayant déjà --multibuffer"
+argv = ["nano", "--multibuffer"]
+reuse = true
+expected = ["nano", "--multibuffer"]
+
+[[nano_multibuffer]]
+name = "nano avec -f contenant F n'est pas confondu avec -F"
+argv = ["nano", "-f/tmp/Foo.rc"]
+reuse = true
+expected = ["nano", "-F", "-f/tmp/Foo.rc"]
+
+[[nano_multibuffer]]
+name = "autre éditeur inchangé"
+argv = ["hx"]
+reuse = true
+expected = ["hx"]
+
+# Réutilisation de nano -F (séquences envoyées au terminal).
+
+[[reuse_nano]]
+name = "nouveau fichier simple"
+editor = ["nano"]
+file = "/p/src/app.rs"
+same_file = false
+steps = ["\u0003", "\u0012/p/src/app.rs\r"]
+
+[[reuse_nano]]
+name = "nouveau fichier avec espace, ligne et colonne"
+editor = ["nano"]
+file = "/p/mes notes/a b.md"
+line = 12
+col = 5
+same_file = false
+steps = ["\u0003", "\u0012/p/mes notes/a b.md\r", "\u001f12,5\r"]
+
+[[reuse_nano]]
+name = "même fichier sans ligne : focus seul"
+editor = ["nano"]
+file = "/p/a.rs"
+same_file = true
+steps = []
+
+[[reuse_nano]]
+name = "même fichier avec ligne : saut direct sans Ctrl+R"
+editor = ["nano"]
+file = "/p/a.rs"
+line = 42
+same_file = true
+steps = ["\u0003", "\u001f42\r"]
+
+[[reuse_nano]]
+name = "caractère de contrôle : refusé"
+editor = ["nano"]
+file = "/p/a\nb.rs"
+same_file = false
+
+[[reuse_nano]]
+name = "autre éditeur : None"
+editor = ["hx"]
+file = "/p/a.rs"
+same_file = false

@@ -73,13 +73,11 @@ def in_path(program: str) -> bool:
     return False
 
 
-def resolve(
+def _explicit_editor(
     config: Sequence[str] | None,
     visual: str | None = None,
     env_editor: str | None = None,
-    in_path_fn: Callable[[str], bool] | None = None,
 ) -> list[str] | None:
-    """Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis `nano` ou Helix dans le `PATH`."""
     if config:
         return list(config)
     for var in (visual, env_editor):
@@ -91,6 +89,19 @@ def resolve(
             continue
         if argv:
             return argv
+    return None
+
+
+def resolve(
+    config: Sequence[str] | None,
+    visual: str | None = None,
+    env_editor: str | None = None,
+    in_path_fn: Callable[[str], bool] | None = None,
+) -> list[str] | None:
+    """Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis `nano` ou Helix dans le `PATH`."""
+    explicit = _explicit_editor(config, visual, env_editor)
+    if explicit is not None:
+        return explicit
     check = in_path_fn if in_path_fn is not None else in_path
     for name in ("nano", "hx", "helix"):
         if check(name):
@@ -98,10 +109,37 @@ def resolve(
     return None
 
 
+def resolve_with_managed(
+    config: Sequence[str] | None,
+    visual: str | None,
+    env_editor: str | None,
+    managed: str | None,
+    in_path_fn: Callable[[str], bool] | None = None,
+) -> list[str] | None:
+    """Résout l'éditeur en tenant compte du Helix téléchargé par sidetty :
+    un réglage explicite (`editor`, `$VISUAL`, `$EDITOR`) reste prioritaire ; sans réglage,
+    un Helix déjà installé par sidetty passe avant `nano` (un Helix du `PATH` restant prioritaire)."""
+    check = in_path_fn if in_path_fn is not None else in_path
+    explicit = _explicit_editor(config, visual, env_editor)
+    if explicit is not None:
+        return with_managed_helix(explicit, managed, check)
+    if managed is not None:
+        for name in ("hx", "helix"):
+            if check(name):
+                return [name]
+        return [managed]
+    return resolve(None, None, None, check)
+
+
 def resolve_from_env(config: Sequence[str] | None) -> list[str] | None:
     """Éditeur résolu avec l'environnement réel du processus, Helix téléchargé par sidetty compris."""
-    resolved = resolve(config, os.environ.get("VISUAL"), os.environ.get("EDITOR"), in_path)
-    return with_managed_helix(resolved, managed_hx_from_env(), in_path)
+    return resolve_with_managed(
+        config,
+        os.environ.get("VISUAL"),
+        os.environ.get("EDITOR"),
+        managed_hx_from_env(),
+        in_path,
+    )
 
 
 # ------------------------------------------------------------------ #
@@ -170,6 +208,9 @@ def with_managed_helix(
 def helix_available() -> bool:
     """Vrai si Helix est utilisable : dans le PATH, ou téléchargé par sidetty."""
     return in_path("hx") or in_path("helix") or managed_hx_from_env() is not None
+
+
+_HELIX_INSTALL_LOCK = threading.Lock()
 
 
 class DownloadCancelled(OSError):
@@ -242,8 +283,10 @@ def download_helix(
             raise OSError(tr("Archive de Helix illisible : extraction impossible."))
         # S'assure que `hx` est exécutable, quels que soient les droits notés dans l'archive.
         os.chmod(hx, 0o755)
-        shutil.rmtree(final_dir, ignore_errors=True)
-        os.rename(top, final_dir)
+        with _HELIX_INSTALL_LOCK:
+            check_cancel()
+            shutil.rmtree(final_dir, ignore_errors=True)
+            os.rename(top, final_dir)
         return os.path.join(final_dir, "hx")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -365,6 +408,30 @@ def apply_nano_defaults(argv: list[str]) -> list[str]:
     return with_nano_defaults(argv, user_config)
 
 
+def has_nano_multibuffer(argv: Sequence[str]) -> bool:
+    """Vrai si `argv` lance `nano` avec l'option `-F` / `--multibuffer`."""
+    if _program_name(argv) != "nano":
+        return False
+    for arg in argv[1:]:
+        if arg == "--":
+            break
+        if arg == "--multibuffer":
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            if arg[1] not in "CJQTXYfors" and "F" in arg[1:]:
+                return True
+    return False
+
+
+def with_nano_multibuffer(argv: Sequence[str], reuse: bool) -> list[str]:
+    """Ajoute `-F` (`--multibuffer`) à `nano` quand `editor_reuse` est actif, afin que `Ctrl+R`
+    ouvre chaque fichier dans un nouvel espace sans jamais l'insérer dans le fichier en cours."""
+    out = list(argv)
+    if not reuse or _program_name(out) != "nano" or has_nano_multibuffer(out):
+        return out
+    return [out[0], "-F", *out[1:]]
+
+
 def command_hint(program: str | None) -> str | None:
     """Court rappel des commandes essentielles de l'éditeur, traduit (`None` si inconnu)."""
     if not program:
@@ -440,6 +507,8 @@ def process_names(editor: Sequence[str]) -> tuple[str, ...]:
     name = _program_name(editor)
     if name in ("hx", "helix"):
         return ("hx", "helix")
+    if name == "nano":
+        return ("nano",)
     if name == "nvim":
         return ("nvim",)
     if name == "vim":
@@ -447,6 +516,27 @@ def process_names(editor: Sequence[str]) -> tuple[str, ...]:
     if name == "vi":
         return ("vi", "vim")
     return ()
+
+
+def nano_reuse_steps(editor: Sequence[str], target: Target, same_file: bool = False) -> list[bytes] | None:
+    """Séquences d'octets à envoyer à un `nano -F` déjà ouvert pour ouvrir `target` (ou aller à sa
+    ligne si c'est déjà le fichier courant). `None` si l'éditeur n'est pas `nano` ou si le chemin
+    contient un caractère de contrôle."""
+    if _program_name(editor) != "nano":
+        return None
+    file = target.file
+    if not file or any(ord(c) < 0x20 or ord(c) == 0x7F for c in file):
+        return None
+    goto: bytes | None = None
+    if target.line is not None:
+        pos = f"{target.line},{target.col}" if target.col is not None else str(target.line)
+        goto = f"\x1f{pos}\r".encode("utf-8")
+    if same_file:
+        return [b"\x03", goto] if goto is not None else []
+    steps = [b"\x03", b"\x12" + file.encode("utf-8") + b"\r"]
+    if goto is not None:
+        steps.append(goto)
+    return steps
 
 
 def reuse_command(editor: Sequence[str], target: Target) -> str | None:

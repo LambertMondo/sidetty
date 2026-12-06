@@ -7,9 +7,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static DL_SEQ: AtomicU64 = AtomicU64::new(0);
+static HELIX_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::i18n;
 
@@ -34,9 +36,7 @@ fn is_template(editor: &[String]) -> bool {
     editor.iter().any(|a| a.contains("{file}"))
 }
 
-/// Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis `nano` ou Helix
-/// dans le `PATH` (`nano`, puis `hx`, ou `helix` sous Arch).
-pub fn resolve(config: Option<&[String]>, visual: Option<&str>, env_editor: Option<&str>, in_path: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+fn explicit_editor(config: Option<&[String]>, visual: Option<&str>, env_editor: Option<&str>) -> Option<Vec<String>> {
     if let Some(argv) = config.filter(|a| !a.is_empty()) {
         return Some(argv.to_vec());
     }
@@ -47,7 +47,38 @@ pub fn resolve(config: Option<&[String]>, visual: Option<&str>, env_editor: Opti
             }
         }
     }
+    None
+}
+
+/// Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis `nano` ou Helix
+/// dans le `PATH` (`nano`, puis `hx`, ou `helix` sous Arch).
+pub fn resolve(config: Option<&[String]>, visual: Option<&str>, env_editor: Option<&str>, in_path: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+    if let Some(argv) = explicit_editor(config, visual, env_editor) {
+        return Some(argv);
+    }
     ["nano", "hx", "helix"].into_iter().find(|name| in_path(name)).map(|name| vec![name.to_string()])
+}
+
+/// Résout l'éditeur en tenant compte du Helix téléchargé par sidetty : un réglage explicite
+/// (`editor`, `$VISUAL`, `$EDITOR`) reste prioritaire ; sans réglage, un Helix déjà installé par
+/// sidetty passe avant `nano` (un Helix du `PATH` restant prioritaire).
+pub fn resolve_with_managed(
+    config: Option<&[String]>,
+    visual: Option<&str>,
+    env_editor: Option<&str>,
+    managed: Option<&str>,
+    in_path: &dyn Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    if let Some(explicit) = explicit_editor(config, visual, env_editor) {
+        return with_managed_helix(Some(explicit), managed, in_path);
+    }
+    if let Some(managed) = managed {
+        if let Some(sys_hx) = ["hx", "helix"].into_iter().find(|name| in_path(name)) {
+            return Some(vec![sys_hx.to_string()]);
+        }
+        return Some(vec![managed.to_string()]);
+    }
+    resolve(None, None, None, in_path)
 }
 
 /// Vrai si `program` est exécutable : chemin donné tel quel, sinon cherché dans le `PATH`.
@@ -66,9 +97,8 @@ pub fn in_path(program: &str) -> bool {
 pub fn resolve_from_env(config: Option<&[String]>) -> Option<Vec<String>> {
     let visual = std::env::var("VISUAL").ok();
     let env_editor = std::env::var("EDITOR").ok();
-    let resolved = resolve(config, visual.as_deref(), env_editor.as_deref(), &in_path);
     let managed = managed_hx_from_env().map(|p| p.to_string_lossy().into_owned());
-    with_managed_helix(resolved, managed.as_deref(), &in_path)
+    resolve_with_managed(config, visual.as_deref(), env_editor.as_deref(), managed.as_deref(), &in_path)
 }
 
 // ------------------------------------------------------------------ //
@@ -225,6 +255,10 @@ pub fn download_helix(arch: &str, progress: &dyn Fn(HelixProgress), cancel: &Ato
         if !extracted || !top.join("hx").is_file() {
             return Err(i18n::tr("Archive de Helix illisible : extraction impossible.").to_string());
         }
+        let _guard = HELIX_INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         let _ = std::fs::remove_dir_all(&final_dir);
         std::fs::rename(&top, &final_dir).map_err(|e| format!("{}: {e}", final_dir.display()))?;
         Ok(final_dir.join("hx"))
@@ -344,6 +378,43 @@ pub fn apply_nano_defaults(argv: Vec<String>) -> Vec<String> {
     with_nano_defaults(argv, user_config)
 }
 
+/// Vrai si `argv` lance `nano` avec l'option `-F` / `--multibuffer`.
+pub fn has_nano_multibuffer(argv: &[String]) -> bool {
+    if program_name(argv) != "nano" {
+        return false;
+    }
+    for arg in argv.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--multibuffer" {
+            return true;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            if !rest.starts_with('-') {
+                let first = rest.chars().next();
+                if first.is_some_and(|c| !"CJQTXYfors".contains(c)) && rest.contains('F') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Ajoute `-F` (`--multibuffer`) à `nano` quand `editor_reuse` est actif, afin que `Ctrl+R`
+/// ouvre chaque fichier dans un nouvel espace sans jamais l'insérer dans le fichier en cours.
+pub fn with_nano_multibuffer(argv: Vec<String>, reuse: bool) -> Vec<String> {
+    if !reuse || program_name(&argv) != "nano" || has_nano_multibuffer(&argv) {
+        return argv;
+    }
+    let mut out = Vec::with_capacity(argv.len() + 1);
+    out.push(argv[0].clone());
+    out.push("-F".to_string());
+    out.extend(argv.into_iter().skip(1));
+    out
+}
+
 /// Court rappel des commandes essentielles de l'éditeur, traduit (`None` si inconnu).
 pub fn command_hint(program: &str) -> Option<&'static str> {
     let raw = program.trim();
@@ -421,11 +492,44 @@ pub fn shell_line(argv: &[String]) -> String {
 pub fn process_names(editor: &[String]) -> &'static [&'static str] {
     match program_name(editor) {
         "hx" | "helix" => &["hx", "helix"],
+        "nano" => &["nano"],
         "nvim" => &["nvim"],
         "vim" => &["vim"],
         "vi" => &["vi", "vim"],
         _ => &[],
     }
+}
+
+/// Séquences d'octets à envoyer à un `nano -F` déjà ouvert pour ouvrir `target` (ou aller à sa
+/// ligne si c'est déjà le fichier courant). `None` si l'éditeur n'est pas `nano` ou si le chemin
+/// contient un caractère de contrôle.
+pub fn nano_reuse_steps(editor: &[String], target: &Target, same_file: bool) -> Option<Vec<Vec<u8>>> {
+    if program_name(editor) != "nano" {
+        return None;
+    }
+    let file = &target.file;
+    if file.is_empty() || file.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let goto = target.line.map(|l| match target.col {
+        Some(c) => format!("\x1f{l},{c}\r").into_bytes(),
+        None => format!("\x1f{l}\r").into_bytes(),
+    });
+    if same_file {
+        return Some(match goto {
+            Some(g) => vec![b"\x03".to_vec(), g],
+            None => Vec::new(),
+        });
+    }
+    let mut open = Vec::with_capacity(file.len() + 2);
+    open.push(0x12);
+    open.extend_from_slice(file.as_bytes());
+    open.push(b'\r');
+    let mut steps = vec![b"\x03".to_vec(), open];
+    if let Some(g) = goto {
+        steps.push(g);
+    }
+    Some(steps)
 }
 
 /// Commande à taper (après Échap, sans Entrée) dans un éditeur déjà ouvert pour y ouvrir
@@ -708,6 +812,31 @@ mod tests {
             let expected: Vec<PathBuf> = strings(&case["expected"]).into_iter().map(PathBuf::from).collect();
             assert_eq!(got.to_vec(), expected, "cas {name}");
         }
+        for case in cases("resolve_managed") {
+            let name = case["name"].as_str().unwrap();
+            let config = case.get("config").map(strings);
+            let in_path_list = case.get("in_path").map(strings).unwrap_or_default();
+            let got = resolve_with_managed(
+                config.as_deref(),
+                case.get("visual").and_then(|v| v.as_str()),
+                case.get("env_editor").and_then(|v| v.as_str()),
+                case.get("managed").and_then(|v| v.as_str()),
+                &|p| in_path_list.iter().any(|x| x == p),
+            );
+            assert_eq!(got, case.get("expected").map(strings), "cas {name}");
+        }
+        for case in cases("nano_multibuffer") {
+            let name = case["name"].as_str().unwrap();
+            let got = with_nano_multibuffer(strings(&case["argv"]), case["reuse"].as_bool().unwrap());
+            assert_eq!(got, strings(&case["expected"]), "cas {name}");
+        }
+        for case in cases("reuse_nano") {
+            let name = case["name"].as_str().unwrap();
+            let got = nano_reuse_steps(&strings(&case["editor"]), &target(&case), case["same_file"].as_bool().unwrap());
+            let expected = case.get("steps").map(|v| strings(v).into_iter().map(String::into_bytes).collect::<Vec<_>>());
+            assert_eq!(got, expected, "cas {name}");
+        }
+        assert_eq!(process_names(&["nano".to_string()]), &["nano"]);
     }
 
     #[test]

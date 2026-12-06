@@ -1,6 +1,5 @@
 """Fenêtre principale : barre latérale (projets + git) et terminaux du projet actif."""
 
-import math
 import os
 import platform
 import time
@@ -15,6 +14,7 @@ from . import project_menu
 from . import worktree as worktree_mod
 from .agents_panel import AgentsPanel
 from .command_watch import format_duration
+from .config import safe_float, safe_int
 from .git_panel import GitPanel
 from .gitrepo import GitError, Repo
 from .i18n import tr
@@ -70,6 +70,8 @@ class Project:
         self.viewer_path = None
         self.viewer_scroll = 0.0
         self.editor_terminal = None
+        self.editor_nano_multibuffer = False
+        self.editor_file = None
         # Éditeur ouvert à la place de l'aperçu, et l'aperçu qu'il remplace (chemin, défilement) :
         # il revient quand on quitte l'éditeur.
         self.preview_editor = None
@@ -285,26 +287,14 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.projects = []
         self.views = {}
         self.active = None
-        self.zoom = 1.0
-        raw_zoom = self.state.get("zoom", 1.0)
-        if not isinstance(raw_zoom, bool):
-            try:
-                parsed_zoom = float(raw_zoom)
-            except (TypeError, ValueError):
-                parsed_zoom = 1.0
-            if math.isfinite(parsed_zoom):
-                self.zoom = max(0.5, min(3.0, parsed_zoom))
+        self.zoom = safe_float(self.state.get("zoom", 1.0), 1.0, min_value=0.5, max_value=3.0)
         self.themes = theme_store.load()
         raw_theme = self.state.get("terminal_theme", "system")
         self.theme_id = raw_theme if isinstance(raw_theme, str) and (raw_theme == "system" or raw_theme in self.themes) else "system"
         self._closing = False
         self._agent_stop_requests = {}  # clé d'agent -> instant monotonic du dernier SIGTERM
         self._sidebar_collapsed = bool(self.state.get("sidebar_collapsed", False))
-        raw_sw = self.state.get("sidebar_width", 340)
-        try:
-            self._expanded_sidebar_width = 340 if isinstance(raw_sw, bool) else max(250, int(raw_sw))
-        except (TypeError, ValueError):
-            self._expanded_sidebar_width = 340
+        self._expanded_sidebar_width = safe_int(self.state.get("sidebar_width", 340), 340, min_value=250, max_value=16384)
         self._collapsed_cards = normalize_collapsed_cards(self.state.get("collapsed_cards", []))
         self._syncing_sidebar = False
         self._syncing_paned = False
@@ -324,13 +314,10 @@ class SidettyWindow(Adw.ApplicationWindow):
         width, height = 1300, 820
         raw_size = self.state.get("window_size", [1300, 820])
         if isinstance(raw_size, (list, tuple)) and len(raw_size) == 2:
-            if not any(isinstance(v, bool) for v in raw_size):
-                try:
-                    w, h = int(raw_size[0]), int(raw_size[1])
-                except (TypeError, ValueError):
-                    w, h = 0, 0
-                if w > 0 and h > 0:
-                    width, height = w, h
+            w = safe_int(raw_size[0], 0, max_value=16384)
+            h = safe_int(raw_size[1], 0, max_value=16384)
+            if w > 0 and h > 0:
+                width, height = w, h
         self.set_default_size(width, height)
         if self.state.get("maximized"):
             self.maximize()
@@ -456,15 +443,8 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.main_stack.add_named(welcome, "__welcome__")
 
         self.preview_panel = PreviewPanel(self)
-        raw_vw = self.state.get("viewer_width")
-        self._viewer_width = None
-        if raw_vw is not None and not isinstance(raw_vw, bool):
-            try:
-                parsed_vw = int(raw_vw)
-            except (TypeError, ValueError):
-                parsed_vw = 0
-            if parsed_vw >= 240:
-                self._viewer_width = parsed_vw
+        parsed_vw = safe_int(self.state.get("viewer_width"), 0, max_value=16384)
+        self._viewer_width = parsed_vw if parsed_vw >= 240 else None
         self.workspace_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, vexpand=True)
         self.workspace_paned.set_start_child(self.main_stack)
         self.workspace_paned.set_end_child(self.preview_panel)
@@ -967,38 +947,75 @@ class SidettyWindow(Adw.ApplicationWindow):
         if not os.path.exists(target.file):
             self.toast(tr("Fichier introuvable dans le projet : {path}", path=target.file))
             return
-        if self.settings.get("editor_reuse", True):
-            cmd = editor_mod.reuse_command(argv, target)
+        reuse_on = bool(self.settings.get("editor_reuse", True))
+        target_is_dir = os.path.isdir(target.file)
+        target_canon = None if target_is_dir else os.path.realpath(target.file)
+        if reuse_on:
             term = project.editor_terminal
-            if cmd is not None and term is not None and not term.has_exited:
+            if term is not None and not term.has_exited:
                 fg = term.foreground_process()
-                if fg in editor_mod.process_names(argv) and view.reveal_terminal(term):
-                    term.feed_child(b"\x1b")
+                if fg in editor_mod.process_names(argv):
+                    cmd = editor_mod.reuse_command(argv, target)
+                    if cmd is not None and view.reveal_terminal(term):
+                        term.feed_child(b"\x1b")
 
-                    def send_cmd(t=term, payload=f"{cmd}\r".encode("utf-8")):
-                        if not t.has_exited:
-                            t.feed_child(payload)
-                        return False
+                        def send_cmd(t=term, payload=f"{cmd}\r".encode("utf-8")):
+                            if not t.has_exited:
+                                t.feed_child(payload)
+                            return False
 
-                    GLib.timeout_add(EDITOR_ESC_DELAY_MS, send_cmd)
-                    if preview is not None:
-                        if project.preview_editor is term and project.viewer_path is not None:
-                            project.viewer_stash = (
-                                project.viewer_path,
-                                self.preview_panel.scroller.get_vadjustment().get_value(),
-                            )
-                        self.preview_panel.close_preview()
-                    return
+                        GLib.timeout_add(EDITOR_ESC_DELAY_MS, send_cmd)
+                        project.editor_file = target_canon
+                        if preview is not None and project.preview_editor is term:
+                            if project.viewer_path is not None:
+                                project.viewer_stash = (
+                                    project.viewer_path,
+                                    self.preview_panel.scroller.get_vadjustment().get_value(),
+                                )
+                            self.preview_panel.close_preview()
+                        return
+                    if cmd is None and project.editor_nano_multibuffer and not target_is_dir:
+                        same_file = target_canon is not None and project.editor_file == target_canon
+                        steps = editor_mod.nano_reuse_steps(argv, target, same_file=same_file)
+                        if steps is not None and view.reveal_terminal(term):
+                            if steps:
+                                term.feed_child(steps[0])
+                                delay = EDITOR_ESC_DELAY_MS
+                                for step in steps[1:]:
+                                    def send_step(t=term, payload=step):
+                                        if not t.has_exited:
+                                            t.feed_child(payload)
+                                        return False
+
+                                    GLib.timeout_add(delay, send_step)
+                                    delay += 80
+                            project.editor_file = target_canon
+                            if preview is not None and project.preview_editor is term:
+                                if project.viewer_path is not None:
+                                    project.viewer_stash = (
+                                        project.viewer_path,
+                                        self.preview_panel.scroller.get_vadjustment().get_value(),
+                                    )
+                                self.preview_panel.close_preview()
+                            return
         hint = editor_mod.command_hint(argv[0])
-        configured = editor_mod.apply_nano_defaults(editor_mod.apply_helix_theme(argv))
+        configured = editor_mod.with_nano_multibuffer(
+            editor_mod.apply_nano_defaults(editor_mod.apply_helix_theme(argv)),
+            reuse_on,
+        )
+        nano_multi = editor_mod.has_nano_multibuffer(configured)
         line = editor_mod.shell_line(editor_mod.build_argv(configured, target))
         if preview is not None and self._spawn_editor_in_preview(project, view, line, preview):
+            project.editor_nano_multibuffer = nano_multi
+            project.editor_file = target_canon
             if hint is not None:
                 self.toast(hint, timeout=6)
             return
         term = view.spawn_program(self.settings.get("editor_placement", "split"), line)
         if term is not None:
             project.editor_terminal = term
+            project.editor_nano_multibuffer = nano_multi
+            project.editor_file = target_canon
             if hint is not None:
                 self.toast(hint, timeout=6)
 
@@ -1547,6 +1564,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         if self.active is not None:
             self.active.project_files = None
         self.git_ctl.request(self.active, 0)
+        self.git_panel.graph.reload(force=True)
         self.git_panel.refresh_active_tab()
 
     def _focus_git_tab(self, tab_name):

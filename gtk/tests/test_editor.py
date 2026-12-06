@@ -129,6 +129,26 @@ class EditorFixturesTest(unittest.TestCase):
         for case in _load_cases("nano_user_configs"):
             with self.subTest(case=case["name"]):
                 self.assertEqual(editor.user_nano_configs(case.get("config_home"), case["home"]), case["expected"])
+        for case in _load_cases("resolve_managed"):
+            with self.subTest(case=case["name"]):
+                in_path_list = set(case.get("in_path", []))
+                got = editor.resolve_with_managed(
+                    case.get("config"),
+                    case.get("visual"),
+                    case.get("env_editor"),
+                    case.get("managed"),
+                    lambda p, avail=in_path_list: p in avail,
+                )
+                self.assertEqual(got, case.get("expected"))
+        for case in _load_cases("nano_multibuffer"):
+            with self.subTest(case=case["name"]):
+                self.assertEqual(editor.with_nano_multibuffer(case["argv"], case["reuse"]), case["expected"])
+        for case in _load_cases("reuse_nano"):
+            with self.subTest(case=case["name"]):
+                got = editor.nano_reuse_steps(case["editor"], _target(case), same_file=case["same_file"])
+                expected = [s.encode("utf-8") for s in case["steps"]] if "steps" in case else None
+                self.assertEqual(got, expected)
+        self.assertEqual(editor.process_names(["nano"]), ("nano",))
 
     def test_command_hint(self):
         self.assertIn("Ctrl+S", editor.command_hint("nano"))
