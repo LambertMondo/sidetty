@@ -427,8 +427,12 @@ fn advance_toml_state(slice: &str, ml_quote: &mut Option<char>, bracket_depth: &
             }
             let qb = q as u8;
             if i + 2 < bytes.len() && bytes[i] == qb && bytes[i + 1] == qb && bytes[i + 2] == qb {
+                let mut end_q = i + 3;
+                while end_q < bytes.len() && end_q < i + 5 && bytes[end_q] == qb {
+                    end_q += 1;
+                }
                 *ml_quote = None;
-                i += 3;
+                i = end_q;
                 continue;
             }
             i += 1;
@@ -495,52 +499,89 @@ fn key_value_end_line(lines: &[String], start_idx: usize, after_eq: &str, limit:
     end
 }
 
-/// Vérifie si `line` correspond à `^\s*<key>\s*=` et renvoie la partie après `=`.
+/// Vérifie si `line` correspond à `^\s*(<key>|"<key>"|'<key>')\s*=` et renvoie la partie après `=`.
 fn match_key_line<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let trimmed = line.trim_start_matches([' ', '\t']);
-    let rest = trimmed.strip_prefix(key)?;
-    let rest = rest.trim_start_matches([' ', '\t']);
+    let after_key = if let Some(rest) = trimmed.strip_prefix(key) {
+        Some(rest)
+    } else if let Some(rest) = trimmed.strip_prefix('"').and_then(|r| r.strip_prefix(key)).and_then(|r| r.strip_prefix('"')) {
+        Some(rest)
+    } else if let Some(rest) = trimmed.strip_prefix('\'').and_then(|r| r.strip_prefix(key)).and_then(|r| r.strip_prefix('\'')) {
+        Some(rest)
+    } else {
+        None
+    }?;
+    let rest = after_key.trim_start_matches([' ', '\t']);
     rest.strip_prefix('=')
 }
 
-/// Extrait `(espaces_avant_commentaire, "# ...")` hors chaîne dans la partie après `=`.
-fn split_trailing_comment(after_eq: &str) -> Option<(&str, &str)> {
-    let bytes = after_eq.as_bytes();
+/// Extrait `(espaces_avant_commentaire, "# ...")` hors chaîne (simple ou multiligne).
+fn split_trailing_comment(text: &str, mut ml_quote: Option<char>) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
     let mut i = 0;
-    let mut in_double = false;
-    let mut in_single = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_double {
-            if b == b'\\' {
+        if let Some(q) = ml_quote {
+            if q == '"' && bytes[i] == b'\\' {
                 i += 2;
                 continue;
             }
-            if b == b'"' {
-                in_double = false;
-            }
-            i += 1;
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            i += 1;
-        } else {
-            match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'#' => {
-                    let mut ws_start = i;
-                    while ws_start > 0 && matches!(bytes[ws_start - 1], b' ' | b'\t') {
-                        ws_start -= 1;
-                    }
-                    let ws = &after_eq[ws_start..i];
-                    let comment = &after_eq[i..];
-                    return Some((if ws.is_empty() { " " } else { ws }, comment));
+            let qb = q as u8;
+            if i + 2 < bytes.len() && bytes[i] == qb && bytes[i + 1] == qb && bytes[i + 2] == qb {
+                let mut end_q = i + 3;
+                while end_q < bytes.len() && end_q < i + 5 && bytes[end_q] == qb {
+                    end_q += 1;
                 }
-                _ => {}
+                ml_quote = None;
+                i = end_q;
+                continue;
             }
             i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                    ml_quote = Some('"');
+                    i += 3;
+                } else {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            b'\'' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
+                    ml_quote = Some('\'');
+                    i += 3;
+                } else {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            b'#' => {
+                let mut ws_start = i;
+                while ws_start > 0 && matches!(bytes[ws_start - 1], b' ' | b'\t') {
+                    ws_start -= 1;
+                }
+                let ws = &text[ws_start..i];
+                let comment = &text[i..];
+                return Some((if ws.is_empty() { " " } else { ws }, comment));
+            }
+            _ => i += 1,
         }
     }
     None
@@ -591,12 +632,19 @@ pub fn update_config_text(original: &str, values: &[(&str, Option<&str>)]) -> Re
 
         match (found_range, value_opt) {
             (Some((start, end)), Some(value)) => {
-                let tail = if start == end {
-                    match_key_line(&lines[start], key).unwrap_or("")
+                let after_start = match_key_line(&lines[start], key).unwrap_or("");
+                let (tail, tail_quote) = if start == end {
+                    (after_start, None)
                 } else {
-                    lines[end].as_str()
+                    let mut tq = None;
+                    let mut td = 0usize;
+                    advance_toml_state(after_start, &mut tq, &mut td);
+                    for mid in &lines[(start + 1)..end] {
+                        advance_toml_state(mid, &mut tq, &mut td);
+                    }
+                    (lines[end].as_str(), tq)
                 };
-                let replacement = match split_trailing_comment(tail) {
+                let replacement = match split_trailing_comment(tail, tail_quote) {
                     Some((ws, comment)) => format!("{key} = {value}{ws}{comment}"),
                     None => format!("{key} = {value}"),
                 };
