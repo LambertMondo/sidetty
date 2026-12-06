@@ -169,7 +169,7 @@ Facultatif : `~/.config/sidetty/config.toml` (partagé par les deux versions), a
 | `agents_retention_days` | Les deux | Jours de rétention des journaux d'agents terminés (min `1`) | `7` |
 | `restore_session` | Les deux | Restaure les onglets, divisions et dossiers au redémarrage | `true` |
 | `commit_message_command` | Les deux | Commande (chaîne ou liste) recevant consigne + diff sur stdin | Claude Haiku / non défini |
-| `editor` | Les deux | Commande d'éditeur (chaîne, liste ou modèle `{file}:{line}:{col}`) | `$VISUAL` › `$EDITOR` › `hx` |
+| `editor` | Les deux | Commande d'éditeur (chaîne, liste ou modèle `{file}:{line}:{col}`) | `$VISUAL` › `$EDITOR` › `nano` › `hx` |
 | `editor_placement` | Les deux | Où ouvrir l'éditeur : `"split"` (division à droite) ou `"tab"` (nouvel onglet) | `"split"` |
 | `editor_reuse` | Les deux | Réutilise l'éditeur déjà ouvert dans le projet au lieu d'ouvrir un panneau | `true` |
 | `path_links` | Les deux | Action de `Ctrl+clic`, étiquettes, ouverture rapide et recherche : `"preview"` ou `"editor"` | `"preview"` |
@@ -197,7 +197,7 @@ agents_retention_days = 7      # les deux versions (min : 1)
 restore_session = true         # les deux versions
 # commit_message_command = "codex exec -"
 # commit_message_command = ["codex", "exec", "-"]
-# editor = "hx"                  # les deux versions : chaîne, liste ou modèle avec {file}/{line}/{col}
+# editor = "nano"                # les deux versions : chaîne, liste ou modèle avec {file}/{line}/{col}
 editor_placement = "split"     # les deux versions : "split" ou "tab"
 editor_reuse = true            # les deux versions
 path_links = "preview"         # les deux versions : "preview" ou "editor"
@@ -220,7 +220,7 @@ diff_side_by_side = true       # les deux versions
 
 ## À savoir
 
-- **Éditeur et Helix :** l'ouverture transmet `fichier:ligne:col` à Helix (et `+ligne` à Vim/Neovim, Kakoune, micro, Emacs, nano, ou ton modèle `{file}:{line}:{col}`) dans un shell neuf, et réutilise l'éditeur déjà ouvert dans le projet quand `editor_reuse = true`. Tant que Helix (`hx`/`helix`) est au premier plan, `Alt+Maj+U` et `Alt+Maj+C` lui sont laissés (les étiquettes et le message de commit restent accessibles via la palette, `Ctrl+clic` ou `c` dans le panneau Git). Si aucun éditeur n'est trouvé, sidetty télécharge la version officielle de Helix (17 Mo environ, empreinte vérifiée) dans `~/.local/share/sidetty/helix`, sans `sudo`, puis ouvre le fichier ; une fenêtre montre la progression (`Masquer` laisse le téléchargement continuer, `Annuler` l'arrête). L'assistant de configuration et la palette (`Éditeur : installer Helix…`) font de même. Ce Helix prend un thème qui suit celui de sidetty, clair ou sombre, avec les mêmes couleurs que l'aperçu ([`themes/helix.toml`](themes/helix.toml)) ; crée `~/.config/helix/config.toml` pour utiliser tes propres réglages de Helix. Avec `helix_download = false`, un terminal s'ouvre à la place avec la commande d'installation de ta distribution déjà tapée. Un Helix dans ton `PATH`, `$VISUAL`, `$EDITOR` ou `editor` passe toujours en premier.
+- **Éditeur (nano par défaut, Helix en option) :** par défaut, sidetty utilise `editor`, `$VISUAL`, `$EDITOR`, puis `nano` (préinstallé sur presque tous les systèmes Linux), puis Helix (`hx`/`helix`). Quand `nano` est lancé sans options ni `~/.nanorc` personnel, sidetty ajoute `-l -m -i` (numéros de ligne, souris, indentation auto) tout en conservant la coloration syntaxique de `/etc/nanorc`, et affiche un court rappel des commandes essentielles à l'ouverture d'un éditeur (`nano`, `hx`, `vim`/`nvim`, `micro`, `emacs`, `kak`). L'ouverture transmet `+ligne` à nano/Vim/Neovim/Kakoune/micro/Emacs et `fichier:ligne:col` à Helix (ou ton modèle `{file}:{line}:{col}`) dans un shell neuf, et réutilise l'éditeur déjà ouvert dans le projet quand `editor_reuse = true`. Tant que Helix (`hx`/`helix`) est au premier plan, `Alt+Maj+U` et `Alt+Maj+C` lui sont laissés (les étiquettes et le message de commit restent accessibles via la palette, `Ctrl+clic` ou `c` dans le panneau Git). Si tu choisis Helix dans l'assistant de configuration (ou dans la palette : `Éditeur : installer Helix…`), ou si aucun éditeur n'est trouvé, sidetty télécharge la version officielle de Helix (17 Mo environ, empreinte vérifiée) dans `~/.local/share/sidetty/helix`, sans `sudo`, puis ouvre le fichier ; une fenêtre montre la progression (`Masquer` laisse le téléchargement continuer, `Annuler` l'arrête). Ce Helix prend un thème qui suit celui de sidetty, clair ou sombre, avec les mêmes couleurs que l'aperçu ([`themes/helix.toml`](themes/helix.toml)) ; crée `~/.config/helix/config.toml` pour utiliser tes propres réglages de Helix. Avec `helix_download = false`, un terminal s'ouvre à la place avec la commande d'installation de ta distribution déjà tapée. Un Helix dans ton `PATH`, `$VISUAL`, `$EDITOR` ou `editor` passe toujours en premier.
 - **Recherche dans le projet (`rg`) :** la recherche dans le contenu (`Alt+Maj+M`) utilise [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) s'il est dans le `PATH`, sinon `git grep` dans les dépôts Git. Hors d'un dépôt Git, installe `rg` pour chercher dans les fichiers.
 - **Worktrees :** un worktree est une deuxième copie du projet sur une autre branche, pour travailler (ou lancer un agent) sans toucher à tes fichiers en cours. Chaque worktree Git s'ouvre comme un projet sidetty, indenté avec `⎇` sous son dépôt principal s'il est ouvert. Crée, ouvre ou supprime un worktree par un clic droit sur le projet, depuis la palette (`Projet : nouveau / ouvrir / supprimer le worktree…`) ou avec `Ctrl+W` dans la fenêtre des branches (`Entrée` sur une branche active ailleurs ouvre son worktree). Le dossier par défaut suit `<dépôt>.<branche>`, la suppression passe par `git worktree remove` sans `--force` et conserve la branche.
 - **Onglet Markdown :** les fichiers Markdown sont groupés par dossier (la racine du projet d'abord). Clique sur un dossier, ou utilise `→` et `←`, pour l'ouvrir ou le fermer ; une pastille verte signale un fichier modifié ces dernières minutes, même dans un dossier fermé.
@@ -253,7 +253,7 @@ sidetty s'appuie sur ces projets. Merci à leurs auteurs.
 
 | Projet | Sert à | Licence |
 | :--- | :--- | :--- |
-| [Helix](https://helix-editor.com) | Éditeur par défaut, téléchargé à la demande (version officielle) | MPL-2.0 |
+| [Helix](https://helix-editor.com) | Éditeur modal facultatif, téléchargé à la demande (version officielle) | MPL-2.0 |
 | [bat](https://github.com/sharkdp/bat), via [syntect](https://github.com/trishume/syntect) et [two-face](https://github.com/CosmicHorrorDev/two-face) | Coloration de l'aperçu (version terminal) : moteur, langages et thème `ansi` de bat ([licences des définitions de langages](https://github.com/CosmicHorrorDev/two-face/blob/main/generated/acknowledgements_full.md)) | MIT / Apache-2.0 |
 | [Pygments](https://pygments.org) | Coloration de l'aperçu (application de bureau) | BSD-2-Clause |
 | [ripgrep](https://github.com/BurntSushi/ripgrep) | Recherche dans le projet, s'il est installé | Unlicense / MIT |
