@@ -1,6 +1,6 @@
 [package]
 name = "sidetty-tui"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "sidetty in your terminal: projects, git tree and embedded terminals side by side"
 license = "MIT"
