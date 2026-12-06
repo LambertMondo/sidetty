@@ -3,6 +3,7 @@
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 
 from gi.repository import Adw, Gdk, Gio, Gtk, Pango
@@ -180,6 +181,7 @@ class BranchPopover(Gtk.Popover):
         super().__init__()
         self.panel = panel
         self.branches = []
+        self._load_token = None
         self.add_css_class("menu")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
         box.set_size_request(340, -1)
@@ -238,16 +240,25 @@ class BranchPopover(Gtk.Popover):
             return True
         return False
 
+    def clear(self):
+        self._load_token = None
+        self.branches = []
+        clear_box(self.list)
+        self.create_button.set_visible(False)
+
     def _on_show(self, *_args):
         self.search.set_text("")
         self.search.grab_focus()
+        self.clear()
         project = self.panel.project
         if project is None or not project.repo.is_repo:
             return
         repo = project.repo
+        token = object()
+        self._load_token = token
 
         def done(branches, error):
-            if self.panel.project is not project:
+            if self._load_token is not token or self.panel.project is not project:
                 return
             if error is not None:
                 self.panel.window.show_error(tr("Branches"), str(error))
@@ -257,6 +268,7 @@ class BranchPopover(Gtk.Popover):
             ordered = sorted(branches, key=lambda b: (b.remote, not b.current))
             for branch in ordered:
                 self.list.append(BranchRow(branch, self))
+            self._on_search_changed()
 
         run_async(repo.branches, done)
 
@@ -296,12 +308,15 @@ class BranchPopover(Gtk.Popover):
         if branch.worktree_path:
             self.panel.window.open_or_activate_worktree(branch.worktree_path)
             return
-        repo = self.panel.project.repo
+        project = self.panel.project
+        if project is None:
+            return
+        repo = project.repo
         desc = tr("Basculer sur {name}", name=branch.name)
         if branch.remote:
-            self.panel.run_git(desc, lambda: repo.switch_remote(branch.name))
+            self.panel.run_git(desc, lambda: repo.switch_remote(branch.name), project=project)
         else:
-            self.panel.run_git(desc, lambda: repo.switch(branch.name))
+            self.panel.run_git(desc, lambda: repo.switch(branch.name), project=project)
 
     def new_worktree(self, branch):
         self.popdown()
@@ -311,14 +326,25 @@ class BranchPopover(Gtk.Popover):
         if not name:
             return
         self.popdown()
-        repo = self.panel.project.repo
-        self.panel.run_git(tr("Créer la branche {name}", name=name), lambda: repo.create_branch(name), success=tr("Branche « {name} » créée", name=name))
+        project = self.panel.project
+        if project is None:
+            return
+        repo = project.repo
+        self.panel.run_git(
+            tr("Créer la branche {name}", name=name),
+            lambda: repo.create_branch(name),
+            success=tr("Branche « {name} » créée", name=name),
+            project=project,
+        )
 
     def merge(self, branch):
         self.popdown()
         panel = self.panel
-        current = panel.project.status.branch if panel.project.status else "HEAD"
-        repo = panel.project.repo
+        project = panel.project
+        if project is None:
+            return
+        current = project.status.branch if project.status else "HEAD"
+        repo = project.repo
         panel.window.confirm(
             tr("Fusionner la branche ?"),
             tr("Fusionner « {branch} » dans « {current} ».", branch=branch.name, current=current),
@@ -327,6 +353,7 @@ class BranchPopover(Gtk.Popover):
                 tr("Fusion de {name}", name=branch.name),
                 lambda: repo.merge(branch.name),
                 success=tr("« {branch} » fusionnée dans « {current} »", branch=branch.name, current=current),
+                project=project,
             ),
             destructive=False,
         )
@@ -334,7 +361,10 @@ class BranchPopover(Gtk.Popover):
     def delete(self, branch):
         self.popdown()
         panel = self.panel
-        repo = panel.project.repo
+        project = panel.project
+        if project is None:
+            return
+        repo = project.repo
         body = (
             tr("La branche locale « {name} » sera supprimée.", name=branch.name)
             if branch.merged
@@ -348,6 +378,7 @@ class BranchPopover(Gtk.Popover):
                 tr("Suppression de {name}", name=branch.name),
                 lambda: repo.delete_branch(branch.name),
                 success=tr("Branche « {name} » supprimée", name=branch.name),
+                project=project,
             ),
         )
 
@@ -362,12 +393,18 @@ class GitPanel(Gtk.Box):
         self.collapsed = {}
         self._changes_sig = None
         self._busy = 0
+        self._network_busy = 0
+        self._ai_busy = False
         self._active_tab = "changes"
         self._updating_tabs = False
         self._git_collapsed = False
         self._graph_collapsed = False
         self._layout_mode = None
-        self._graph_split = int(self.window.state.get("graph_split", 230))
+        raw_split = self.window.state.get("graph_split", 230)
+        try:
+            self._graph_split = max(60, int(raw_split))
+        except (TypeError, ValueError):
+            self._graph_split = 230
 
         self._install_actions()
 
@@ -623,7 +660,8 @@ class GitPanel(Gtk.Box):
         branch_content.append(Gtk.Image(icon_name="pan-down-symbolic"))
         self.branch_button = Gtk.MenuButton(hexpand=True, tooltip_text=tr("Changer de branche"))
         self.branch_button.set_child(branch_content)
-        self.branch_button.set_popover(BranchPopover(self))
+        self.branch_popover = BranchPopover(self)
+        self.branch_button.set_popover(self.branch_popover)
         self.sync_button = Gtk.Button(tooltip_text=tr("Synchroniser : pull puis push"))
         self.sync_content = Adw.ButtonContent(icon_name="view-refresh-symbolic", label="")
         self.sync_button.set_child(self.sync_content)
@@ -739,6 +777,8 @@ class GitPanel(Gtk.Box):
     def set_project(self, project):
         if self.project is not None:
             self.project.draft = self._message_text()
+        self.branch_popover.popdown()
+        self.branch_popover.clear()
         self.project = project
         self._changes_sig = None
         self.message.get_buffer().set_text(project.draft if project else "")
@@ -936,8 +976,8 @@ class GitPanel(Gtk.Box):
             self.spinner.stop()
         self.commit_button.set_sensitive(self._busy == 0)
 
-    def run_git(self, description, func, success=None, on_done=None):
-        project = self.project
+    def run_git(self, description, func, success=None, on_done=None, project=None):
+        project = self.project if project is None else project
         if project is None:
             return
         repo = project.repo
@@ -987,6 +1027,9 @@ class GitPanel(Gtk.Box):
         self.run_git(tr("Retrait de l'index"), repo.unstage_all)
 
     def discard(self, changes):
+        project = self.project
+        if project is None:
+            return
         changes = [c for c in changes if c.group in ("unstaged", "untracked")]
         if not changes:
             return
@@ -1005,11 +1048,19 @@ class GitPanel(Gtk.Box):
                 )
             else:
                 body = tr("Les modifications non indexées seront perdues.")
-        repo = self.project.repo
-        self.window.confirm(heading, body, tr("Annuler les modifications"), lambda: self.run_git(tr("Annulation"), lambda: repo.discard(changes)))
+        repo = project.repo
+        self.window.confirm(
+            heading,
+            body,
+            tr("Annuler les modifications"),
+            lambda: self.run_git(tr("Annulation"), lambda: repo.discard(changes), project=project),
+        )
 
     def open_diff(self, change):
-        repo = self.project.repo
+        project = self.project
+        if project is None:
+            return
+        repo = project.repo
         name = os.path.basename(safe_text(change.path))
         if change.group == "staged":
             title = tr("{name} (indexé)", name=name)
@@ -1069,14 +1120,18 @@ class GitPanel(Gtk.Box):
 
     def network(self, label, method):
         project = self.project
+        if project is None:
+            return
         operation = getattr(project.repo, method)
         title = tr(label)
+        self._network_busy += 1
         self.sync_button.set_sensitive(False)
         self._set_busy(1)
 
         def done(_result, error):
             self._set_busy(-1)
-            self.sync_button.set_sensitive(True)
+            self._network_busy = max(0, self._network_busy - 1)
+            self.sync_button.set_sensitive(self._network_busy == 0)
             if error is not None:
                 message = str(error)
                 if "terminal prompts disabled" in message or "Permission denied" in message or "could not read Username" in message:
@@ -1090,36 +1145,41 @@ class GitPanel(Gtk.Box):
 
     def _init_repo(self):
         project = self.project
-        self.run_git(tr("Initialisation"), project.repo.init, success=tr("Dépôt git initialisé"))
+        if project is None:
+            return
+        self.run_git(tr("Initialisation"), project.repo.init, success=tr("Dépôt git initialisé"), project=project)
 
     def _abort_operation(self):
-        st = self.project.status
+        project = self.project
+        st = project.status if project else None
         if not st or not st.operation:
             return
         op = st.operation
-        repo = self.project.repo
+        repo = project.repo
         self.window.confirm(
             tr("Abandonner le {op} ?", op=op),
             tr("Le dépôt reviendra à son état d'avant l'opération."),
             tr("Abandonner"),
-            lambda: self.run_git(tr("Abandon du {op}", op=op), lambda: repo.abort_operation(op)),
+            lambda: self.run_git(tr("Abandon du {op}", op=op), lambda: repo.abort_operation(op), project=project),
         )
 
     def _continue_operation(self):
-        st = self.project.status
+        project = self.project
+        st = project.status if project else None
         if st and st.operation:
             op = st.operation
-            repo = self.project.repo
-            self.run_git(tr("Poursuite du {op}", op=op), lambda: repo.continue_operation(op))
+            repo = project.repo
+            self.run_git(tr("Poursuite du {op}", op=op), lambda: repo.continue_operation(op), project=project)
 
     # -- message généré ------------------------------------------------------ #
 
     def generate_message(self):
         project = self.project
-        if project is None or not project.repo.is_repo:
+        if self._ai_busy or project is None or not project.repo.is_repo:
             return
         repo = project.repo
         command = self.window.settings.get("commit_message_command")
+        self._ai_busy = True
         self.ai_button.set_sensitive(False)
         self.ai_button.set_child(Adw.Spinner() if hasattr(Adw, "Spinner") else Gtk.Spinner(spinning=True))
 
@@ -1131,7 +1191,13 @@ class GitPanel(Gtk.Box):
             subjects_text = "\n".join(f"- {s}" for s in subjects) or tr("(aucun commit pour l'instant)")
             prompt = commit_prompt() + subjects_text + "\n"
             if command:
-                argv = shlex.split(command) if isinstance(command, str) else list(command)
+                try:
+                    argv = shlex.split(command) if isinstance(command, str) else list(command)
+                except ValueError as exc:
+                    raise GitError(str(exc)) from None
+                argv = [str(a) for a in argv if a is not None]
+                if not argv:
+                    raise GitError(tr("La génération a échoué."))
                 payload = prompt + "\n\n" + diff
             else:
                 # Consigne en prompt système, diff sur l'entrée standard, aucun outil.
@@ -1141,17 +1207,38 @@ class GitPanel(Gtk.Box):
                     "--system-prompt", prompt, "--tools", "",
                 ]
                 payload = diff
-            proc = subprocess.run(
-                argv, input=payload.encode("utf-8"), capture_output=True, timeout=180, cwd=repo.root, start_new_session=True
-            )
+            try:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    cwd=repo.root,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise GitError(str(exc)) from None
+            try:
+                stdout, stderr = proc.communicate(payload.encode("utf-8"), timeout=180)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
+                raise GitError(tr("{label} : délai dépassé ({secs} s).", label=argv[0], secs=180)) from None
             if proc.returncode != 0:
-                raise GitError((proc.stderr or proc.stdout).decode("utf-8", "replace").strip() or tr("La génération a échoué."))
-            text = proc.stdout.decode("utf-8", "replace").strip()
+                raise GitError((stderr or stdout).decode("utf-8", "replace").strip() or tr("La génération a échoué."))
+            text = stdout.decode("utf-8", "replace").strip()
             if text.startswith("```"):
                 text = text.strip("`").split("\n", 1)[-1].strip()
             return text
 
         def done(text, error):
+            self._ai_busy = False
             self.ai_button.set_child(None)
             self.ai_button.set_icon_name("sidetty-sparkle-symbolic")
             self.ai_button.set_sensitive(True)

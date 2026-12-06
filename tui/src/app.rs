@@ -3170,6 +3170,9 @@ impl App {
     }
 
     fn generate_message(&mut self) {
+        if self.ai_busy {
+            return;
+        }
         if !self.ai_available {
             self.toast(i18n::tr("Claude Code (commande claude) introuvable"));
             return;

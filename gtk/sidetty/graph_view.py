@@ -185,6 +185,10 @@ class GraphView(Gtk.Box):
 
     def set_project(self, project):
         self.project = project
+        self._token = None
+        self.loading = False
+        self.has_more = False
+        self.head_oid = None
         self.limit = PAGE
         self._shas = []
         self.store.remove_all()
@@ -219,6 +223,8 @@ class GraphView(Gtk.Box):
                 return
             self.loading = False
             if error is not None:
+                if project.graph_key == key:
+                    project.graph_key = None
                 self.window.show_error(tr("Graphe git"), str(error))
                 return
             rows, lanes, count = result
