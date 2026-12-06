@@ -130,16 +130,19 @@ def parse(text: str) -> Model:
         elif in_hunk and len(line) >= prefix_len and all(c in " +-" for c in line[:prefix_len]):
             prefix = line[:prefix_len]
             content = line[prefix_len:].replace("\t", "    ")
-            if "+" in prefix:
-                row = Row("add", content, None, new, file)
-                new += 1
-            elif "-" in prefix:
-                row = Row("del", content, old, None, file)
+            has_minus = "-" in prefix
+            has_plus = "+" in prefix
+            # Dans un diff combiné (`diff --cc`), la colonne 0 correspond au premier parent (`old`).
+            in_old = (prefix[0] == "-") if has_minus else (prefix[0] == " ")
+            in_new = not has_minus
+            row_old = old if in_old else None
+            row_new = new if in_new else None
+            if in_old:
                 old += 1
-            else:
-                row = Row("context", content, old, new, file)
-                old += 1
+            if in_new:
                 new += 1
+            kind = "del" if has_minus else ("add" if has_plus else "context")
+            row = Row(kind, content, row_old, row_new, file)
         else:
             in_hunk = False
             prefix_len = 1
@@ -434,21 +437,27 @@ def _decor(kind: str) -> tuple[str, str, str | None]:
     return " ", "gutter", None
 
 
-def _number(n: int | None) -> str:
-    return f"{n:>5}" if n is not None else " " * 5
+def _num_width(rows: list[Row]) -> int:
+    max_line = max((max(r.old or 0, r.new or 0) for r in rows), default=0)
+    return max(5, len(str(max_line)))
+
+
+def _number(n: int | None, width: int = 5) -> str:
+    return f"{n:>{width}}" if n is not None else " " * width
 
 
 def render_unified(model: Model, syntax=None):
     """Diff en une colonne : `(texte, étiquettes, débuts des blocs en numéros de ligne)`."""
     buf = _Buffer()
     block = set(change_starts(model.rows))
+    num_w = _num_width(model.rows)
     starts = []
     for i, row in enumerate(model.rows):
         if i in block:
             starts.append(buf.lines)
         if row.kind in CODE:
             sign, gutter_tag, line_tag = _decor(row.kind)
-            gutter = f"{_number(row.old)} {_number(row.new)} "
+            gutter = f"{_number(row.old, num_w)} {_number(row.new, num_w)} "
             start = buf.line([(gutter, gutter_tag), (sign + row.text, None)], line_tag)
             buf.ranges.extend(_code_tags(model, syntax, i, start + len(gutter) + 1))
         else:
@@ -463,6 +472,7 @@ def render_split(model: Model, split, syntax=None):
     Les deux tampons ont le même nombre de lignes, pour défiler ensemble."""
     left, right = _Buffer(), _Buffer()
     block = set(split_change_starts(model.rows, split))
+    num_w = _num_width(model.rows)
 
     def side(buf: _Buffer, i: int | None, old: bool):
         if i is None:
@@ -470,7 +480,7 @@ def render_split(model: Model, split, syntax=None):
             return
         row = model.rows[i]
         sign, gutter_tag, line_tag = _decor(row.kind)
-        gutter = _number(row.old if old else row.new) + " "
+        gutter = _number(row.old if old else row.new, num_w) + " "
         start = buf.line([(gutter, gutter_tag), (sign + row.text, None)], line_tag)
         buf.ranges.extend(_code_tags(model, syntax, i, start + len(gutter) + 1))
 

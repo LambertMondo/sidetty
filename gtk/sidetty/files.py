@@ -443,7 +443,10 @@ def read_preview(path: str) -> PreviewData:
     except OSError as exc:
         return PreviewData(kind="error", message=tr("Lecture impossible : {error}", error=str(exc)))
     if not stat.S_ISREG(st.st_mode):
-        return PreviewData(kind="error", message=tr("Lecture impossible : {error}", error="not a regular file"))
+        return PreviewData(
+            kind="error",
+            message=tr("Lecture impossible : {error}", error=tr("ce n'est pas un fichier ordinaire")),
+        )
     if st.st_size > MAX_PREVIEW_BYTES:
         return PreviewData(
             kind="too_large",

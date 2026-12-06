@@ -114,6 +114,18 @@ class DiffModelTest(unittest.TestCase):
         self.assertEqual(len(model.rows), diff_model.MAX_LINES)
         self.assertEqual(model.truncated, 6)
 
+    def test_large_line_numbers_widen_gutter(self):
+        diff = "@@ -100000,2 +100000,2 @@\n-old\n+new\n ctx\n"
+        model = diff_model.parse(diff)
+        uni, _, _ = diff_model.render_unified(model)
+        uni_lines = uni.split("\n")
+        self.assertEqual(uni_lines[1], "100000        -old")
+        self.assertEqual(uni_lines[2], "       100000 +new")
+        self.assertEqual(uni_lines[3], "100001 100001  ctx")
+        left, _, right, _, _ = diff_model.render_split(model, diff_model.split_rows(model.rows))
+        self.assertEqual(left.split("\n")[1], "100000 -old")
+        self.assertEqual(right.split("\n")[1], "100000 +new")
+
 
 if __name__ == "__main__":
     unittest.main()

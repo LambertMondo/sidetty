@@ -500,7 +500,7 @@ pub fn read_preview(path: &Path) -> PreviewData {
     };
     if !meta.is_file() {
         return PreviewData::Error {
-            message: i18n::trf("Lecture impossible : {error}", &[("error", "not a regular file")]),
+            message: i18n::trf("Lecture impossible : {error}", &[("error", i18n::tr("ce n'est pas un fichier ordinaire"))]),
         };
     }
     let size = meta.len();

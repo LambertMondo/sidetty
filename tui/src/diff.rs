@@ -174,17 +174,31 @@ pub fn parse(text: &str) -> Model {
         {
             let prefix = &line.as_bytes()[..prefix_len];
             let content = line[prefix_len..].replace('\t', "    ");
-            if prefix.contains(&b'+') {
-                new += 1;
-                Row { kind: Kind::Add, text: content, old: None, new: Some(new - 1), file }
-            } else if prefix.contains(&b'-') {
+            let has_minus = prefix.contains(&b'-');
+            let has_plus = prefix.contains(&b'+');
+            // Dans un diff combiné (`diff --cc`), la colonne 0 correspond au premier parent (`old`).
+            let in_old = if has_minus { prefix[0] == b'-' } else { prefix[0] == b' ' };
+            let in_new = !has_minus;
+            let row_old = if in_old {
                 old += 1;
-                Row { kind: Kind::Del, text: content, old: Some(old - 1), new: None, file }
+                Some(old - 1)
             } else {
-                old += 1;
+                None
+            };
+            let row_new = if in_new {
                 new += 1;
-                Row { kind: Kind::Context, text: content, old: Some(old - 1), new: Some(new - 1), file }
-            }
+                Some(new - 1)
+            } else {
+                None
+            };
+            let kind = if has_minus {
+                Kind::Del
+            } else if has_plus {
+                Kind::Add
+            } else {
+                Kind::Context
+            };
+            Row { kind, text: content, old: row_old, new: row_new, file }
         } else {
             in_hunk = false;
             prefix_len = 1;
