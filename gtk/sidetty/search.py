@@ -255,8 +255,10 @@ def display_snippet(m: Match, pattern: str = "", regex: bool = False) -> tuple[s
     elif not regex and pattern:
         start = max(0, m.col - 1)
         end = start + len(pattern)
-        if end <= len(m.text) and m.text[start:end] == pattern:
-            raw_ranges = [(start, end)]
+        if end <= len(m.text):
+            chunk = m.text[start:end]
+            matched = chunk == pattern if any(c.isupper() for c in pattern) else chunk.lower() == pattern.lower()
+            raw_ranges = [(start, end)] if matched else []
         else:
             raw_ranges = []
     else:
@@ -354,8 +356,16 @@ def run_search(
 
     def _drain_stderr() -> None:
         assert proc.stderr is not None
+        kept = 0
         try:
-            stderr_chunks.append(proc.stderr.read(_MAX_STDERR_BYTES))
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                if kept < _MAX_STDERR_BYTES:
+                    take = chunk[: _MAX_STDERR_BYTES - kept]
+                    stderr_chunks.append(take)
+                    kept += len(take)
         except OSError:
             pass
 

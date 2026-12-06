@@ -588,7 +588,9 @@ class PreviewPanel(Gtk.Box):
             self._full_path = None
             self._stamp = None
             self._deleted = False
+            self._inflight = False
             self._token = None
+            self._is_markdown = False
             self._is_plain_text = False
             self.set_visible(False)
             return
@@ -640,9 +642,11 @@ class PreviewPanel(Gtk.Box):
         self._full_path = None
         self._stamp = None
         self._deleted = False
+        self._inflight = False
         self._token = None
         self._target_line = None
         self._scroll_to_target = False
+        self._is_markdown = False
         self._is_plain_text = False
         self.set_visible(False)
         self.window.on_preview_closed()
@@ -790,14 +794,17 @@ class PreviewPanel(Gtk.Box):
                             end_it.forward_char()
                         self.buffer.apply_tag_by_name("target-line", start_it, end_it)
         elif data.kind in ("too_large", "binary"):
+            self._is_markdown = False
             self._is_plain_text = False
             self._last_blocks = None
             self.view.set_monospace(False)
             self.buffer.set_text(data.message)
             self.buffer.apply_tag_by_name("dim", self.buffer.get_start_iter(), self.buffer.get_end_iter())
         else:
+            self._is_markdown = False
             self._is_plain_text = False
             self._last_blocks = None
+            self.edit_btn.set_visible(False)
             self.view.set_monospace(False)
             self.buffer.set_text(data.message)
             self.buffer.apply_tag_by_name("error", self.buffer.get_start_iter(), self.buffer.get_end_iter())

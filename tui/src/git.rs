@@ -723,7 +723,7 @@ impl Repo {
                     i18n::trf("Fichier non suivi trop volumineux pour l'aperçu ({size} Kio).", &[("size", &(size / 1024).to_string())])
                 ));
             }
-            let out = run(&self.root, &["diff", "--no-index", "--no-color", "--", "/dev/null", &change.path], None)?;
+            let out = run(&self.root, &["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", &change.path], None)?;
             let s = text(&out.stdout);
             return Ok(if s.is_empty() { format!("{}\n", i18n::tr("(fichier vide)")) } else { limit(s) });
         }

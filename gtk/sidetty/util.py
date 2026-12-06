@@ -28,8 +28,11 @@ def run_async(func, callback=None):
 
 
 def safe_text(text):
-    """Texte affichable même si git a renvoyé des octets non UTF-8."""
-    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    """Texte affichable même si git a renvoyé des octets non UTF-8 ou des surrogates isolés."""
+    try:
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    except UnicodeEncodeError:
+        return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in text)
 
 
 def shorten_home(path):
@@ -57,7 +60,7 @@ def relative_time(ts, short=False):
             return tr_n("{n} j", "{n} j", int(days))
         if days < 365:
             return tr_n("{n} mois", "{n} mois", int(days / 30))
-        return tr_n("{n} an", "{n} an", int(days / 365))
+        return tr_n("{n} an", "{n} ans", int(days / 365))
     if minutes < 1:
         return tr("à l'instant")
     if minutes < 60:
