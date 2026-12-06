@@ -34,6 +34,16 @@ env_editor = "vim"
 expected = ["vim"]
 
 [[resolve]]
+name = "nano prioritaire sur hx dans le PATH"
+in_path = ["nano", "hx"]
+expected = ["nano"]
+
+[[resolve]]
+name = "nano trouvé dans le PATH"
+in_path = ["nano"]
+expected = ["nano"]
+
+[[resolve]]
 name = "hx trouvé dans le PATH"
 in_path = ["hx"]
 expected = ["hx"]
@@ -247,6 +257,24 @@ name = "micro ne se réutilise pas"
 editor = ["micro"]
 file = "/p/a.rs"
 names = []
+
+[[reuse]]
+name = "deux-points sous helix : pas de réutilisation"
+editor = ["hx"]
+file = "/p/foo:bar.rs"
+names = ["hx", "helix"]
+
+[[reuse]]
+name = "joker sous neovim : pas de réutilisation"
+editor = ["nvim"]
+file = "/p/a*.rs"
+names = ["nvim"]
+
+[[reuse]]
+name = "caractère de contrôle : pas de réutilisation"
+editor = ["nvim"]
+file = "/p/a\u0012b.rs"
+names = ["nvim"]
 
 # --- Raccourcis transmis au programme au premier plan ------------------------
 
@@ -496,6 +524,12 @@ name = "pas de Helix téléchargé"
 argv = ["nvim", "/p/a.rs"]
 expected = ["nvim", "/p/a.rs"]
 
+[[helix_theme]]
+name = "option -c déjà présente : rien d'ajouté"
+argv = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "-c", "/mon/helix.toml", "/p/a.rs"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+expected = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "-c", "/mon/helix.toml", "/p/a.rs"]
+
 [[helix_user_config]]
 name = "par défaut"
 home = "/home/alice"
@@ -523,3 +557,248 @@ theme = "sidetty"
 [editor]
 popup-border = "all"
 """
+
+# Réglages confort pour nano : `-l -m -i` ajoutés seulement quand nano est lancé sans options
+# et que l'utilisateur n'a pas sa propre configuration nano.
+
+[[nano_defaults]]
+name = "nano seul, sans configuration à soi"
+argv = ["nano"]
+expected = ["nano", "-l", "-m", "-i"]
+
+[[nano_defaults]]
+name = "chemin complet de nano, sans configuration à soi"
+argv = ["/usr/bin/nano"]
+expected = ["/usr/bin/nano", "-l", "-m", "-i"]
+
+[[nano_defaults]]
+name = "configuration nano de l'utilisateur : rien d'ajouté"
+argv = ["nano"]
+user_config = true
+expected = ["nano"]
+
+[[nano_defaults]]
+name = "options déjà présentes : rien d'ajouté"
+argv = ["nano", "-c"]
+expected = ["nano", "-c"]
+
+[[nano_defaults]]
+name = "autre éditeur : inchangé"
+argv = ["hx"]
+expected = ["hx"]
+
+[[nano_user_configs]]
+name = "par défaut"
+home = "/home/alice"
+expected = ["/home/alice/.nanorc", "/home/alice/.config/nano/nanorc"]
+
+[[nano_user_configs]]
+name = "XDG_CONFIG_HOME"
+config_home = "/cfg/alice"
+home = "/home/alice"
+expected = ["/home/alice/.nanorc", "/cfg/alice/nano/nanorc"]
+
+[[nano_user_configs]]
+name = "XDG_CONFIG_HOME relatif ignoré"
+config_home = "cfg"
+home = "/home/alice"
+expected = ["/home/alice/.nanorc", "/home/alice/.config/nano/nanorc"]
+
+# Résolution complète avec Helix téléchargé par sidetty : un réglage explicite passe avant tout,
+# sinon un Helix téléchargé passe avant nano (un Helix dans le PATH reste prioritaire).
+
+[[resolve_managed]]
+name = "Helix téléchargé préféré à nano quand rien n'est configuré"
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["nano"]
+expected = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx"]
+
+[[resolve_managed]]
+name = "hx du système prioritaire sur Helix téléchargé"
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["nano", "hx"]
+expected = ["hx"]
+
+[[resolve_managed]]
+name = "nano explicite dans config.toml reste prioritaire sur Helix téléchargé"
+config = ["nano"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["nano"]
+expected = ["nano"]
+
+[[resolve_managed]]
+name = "nano explicite dans VISUAL reste prioritaire sur Helix téléchargé"
+visual = "nano"
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["nano"]
+expected = ["nano"]
+
+[[resolve_managed]]
+name = "sans Helix téléchargé : nano par défaut"
+in_path = ["nano", "hx"]
+expected = ["nano"]
+
+[[resolve_managed]]
+name = "editor = hx absent du PATH : remplacé par Helix téléchargé"
+config = ["hx", "--vsplit"]
+managed = "/home/alice/.local/share/sidetty/helix/25.07.1/hx"
+in_path = ["nano"]
+expected = ["/home/alice/.local/share/sidetty/helix/25.07.1/hx", "--vsplit"]
+
+# Option -F (--multibuffer) pour réutiliser nano en toute sécurité.
+
+[[nano_multibuffer]]
+name = "nano avec reuse activé"
+argv = ["nano", "-l", "-m", "-i"]
+reuse = true
+expected = ["nano", "-F", "-l", "-m", "-i"]
+
+[[nano_multibuffer]]
+name = "nano avec reuse désactivé"
+argv = ["nano", "-l"]
+reuse = false
+expected = ["nano", "-l"]
+
+[[nano_multibuffer]]
+name = "nano ayant déjà -F"
+argv = ["nano", "-F", "-l"]
+reuse = true
+expected = ["nano", "-F", "-l"]
+
+[[nano_multibuffer]]
+name = "nano ayant déjà --multibuffer"
+argv = ["nano", "--multibuffer"]
+reuse = true
+expected = ["nano", "--multibuffer"]
+
+[[nano_multibuffer]]
+name = "nano avec -f contenant F n'est pas confondu avec -F"
+argv = ["nano", "-f/tmp/Foo.rc"]
+reuse = true
+expected = ["nano", "-F", "-f/tmp/Foo.rc"]
+
+[[nano_multibuffer]]
+name = "autre éditeur inchangé"
+argv = ["hx"]
+reuse = true
+expected = ["hx"]
+
+# Réutilisation de nano -F (séquences envoyées au terminal).
+
+[[reuse_nano]]
+name = "nouveau fichier simple"
+editor = ["nano"]
+file = "/p/src/app.rs"
+same_file = false
+steps = ["\u0003", "\u0012/p/src/app.rs\r"]
+
+[[reuse_nano]]
+name = "nouveau fichier avec espace, ligne et colonne"
+editor = ["nano"]
+file = "/p/mes notes/a b.md"
+line = 12
+col = 5
+same_file = false
+steps = ["\u0003", "\u0012/p/mes notes/a b.md\r", "\u001f12,5\r"]
+
+[[reuse_nano]]
+name = "même fichier sans ligne : focus seul"
+editor = ["nano"]
+file = "/p/a.rs"
+same_file = true
+steps = []
+
+[[reuse_nano]]
+name = "même fichier avec ligne : saut direct sans Ctrl+R"
+editor = ["nano"]
+file = "/p/a.rs"
+line = 42
+same_file = true
+steps = ["\u0003", "\u001f42\r"]
+
+[[reuse_nano]]
+name = "caractère de contrôle : refusé"
+editor = ["nano"]
+file = "/p/a\nb.rs"
+same_file = false
+
+[[reuse_nano]]
+name = "autre éditeur : None"
+editor = ["hx"]
+file = "/p/a.rs"
+same_file = false
+
+# Barre de titre de nano (première ligne de l'écran) : le tampon courant est-il `file` ?
+# nano y affiche le chemin tel qu'on le lui a passé, tronqué à gauche par « ... » s'il est long.
+
+[[nano_title]]
+name = "chemin complet au centre"
+title = "  GNU nano 8.7.1                /p/src/app.rs                          "
+file = "/p/src/app.rs"
+expected = true
+
+[[nano_title]]
+name = "autre fichier courant"
+title = "  GNU nano 8.7.1                /p/src/lib.rs                          "
+file = "/p/src/app.rs"
+expected = false
+
+[[nano_title]]
+name = "même nom dans un autre dossier"
+title = "  GNU nano 8.7.1                /q/src/app.rs                          "
+file = "/p/src/app.rs"
+expected = false
+
+[[nano_title]]
+name = "le chemin n'est qu'un préfixe du fichier affiché"
+title = "  GNU nano 8.7.1              /p/src/app.rs.bak                        "
+file = "/p/src/app.rs"
+expected = false
+
+[[nano_title]]
+name = "fichier modifié, chemin avec espace"
+title = "  GNU nano 8.7.1          /p/mes notes/a b.md          Modifié"
+file = "/p/mes notes/a b.md"
+expected = true
+
+[[nano_title]]
+name = "plusieurs tampons"
+title = "  [2/3]                    /p/a.rs                     "
+file = "/p/a.rs"
+expected = true
+
+[[nano_title]]
+name = "chemin tronqué à gauche"
+title = "...ng/path/très long/file.rs"
+file = "/very/long/path/très long/file.rs"
+expected = true
+
+[[nano_title]]
+name = "chemin tronqué et modifié"
+title = "...ng/path/très long/file.rs Modified"
+file = "/very/long/path/très long/file.rs"
+expected = true
+
+[[nano_title]]
+name = "chemin tronqué, autre dossier"
+title = "...ng/path/autre/file.rs"
+file = "/very/long/path/très long/file.rs"
+expected = false
+
+[[nano_title]]
+name = "chemin tronqué avec points de suspension Unicode"
+title = "…ng/path/file.rs"
+file = "/very/long/path/file.rs"
+expected = true
+
+[[nano_title]]
+name = "seul le nom reste visible : incertain"
+title = "...file.rs"
+file = "/very/long/path/file.rs"
+expected = false
+
+[[nano_title]]
+name = "pas de barre de titre (minibar)"
+title = "fn main() {"
+file = "/p/src/main.rs"
+expected = false

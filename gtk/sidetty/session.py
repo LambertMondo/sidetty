@@ -1,5 +1,6 @@
 """Logique pure de session (sérialisation, validation, restauration) et redimensionnement (sans gi)."""
 
+import math
 import os
 
 CLAUDE_CONTINUE_CMD = "claude --continue"
@@ -40,7 +41,11 @@ def normalize_node(raw):
         if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
             ratio = 0.5
         else:
-            ratio = max(MIN_RATIO, min(MAX_RATIO, float(ratio)))
+            try:
+                f = float(ratio)
+            except OverflowError:
+                f = math.nan
+            ratio = max(MIN_RATIO, min(MAX_RATIO, f)) if math.isfinite(f) else 0.5
         start = normalize_node(raw.get("start"))
         end = normalize_node(raw.get("end"))
         if start is not None and end is not None:

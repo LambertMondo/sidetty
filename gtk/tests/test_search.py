@@ -130,6 +130,11 @@ class SearchTest(unittest.TestCase):
         self.assertEqual(search.display_snippet(m_gg, "café", regex=False), ("été café", [(4, 8)]))
         self.assertEqual(search.display_snippet(m_gg, "café", regex=True), ("été café", []))
 
+        # Casse intelligente (`git grep -i` sur un motif tout en minuscules).
+        m_ci = search.Match(path="a.rs", line=1, col=7, text="  été Café", ranges=[])
+        self.assertEqual(search.display_snippet(m_ci, "café", regex=False), ("été Café", [(4, 8)]))
+        self.assertEqual(search.display_snippet(m_ci, "CAFÉ", regex=False), ("été Café", []))
+
         markup = search.markup_snippet("a < b & c", [(2, 7)])
         self.assertIn("&lt; b &amp;", markup)
         self.assertIn("<span ", markup)

@@ -877,11 +877,16 @@ fn scan_generic_agents_in(dir: &Path, scan: &[PathBuf], all: &[PathBuf], now: i6
             continue;
         }
         let log_path = sub_dir.join(log_name);
+        let is_symlink = fs::symlink_metadata(&log_path).is_ok_and(|m| m.file_type().is_symlink());
         if let Ok(canon_dir) = sub_dir.canonicalize() {
-            if let Ok(canon_log) = log_path.canonicalize() {
-                if !canon_log.starts_with(&canon_dir) {
-                    continue;
+            match log_path.canonicalize() {
+                Ok(canon_log) => {
+                    if !canon_log.starts_with(&canon_dir) {
+                        continue;
+                    }
                 }
+                Err(_) if is_symlink => continue,
+                Err(_) => {}
             }
         }
         let Some(matched_project) = match_project(Path::new(raw_project), all).filter(|p| scan.contains(p)) else {
@@ -2072,9 +2077,10 @@ pub fn upsert_instructions(path: &Path) -> std::io::Result<UpsertOutcome> {
         Err(e) => return Err(e),
     };
 
-    let (new_content, outcome) = if let (Some(start), Some(end)) = (content.find(INSTRUCTIONS_START), content.find(INSTRUCTIONS_END)) {
-        if start < end {
-            let end_pos = end + INSTRUCTIONS_END.len();
+    let (new_content, outcome) = if let Some(start) = content.find(INSTRUCTIONS_START) {
+        let search_from = start + INSTRUCTIONS_START.len();
+        if let Some(rel_end) = content[search_from..].find(INSTRUCTIONS_END) {
+            let end_pos = search_from + rel_end + INSTRUCTIONS_END.len();
             let mut updated = String::with_capacity(content.len() + INSTRUCTIONS_TEXT.len());
             updated.push_str(&content[..start]);
             updated.push_str(INSTRUCTIONS_TEXT);
@@ -3036,5 +3042,32 @@ mod tests {
         let st2 = status2.expect("le processus aurait dû être tué par SIGKILL");
         assert_eq!(st2.signal(), Some(libc::SIGKILL));
         guard2.0 = None;
+    }
+
+    #[test]
+    fn broken_log_symlink_rejected_and_stray_end_marker_handled() {
+        let tmp = TempDir::new("broken-log-symlink");
+        let base = tmp.0.canonicalize().unwrap_or_else(|_| tmp.0.clone());
+        let agents_root = base.join("agents");
+        let sub = agents_root.join("20260417T100000Z-abc123");
+        fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(base.join("outside-future.log"), sub.join("output.log")).unwrap();
+        let rec = serde_json::json!({
+            "protocol": 1,
+            "id": "20260417T100000Z-abc123",
+            "name": "escape",
+            "project": base.to_string_lossy(),
+            "started_at": "2026-04-17T10:00:00Z",
+            "state": "succeeded",
+            "log": "output.log",
+        });
+        fs::write(sub.join("agent.json"), serde_json::to_string(&rec).unwrap()).unwrap();
+        assert!(scan_generic_agents(&agents_root, &[base.clone()], 1_776_420_000).is_empty());
+
+        let stray = base.join("STRAY.md");
+        fs::write(&stray, format!("{INSTRUCTIONS_END}\n# Docs\n{INSTRUCTIONS_START}\nancien\n{INSTRUCTIONS_END}\n")).unwrap();
+        assert_eq!(upsert_instructions(&stray).unwrap(), UpsertOutcome::Replaced);
+        let updated = fs::read_to_string(&stray).unwrap();
+        assert_eq!(updated.matches(INSTRUCTIONS_START).count(), 1);
     }
 }

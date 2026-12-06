@@ -164,12 +164,12 @@ Optional settings live in `~/.config/sidetty/config.toml` (shared by both flavou
 | `scrollback` | Both | Terminal scrollback buffer lines | `10000` |
 | `shell` | Both | Shell binary to launch | Login shell |
 | `language` | Both | Interface language (`"auto"`, `"fr"`, `"en"`) | `"auto"` |
-| `poll_interval` | Both | Seconds between background git polls while focused (min `1`) | `3` |
+| `poll_interval` | Both | Seconds between background git polls while focused (`1` to `3600`) | `3` |
 | `agents` | Both | Enable the Agents panel, scanning, and env vars | `true` |
 | `agents_retention_days` | Both | Days to keep finished generic agent logs (min `1`) | `7` |
 | `restore_session` | Both | Restore terminal tabs, splits, and folders on restart | `true` |
 | `commit_message_command` | Both | Command (string or list) receiving prompt + diff on stdin | Claude Haiku / unset |
-| `editor` | Both | Editor command (string, list, or `{file}:{line}:{col}` template) | `$VISUAL` › `$EDITOR` › `hx` |
+| `editor` | Both | Editor command (string, list, or `{file}:{line}:{col}` template) | `$VISUAL` › `$EDITOR` › sidetty's Helix › `nano` › `hx` |
 | `editor_placement` | Both | Where to open the editor: `"split"` (right) or `"tab"` (new tab) | `"split"` |
 | `editor_reuse` | Both | Reuse the project's running editor instead of opening a new pane | `true` |
 | `path_links` | Both | Action for `Ctrl+click`, lowercase hints, quick open and search: `"preview"` or `"editor"` | `"preview"` |
@@ -191,13 +191,13 @@ scrollback = 10000             # both flavours
 shell = "/usr/bin/zsh"         # both flavours
 theme = "system"               # desktop app only: "system", "dark" or "light"
 language = "auto"              # both flavours: "auto" (system), "fr" or "en"
-poll_interval = 3              # both flavours (min: 1)
+poll_interval = 3              # both flavours (1 to 3600)
 agents = true                  # both flavours
 agents_retention_days = 7      # both flavours (min: 1)
 restore_session = true         # both flavours
 # commit_message_command = "codex exec -"
 # commit_message_command = ["codex", "exec", "-"]
-# editor = "hx"                  # both flavours: string, list, or template with {file}/{line}/{col}
+# editor = "nano"                # both flavours: string, list, or template with {file}/{line}/{col}
 editor_placement = "split"     # both flavours: "split" or "tab"
 editor_reuse = true            # both flavours
 path_links = "preview"         # both flavours: "preview" or "editor"
@@ -220,13 +220,13 @@ diff_side_by_side = true       # both flavours
 
 ## Good to Know
 
-- **Editor & Helix:** Opening a file passes `file:line:col` to Helix (and `+line` to Vim/Neovim, Kakoune, micro, Emacs, nano, or your `{file}:{line}:{col}` template) in a fresh shell pane, and reuses the project's running editor when `editor_reuse = true`. While Helix (`hx`/`helix`) is in the foreground, `Alt+Shift+U` and `Alt+Shift+C` are passed through to it (use the palette, `Ctrl+click`, or `c` in the Git panel instead). When no editor is found, sidetty downloads the official Helix release (about 17 MB, checksum verified) into `~/.local/share/sidetty/helix`, without `sudo`, then opens the file; a window shows the progress (`Hide` keeps it downloading in the background, `Cancel` stops it). The setup assistant and the palette (`Editor: install Helix…`) do the same. This Helix uses a theme that follows your sidetty theme, light or dark, with the same colours as the preview ([`themes/helix.toml`](themes/helix.toml)); create `~/.config/helix/config.toml` to use your own Helix settings instead. With `helix_download = false`, a terminal opens with your distribution's install command already typed instead. A Helix in your `PATH`, `$VISUAL`, `$EDITOR` or `editor` always comes first.
+- **Editor (nano by default, optional Helix):** By default, sidetty uses `editor`, `$VISUAL`, `$EDITOR`, then a Helix already downloaded by sidetty (or in `PATH` alongside it), then `nano` (pre-installed on almost every Linux system), then Helix (`hx`/`helix`). When launching plain `nano` without a user `~/.nanorc`, sidetty passes `-l -m -i` (line numbers, mouse, auto-indent) while keeping `/etc/nanorc` syntax highlighting active, adds `-F` (`--multibuffer`) when `editor_reuse = true` so subsequent files open in the same `nano` pane (a `nano` running without `-F` is never reused, since its `Ctrl+R` would insert the file into the current one), and shows a short reminder of essential shortcuts when opening an editor (`nano`, `hx`, `vim`/`nvim`, `micro`, `emacs`, `kak`). Opening a file passes `+line` to nano/Vim/Neovim/Kakoune/micro/Emacs, `file:line:col` to Helix (or your `{file}:{line}:{col}` template), in a fresh shell pane, and reuses the project's running editor when `editor_reuse = true`. While Helix (`hx`/`helix`) is in the foreground, `Alt+Shift+U` and `Alt+Shift+C` are passed through to it (use the palette, `Ctrl+click`, or `c` in the Git panel instead). If you choose Helix in the setup assistant (or the palette's `Editor: install Helix…`), or when no editor is found at all, sidetty downloads the official Helix release (about 17 MB, checksum verified) into `~/.local/share/sidetty/helix`, without `sudo`, then opens the file; a window shows the progress (`Hide` keeps it downloading in the background, `Cancel` stops it). This Helix uses a theme that follows your sidetty theme, light or dark, with the same colours as the preview ([`themes/helix.toml`](themes/helix.toml)); create `~/.config/helix/config.toml` to use your own Helix settings instead. With `helix_download = false`, a terminal opens with your distribution's install command already typed instead. A Helix in your `PATH`, `$VISUAL`, `$EDITOR` or `editor` always comes first.
 - **Project search (`rg`):** Project-wide search (`Alt+Shift+M`) uses [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) if it is in your `PATH`, and falls back to `git grep` inside Git repositories. Outside a Git repository, install `rg` to search file contents.
 - **Worktrees:** A worktree is a second copy of the project on another branch, to work (or run an agent) without touching your current files. Each Git worktree opens as a sidetty project, indented with `⎇` under its main repository when open. Create, open, or remove a worktree with a right-click on the project, from the palette (`Project: new / open / remove the worktree…`) or with `Ctrl+W` in the branches window (`Enter` on a branch checked out elsewhere opens its worktree). The default folder follows `<repo>.<branch>`, removal runs `git worktree remove` without `--force` and keeps the branch.
 - **Markdown tab:** Markdown files are grouped by folder (the project root first). Click a folder, or use `→` and `←`, to open or close it; a green dot marks a file changed in the last minutes, even in a closed folder.
 - **Agents & docs:** Full agent launcher and file protocol specification in [docs/agents.md](docs/agents.md) ([français](docs/agents.fr.md)).
 - **Preview:** Read-only CommonMark/GFM (tables, task lists, strikethrough, YAML front matter) and syntax-coloured code (bat's engine in the terminal flavour, Pygments in the desktop app, colours from your theme; `syntax_highlight = false` turns it off). The `✎ editor (e)` button opens the file in your editor, in place of the preview: quit the editor and the preview comes back, reloaded. Files over 2 MiB and binary files are skipped.
-- **Host terminal tips:** Some terminals intercept `Shift+PgUp/PgDn` (use mouse wheel or `Alt+Shift+S` search); `Shift+Enter` inside TUI panes requires kitty keyboard protocol support (otherwise use `Alt+Enter`).
+- **Host terminal tips:** Some terminals intercept `Shift+PgUp/PgDn` (use mouse wheel or `Alt+Shift+S` search); `Shift+Enter` inside TUI panes requires kitty keyboard protocol support (otherwise use `Alt+Enter`). In the terminal flavour, programs that turn on the kitty keyboard protocol inside a pane (Helix, for example) get it, so `Esc`, `Shift+Enter` and `Ctrl`/`Alt` keys reach them without ambiguity; keys the host terminal can only send the old way (`Ctrl+\`, `Ctrl+]`, `Ctrl+^`, `Ctrl+_`) are passed on unchanged.
 - **Git credentials:** Push and pull reuse your existing SSH agent or git credential helper — sidetty never prompts for passwords.
 
 ## Contributing
@@ -253,7 +253,7 @@ sidetty stands on the shoulders of these projects. Thank you to their authors.
 
 | Project | Used for | License |
 | :--- | :--- | :--- |
-| [Helix](https://helix-editor.com) | Default editor, downloaded on demand (official release) | MPL-2.0 |
+| [Helix](https://helix-editor.com) | Optional modal editor, downloaded on demand (official release) | MPL-2.0 |
 | [bat](https://github.com/sharkdp/bat), through [syntect](https://github.com/trishume/syntect) and [two-face](https://github.com/CosmicHorrorDev/two-face) | Syntax colouring of the preview (terminal flavour): bat's engine, languages and `ansi` theme ([licenses of the language definitions](https://github.com/CosmicHorrorDev/two-face/blob/main/generated/acknowledgements_full.md)) | MIT / Apache-2.0 |
 | [Pygments](https://pygments.org) | Syntax colouring of the preview (desktop app) | BSD-2-Clause |
 | [ripgrep](https://github.com/BurntSushi/ripgrep) | Project search, when installed | Unlicense / MIT |

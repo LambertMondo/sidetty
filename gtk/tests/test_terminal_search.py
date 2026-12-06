@@ -45,5 +45,16 @@ class TerminalScrollLogicTest(unittest.TestCase):
         self.assertEqual(tl.page_scroll_target(0.0, 10.0, 24.0, 0.0, 1), 0.0)
 
 
+class ForegroundProcessLogicTest(unittest.TestCase):
+    def test_resolve_foreground_detects_exec_editor(self):
+        shells = tl.shell_comm_names("/bin/bash")
+        self.assertIsNone(tl.resolve_foreground_process(100, 100, "bash\n", shells))
+        self.assertEqual(tl.resolve_foreground_process(100, 100, "hx\n", shells), "hx")
+        self.assertEqual(tl.resolve_foreground_process(100, 100, "python3\n", shells), "python3")
+        self.assertEqual(tl.resolve_foreground_process(200, 100, "bash\n", shells), "bash")
+        self.assertEqual(tl.resolve_foreground_process(200, 100, None, shells), "?")
+        self.assertIsNone(tl.resolve_foreground_process(0, 100, "hx", shells))
+
+
 if __name__ == "__main__":
     unittest.main()

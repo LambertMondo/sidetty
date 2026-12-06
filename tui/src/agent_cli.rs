@@ -18,6 +18,7 @@ use crate::util;
 
 const MAX_CMD_ARGS: usize = 20;
 const MAX_CMD_CHARS: usize = 2000;
+const MAX_PENDING_LOG_BYTES: usize = 65_536;
 
 static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 static CAUGHT_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -207,9 +208,70 @@ fn prepare_agent_dir(id: &str) -> io::Result<(PathBuf, File)> {
     Ok((dir, log_file))
 }
 
-fn tee_stream<R: Read, W: Write>(mut reader: R, mut caller: W, log: Option<Arc<Mutex<File>>>) {
+/// Journal commun aux flux stdout (0) et stderr (1) de la commande. Chaque flux n'y écrit que
+/// des lignes entières, pour que la ligne de l'un ne coupe jamais celle de l'autre (une ligne
+/// JSON coupée serait perdue pour la vue de l'agent). Seule exception, une ligne sans fin qui
+/// dépasse `MAX_PENDING_LOG_BYTES` s'écrit par morceaux pour borner la mémoire ; tant qu'elle
+/// n'est pas terminée, les lignes de l'autre flux attendent (dans la même limite).
+struct SharedLog<W: Write> {
+    out: W,
+    pending: [Vec<u8>; 2],
+    ended: [bool; 2],
+    open_by: Option<usize>,
+}
+
+impl<W: Write> SharedLog<W> {
+    fn new(out: W) -> SharedLog<W> {
+        SharedLog { out, pending: [Vec::new(), Vec::new()], ended: [false; 2], open_by: None }
+    }
+
+    /// Ajoute `data` lu sur `stream` (`end` : le flux est fermé) et écrit ce qui peut l'être.
+    fn feed(&mut self, stream: usize, data: &[u8], end: bool) {
+        self.pending[stream].extend_from_slice(data);
+        if end {
+            self.ended[stream] = true;
+        }
+        // Le flux dont une ligne est entamée passe d'abord : s'il la termine, l'autre suit.
+        let first = self.open_by.unwrap_or(stream);
+        self.flush(first);
+        self.flush(1 - first);
+    }
+
+    fn flush(&mut self, s: usize) {
+        if self.open_by.is_some_and(|o| o != s) && self.pending[s].len() < MAX_PENDING_LOG_BYTES {
+            return;
+        }
+        if let Some(nl) = self.pending[s].iter().rposition(|&b| b == b'\n') {
+            let lines: Vec<u8> = self.pending[s].drain(..=nl).collect();
+            self.write(&lines);
+            if self.open_by == Some(s) {
+                self.open_by = None;
+            }
+        }
+        if self.ended[s] {
+            if !self.pending[s].is_empty() || self.open_by == Some(s) {
+                let mut rest = std::mem::take(&mut self.pending[s]);
+                rest.push(b'\n');
+                self.write(&rest);
+                if self.open_by == Some(s) {
+                    self.open_by = None;
+                }
+            }
+        } else if self.pending[s].len() >= MAX_PENDING_LOG_BYTES {
+            let rest = std::mem::take(&mut self.pending[s]);
+            self.write(&rest);
+            self.open_by = Some(s);
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let _ = self.out.write_all(bytes);
+        let _ = self.out.flush();
+    }
+}
+
+fn tee_stream<R: Read, W: Write>(mut reader: R, mut caller: W, log: Option<Arc<Mutex<SharedLog<File>>>>, stream: usize) {
     let mut chunk = [0u8; 4096];
-    let mut pending = Vec::new();
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
@@ -217,14 +279,9 @@ fn tee_stream<R: Read, W: Write>(mut reader: R, mut caller: W, log: Option<Arc<M
                 let data = &chunk[..n];
                 let _ = caller.write_all(data);
                 let _ = caller.flush();
-                if let Some(ref log_file) = log {
-                    pending.extend_from_slice(data);
-                    if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
-                        if let Ok(mut f) = log_file.lock() {
-                            let _ = f.write_all(&pending[..=last_nl]);
-                            let _ = f.flush();
-                        }
-                        pending.drain(..=last_nl);
+                if let Some(log) = log.as_ref() {
+                    if let Ok(mut log) = log.lock() {
+                        log.feed(stream, data, false);
                     }
                 }
             }
@@ -232,13 +289,9 @@ fn tee_stream<R: Read, W: Write>(mut reader: R, mut caller: W, log: Option<Arc<M
             Err(_) => break,
         }
     }
-    if !pending.is_empty() {
-        if let Some(ref log_file) = log {
-            if let Ok(mut f) = log_file.lock() {
-                let _ = f.write_all(&pending);
-                let _ = f.write_all(b"\n");
-                let _ = f.flush();
-            }
+    if let Some(log) = log.as_ref() {
+        if let Ok(mut log) = log.lock() {
+            log.feed(stream, &[], true);
         }
     }
 }
@@ -368,7 +421,7 @@ fn cmd_run(args: &[String]) -> i32 {
     let started_at = agents::format_rfc3339_utc(now);
 
     let (record_path, log_arc) = match prepare_agent_dir(&id) {
-        Ok((dir, log_file)) => (Some(dir.join("agent.json")), Some(Arc::new(Mutex::new(log_file)))),
+        Ok((dir, log_file)) => (Some(dir.join("agent.json")), Some(Arc::new(Mutex::new(SharedLog::new(log_file))))),
         Err(e) => {
             eprintln!("{}", i18n::trf("agent : impossible d'enregistrer l'agent ({err})", &[("err", &e.to_string())]));
             (None, None)
@@ -399,6 +452,12 @@ fn cmd_run(args: &[String]) -> i32 {
         Ok(c) => c,
         Err(e) => {
             restore_signal_handlers();
+            drop(log_arc);
+            if let Some(ref json_path) = record_path {
+                if let Some(dir) = json_path.parent() {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
             eprintln!("{}", i18n::trf("agent : impossible de lancer « {cmd} » : {err}", &[("cmd", &command[0]), ("err", &e.to_string())]));
             return if e.kind() == io::ErrorKind::NotFound { 127 } else { 126 };
         }
@@ -438,8 +497,8 @@ fn cmd_run(args: &[String]) -> i32 {
     let log_out = log_arc.clone();
     let log_err = log_arc.clone();
 
-    let t_out = stdout_pipe.map(|pipe| thread::spawn(move || tee_stream(pipe, io::stdout(), log_out)));
-    let t_err = stderr_pipe.map(|pipe| thread::spawn(move || tee_stream(pipe, io::stderr(), log_err)));
+    let t_out = stdout_pipe.map(|pipe| thread::spawn(move || tee_stream(pipe, io::stdout(), log_out, 0)));
+    let t_err = stderr_pipe.map(|pipe| thread::spawn(move || tee_stream(pipe, io::stderr(), log_err, 1)));
 
     let status = child.wait();
     CHILD_PID.store(0, Ordering::SeqCst);
@@ -922,4 +981,34 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&proj);
     }
+
+    #[test]
+    fn shared_log_writes_whole_lines_only() {
+        let mut log = SharedLog::new(Vec::new());
+        log.feed(0, b"ab", false);
+        log.feed(1, b"warn\n", false);
+        log.feed(0, b"c\nd", false);
+        assert_eq!(log.out, b"warn\nabc\n");
+        log.feed(0, b"", true);
+        assert_eq!(log.out, b"warn\nabc\nd\n");
+    }
+
+    #[test]
+    fn shared_log_long_line_keeps_other_stream_waiting() {
+        let big = vec![b'x'; MAX_PENDING_LOG_BYTES];
+        let mut log = SharedLog::new(Vec::new());
+        log.feed(0, &big, false);
+        assert_eq!(log.out, big);
+        log.feed(1, b"warn\n", false);
+        assert_eq!(log.out, big);
+        log.feed(0, b"fin}\n", false);
+        assert_eq!(log.out, [&big[..], b"fin}\nwarn\n"].concat());
+
+        let mut log = SharedLog::new(Vec::new());
+        log.feed(0, &big, false);
+        log.feed(1, b"warn\n", true);
+        log.feed(0, b"", true);
+        assert_eq!(log.out, [&big[..], b"\nwarn\n"].concat());
+    }
+
 }

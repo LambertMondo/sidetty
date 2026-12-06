@@ -274,6 +274,9 @@ class DiffView(Gtk.Box):
                 message = tr("Impossible d'afficher le diff :\n\n{err}", err=error)
                 for buffer in (self.buffer, self.left_buffer, self.right_buffer):
                     buffer.set_text(message if buffer is not self.right_buffer else "")
+                self._starts = {"unified": [], "split": []}
+                self.prev_btn.set_visible(False)
+                self.next_btn.set_visible(False)
                 return
             (text, ranges, starts), (left, left_ranges, right, right_ranges, split_starts) = result
             self._fill(self.buffer, text, ranges)

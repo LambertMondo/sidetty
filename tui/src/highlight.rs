@@ -83,6 +83,10 @@ fn piece_style(style: syntect::highlighting::Style) -> Style {
 /// chaînes sur plusieurs lignes restent justes), sans couper les lignes. Sert aux diffs. `None`
 /// si le langage de `path` n'est pas reconnu.
 pub fn highlight_lines(lines: &[&str], path: &str) -> Option<Vec<Vec<(Style, String)>>> {
+    let total_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+    if total_bytes > MAX_BYTES {
+        return None;
+    }
     let set = syntaxes();
     let syntax = syntax_for(set, path, lines.first().copied().unwrap_or(""))?;
     let mut highlighter = HighlightLines::new(syntax, theme());

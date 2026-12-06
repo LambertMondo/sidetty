@@ -1297,15 +1297,20 @@ impl App {
                             let mode_style = Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
                             buf.set_string(rect.x, rect.y, " ".repeat(rect.width as usize), mode_style);
                             let label = fit(&format!(" {} {title} ", state.symbol()), rect.width as usize);
-                            buf.set_string(rect.x, rect.y, label, mode_style);
-                        } else {
+                            buf.set_stringn(rect.x, rect.y, label, rect.width as usize, mode_style);
+                        } else if rect.width > 0 {
                             let style = if is_active { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD) } else { dim() };
                             let state_style = if state == PaneState::Idle { dim() } else { Style::new().fg(Color::Green) };
                             buf.set_string(rect.x, rect.y, "─".repeat(rect.width as usize), dim());
-                            buf.set_string(rect.x, rect.y, " ", style);
-                            buf.set_string(rect.x + 1, rect.y, state.symbol(), state_style);
-                            let label = fit(&format!(" {title} "), rect.width.saturating_sub(2) as usize);
-                            buf.set_string(rect.x + 2, rect.y, label, style);
+                            buf.set_stringn(rect.x, rect.y, " ", 1, style);
+                            if rect.width >= 2 {
+                                buf.set_stringn(rect.x + 1, rect.y, state.symbol(), (rect.width - 1) as usize, state_style);
+                            }
+                            if rect.width >= 3 {
+                                let max_w = (rect.width - 2) as usize;
+                                let label = fit(&format!(" {title} "), max_w);
+                                buf.set_stringn(rect.x + 2, rect.y, label, max_w, style);
+                            }
                         }
                         pane_area = Rect::new(rect.x, rect.y + 1, rect.width, rect.height - 1);
                     }
@@ -1401,11 +1406,16 @@ impl App {
         let path_budget = (head.width as usize).saturating_sub(close_w as usize + edit_w as usize + 2 + suffix.width());
         let shown_path = fit_start(&rel_path, path_budget);
         if head.width > close_w + 1 {
-            buf.set_string(head.x + 1, head.y, &shown_path, header_bg);
+            let max_left = head.right().saturating_sub(close_w + edit_w);
+            let avail_path = max_left.saturating_sub(head.x + 1) as usize;
+            buf.set_stringn(head.x + 1, head.y, &shown_path, avail_path, header_bg);
             if deleted {
                 let sx = head.x + 1 + shown_path.width() as u16;
-                let del_style = if focused { header_bg } else { header_bg.fg(Color::Yellow) };
-                buf.set_string(sx, head.y, &suffix, del_style);
+                let avail_suffix = max_left.saturating_sub(sx) as usize;
+                if avail_suffix > 0 {
+                    let del_style = if focused { header_bg } else { header_bg.fg(Color::Yellow) };
+                    buf.set_stringn(sx, head.y, fit(&suffix, avail_suffix), avail_suffix, del_style);
+                }
             }
         }
         if head.width >= close_w {
@@ -2120,11 +2130,14 @@ impl App {
             return;
         }
         let height = inner.height as usize;
-        if self.sel_commit < self.graph_offset {
-            self.graph_offset = self.sel_commit;
-        } else if self.sel_commit >= self.graph_offset + height {
-            self.graph_offset = (self.sel_commit + 1).saturating_sub(height);
+        let total = project.graph.len();
+        let sel = self.sel_commit.min(total.saturating_sub(1));
+        if sel < self.graph_offset {
+            self.graph_offset = sel;
+        } else if sel >= self.graph_offset + height {
+            self.graph_offset = (sel + 1).saturating_sub(height);
         }
+        self.graph_offset = self.graph_offset.min(total.saturating_sub(height));
         let Some(project) = self.project() else { return };
         let head = project.status.as_ref().and_then(|s| s.oid.clone());
         let lane_cells = project.graph_lanes * 2;
@@ -2154,7 +2167,7 @@ impl App {
             }
             spans.push(Span::raw(row.commit.subject.clone()));
             let right = vec![Span::styled(format!(" {}", util::relative_short(row.commit.date)), dim())];
-            let selected = focused && i == self.sel_commit;
+            let selected = focused && i == sel;
             lines.push(list_line(spans, right, width, selected));
             hits.push((i, Rect::new(inner.x, inner.y + (i - self.graph_offset) as u16, inner.width, 1)));
         }
@@ -2166,8 +2179,18 @@ impl App {
         let active_tab = self.project().and_then(|p| p.tabs.get(p.active_tab));
         let in_doc = matches!(active_tab, Some(Tab::Doc { .. }));
         let in_agent = matches!(active_tab, Some(Tab::Agent { .. }));
+        let editor_hint = if matches!(self.modal, Modal::PaneMode { .. }) || self.focus != Focus::Main || in_doc || in_agent {
+            None
+        } else {
+            self.active_pane()
+                .and_then(|id| self.panes.get(&id))
+                .and_then(|p| p.foreground_cached())
+                .and_then(|fg| editor::command_hint(&fg))
+        };
         let (badge, color, hints) = if let Modal::PaneMode { kind, .. } = self.modal {
             pane_mode_badge_and_hints(kind)
+        } else if let Some(hint) = editor_hint {
+            (i18n::tr(" ÉDITEUR "), ACCENT, hint)
         } else {
             status_badge_and_hints(self.focus, self.section, self.git_tab, in_doc, in_agent)
         };
@@ -2198,11 +2221,26 @@ impl App {
             render_helix_download(f, area, self.helix_dl.as_ref(), &mut self.hit);
             return;
         }
+        if let Modal::Help { scroll } = &mut self.modal {
+            let rect = centered(area, HELP_SIZE.0, HELP_SIZE.1);
+            self.hit.modal_rect = Some(rect);
+            f.render_widget(Clear, rect);
+            let b = block(i18n::tr("Aide — Sidetty"), true)
+                .title_bottom(Line::from(Span::styled(format!(" {} ", i18n::tr("Échap : fermer")), dim())).right_aligned());
+            let inner = b.inner(rect);
+            f.render_widget(b, rect);
+            let lines = help_lines();
+            let max_scroll = lines.len().saturating_sub(inner.height as usize).min(u16::MAX as usize) as u16;
+            *scroll = (*scroll).min(max_scroll);
+            f.render_widget(Paragraph::new(lines).scroll((*scroll, 0)), inner);
+            return;
+        }
         match &self.modal {
-            Modal::None | Modal::Setup(_) | Modal::PaneMode { .. } | Modal::HelixDownload => {}
+            Modal::None | Modal::Setup(_) | Modal::PaneMode { .. } | Modal::HelixDownload | Modal::Help { .. } => {}
             Modal::Palette { filter, selected, kind } => {
                 let entries = filter_entries(self.palette_entries(*kind), &filter.text);
                 let rect = centered(area, PALETTE_SIZE.0, PALETTE_SIZE.1);
+                self.hit.modal_rect = Some(rect);
                 f.render_widget(Clear, rect);
                 let title = match *kind {
                     PaletteKind::Themes => i18n::tr("Thème"),
@@ -2214,12 +2252,16 @@ impl App {
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
                 let [field, list_area] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
-                f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
+                if field.width >= 2 {
+                    f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
+                }
                 let field_input = Rect::new(field.x + 2, field.y, field.width.saturating_sub(2), 1);
                 if filter.text.is_empty() {
-                    let hint = palette_hint(*kind);
-                    f.buffer_mut().set_string(field_input.x, field_input.y, hint, dim());
-                    f.set_cursor_position(Position::new(field_input.x, field_input.y));
+                    if field_input.width > 0 {
+                        let hint = fit(palette_hint(*kind), field_input.width as usize);
+                        f.buffer_mut().set_stringn(field_input.x, field_input.y, &hint, field_input.width as usize, dim());
+                        f.set_cursor_position(Position::new(field_input.x, field_input.y));
+                    }
                 } else {
                     render_input(f, filter, field_input, true);
                 }
@@ -2322,6 +2364,7 @@ impl App {
                 let suggestions = filter_branches(branches, &branch.text);
                 let width = list_area.width as usize;
                 let height = list_area.height as usize;
+                let selected = (*selected).min(suggestions.len().saturating_sub(1));
                 let offset = selected.saturating_sub(height.saturating_sub(1));
                 let mut lines = Vec::new();
                 if *loading {
@@ -2341,7 +2384,7 @@ impl App {
                             vec![Span::raw("  "), Span::styled(br.name.clone(), name_style)],
                             right,
                             width,
-                            branch_active && i == *selected,
+                            branch_active && i == selected,
                         ));
                     }
                 }
@@ -2357,6 +2400,7 @@ impl App {
                 let [list_area, help] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
                 let width = list_area.width as usize;
                 let height = list_area.height as usize;
+                let selected = (*selected).min(list.len().saturating_sub(1));
                 let offset = selected.saturating_sub(height.saturating_sub(1));
                 let mut lines = Vec::new();
                 if *loading {
@@ -2386,7 +2430,7 @@ impl App {
                             vec![Span::styled("⎇ ", dim()), Span::styled(label, name_style)],
                             right,
                             width,
-                            i == *selected,
+                            i == selected,
                         ));
                     }
                 }
@@ -2410,17 +2454,23 @@ impl App {
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
                 let [field, list_area, help] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(2)]).areas(inner);
-                f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
+                if field.width >= 2 {
+                    f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
+                }
                 let field_input = Rect::new(field.x + 2, field.y, field.width.saturating_sub(2), 1);
                 if filter.text.is_empty() {
-                    f.buffer_mut().set_string(field_input.x, field_input.y, branches_hint(), dim());
-                    f.set_cursor_position(Position::new(field_input.x, field_input.y));
+                    if field_input.width > 0 {
+                        let hint = fit(branches_hint(), field_input.width as usize);
+                        f.buffer_mut().set_stringn(field_input.x, field_input.y, &hint, field_input.width as usize, dim());
+                        f.set_cursor_position(Position::new(field_input.x, field_input.y));
+                    }
                 } else {
                     render_input(f, filter, field_input, true);
                 }
                 let visible = filter_branches(list, &filter.text);
                 let width = list_area.width as usize;
                 let height = list_area.height as usize;
+                let selected = (*selected).min(visible.len().saturating_sub(1));
                 let offset = selected.saturating_sub(height.saturating_sub(1));
                 let mut lines = Vec::new();
                 if *loading {
@@ -2460,7 +2510,7 @@ impl App {
                         vec![mark, Span::styled(branch.name.clone(), name_style), Span::raw("  "), Span::styled(branch.subject.clone(), dim())],
                         right,
                         width,
-                        i == *selected,
+                        i == selected,
                     ));
                 }
                 f.render_widget(Paragraph::new(lines), list_area);
@@ -2486,6 +2536,7 @@ impl App {
             }
             Modal::Error { title, body, scroll } => {
                 let rect = centered(area, 90, 16);
+                self.hit.modal_rect = Some(rect);
                 f.render_widget(Clear, rect);
                 let b = Block::bordered()
                     .border_type(BorderType::Rounded)
@@ -2495,15 +2546,6 @@ impl App {
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
                 f.render_widget(Paragraph::new(body.clone()).wrap(Wrap { trim: false }).scroll((*scroll, 0)), inner);
-            }
-            Modal::Help => {
-                let rect = centered(area, HELP_SIZE.0, HELP_SIZE.1);
-                f.render_widget(Clear, rect);
-                let b = block(i18n::tr("Aide — Sidetty"), true)
-                    .title_bottom(Line::from(Span::styled(format!(" {} ", i18n::tr("Échap : fermer")), dim())).right_aligned());
-                let inner = b.inner(rect);
-                f.render_widget(b, rect);
-                f.render_widget(Paragraph::new(help_lines()), inner);
             }
             Modal::Instructions { targets, selected } => {
                 let rect = centered(area, INSTRUCTIONS_SIZE.0, INSTRUCTIONS_SIZE.1);
@@ -2676,11 +2718,16 @@ impl App {
                 let inner = b.inner(rect);
                 f.render_widget(b, rect);
                 let [field, list_area] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
-                f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
+                if field.width >= 2 {
+                    f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
+                }
                 let field_input = Rect::new(field.x + 2, field.y, field.width.saturating_sub(2), 1);
                 if filter.text.is_empty() {
-                    f.buffer_mut().set_string(field_input.x, field_input.y, quick_open_hint(), dim());
-                    f.set_cursor_position(Position::new(field_input.x, field_input.y));
+                    if field_input.width > 0 {
+                        let hint = fit(quick_open_hint(), field_input.width as usize);
+                        f.buffer_mut().set_stringn(field_input.x, field_input.y, &hint, field_input.width as usize, dim());
+                        f.set_cursor_position(Position::new(field_input.x, field_input.y));
+                    }
                 } else {
                     render_input(f, filter, field_input, true);
                 }
@@ -2748,11 +2795,16 @@ impl App {
                     return;
                 }
                 let [field, info_area, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
-                f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
+                if field.width >= 2 {
+                    f.buffer_mut().set_string(field.x, field.y, "› ", Style::new().fg(ACCENT));
+                }
                 let field_input = Rect::new(field.x + 2, field.y, field.width.saturating_sub(2), 1);
                 if input.text.is_empty() {
-                    f.buffer_mut().set_string(field_input.x, field_input.y, project_search_hint(), dim());
-                    f.set_cursor_position(Position::new(field_input.x, field_input.y));
+                    if field_input.width > 0 {
+                        let hint = fit(project_search_hint(), field_input.width as usize);
+                        f.buffer_mut().set_stringn(field_input.x, field_input.y, &hint, field_input.width as usize, dim());
+                        f.set_cursor_position(Position::new(field_input.x, field_input.y));
+                    }
                 } else {
                     render_input(f, input, field_input, true);
                 }
@@ -3323,6 +3375,15 @@ fn setup_editor_label(setup: &SetupState, idx: usize) -> String {
             };
             format!("{} — {sub}", i18n::tr("Automatique"))
         }
+        EditorChoiceKind::Nano => {
+            let status = if choice.installed {
+                i18n::tr("installé")
+            } else {
+                i18n::tr("non installé")
+            };
+            let bin = choice.command.as_deref().unwrap_or("nano");
+            format!("{} — {bin} · {status}", i18n::tr("nano (recommandé)"))
+        }
         EditorChoiceKind::Helix => {
             let status = if choice.installed {
                 i18n::tr("installé")
@@ -3330,7 +3391,7 @@ fn setup_editor_label(setup: &SetupState, idx: usize) -> String {
                 i18n::tr("non installé")
             };
             let bin = choice.command.as_deref().unwrap_or("hx");
-            format!("{} — {bin} · {status}", i18n::tr("Helix (recommandé)"))
+            format!("{} — {bin} · {status}", i18n::tr("Helix (modal)"))
         }
         EditorChoiceKind::Current => {
             format!("{} — {}", i18n::tr("Garder la valeur actuelle"), choice.command.as_deref().unwrap_or(""))
@@ -3379,7 +3440,7 @@ fn render_setup_editor(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &
     let hint_text = if setup.helix_install_needed() {
         Some(setup_helix_install_text(setup.distro.as_deref(), setup.helix_download))
     } else {
-        None
+        setup.selected_editor_hint().map(String::from)
     };
     let hint_h: u16 = hint_text
         .as_deref()
@@ -3998,7 +4059,7 @@ mod tests {
                     Some("ubuntu".into()),
                 );
                 state.step = Step::Editor;
-                state.editor_idx = 1; // Helix absent → affiche la commande d'installation
+                state.editor_idx = 1; // nano (recommandé) → affiche le guide de commandes
                 let mut hit = HitMap::default();
                 let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 30)).unwrap();
                 let now = state.opened_at + setup::LOGO_ANIM_DURATION;
@@ -4010,6 +4071,21 @@ mod tests {
                     .unwrap();
                 let card = card_out.expect("assistant 72×30 doit dessiner la carte");
                 assert_eq!(hit.setup_items.len(), state.editor_choices.len(), "{lang:?} tous les choix d'éditeur doivent tenir dans 72×30");
+                let buf = terminal.backend().buffer();
+                let screen: String = (card.y..card.bottom())
+                    .map(|row| (card.x..card.right()).map(|col| buf[(col, row)].symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(screen.contains("Ctrl+S"), "{lang:?} le guide de commandes de nano doit apparaître : {screen}");
+
+                state.editor_idx = 2; // Helix absent → affiche la commande d'installation
+                hit = HitMap::default();
+                terminal
+                    .draw(|f| {
+                        card_out = render_setup(f, f.area(), &mut state, &mut hit, now);
+                    })
+                    .unwrap();
+                let card = card_out.expect("assistant 72×30 doit dessiner la carte");
                 let buf = terminal.backend().buffer();
                 let screen: String = (card.y..card.bottom())
                     .map(|row| (card.x..card.right()).map(|col| buf[(col, row)].symbol()).collect::<String>())
@@ -4206,7 +4282,8 @@ mod tests {
                             );
                             state.step = step;
                             if step == Step::Editor && with_items {
-                                state.editor_idx = 1; // Helix absent → affiche l'indice d'installation
+                                // nano en 1 (guide commandes), Helix absent en 2 (indice d'installation)
+                                state.editor_idx = 2;
                             }
                             let mut hit = HitMap::default();
                             let backend = TestBackend::new(w, h);

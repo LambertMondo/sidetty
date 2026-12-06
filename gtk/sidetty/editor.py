@@ -1,4 +1,4 @@
-"""Ouverture d'un fichier dans l'éditeur de l'utilisateur (Helix par défaut).
+"""Ouverture d'un fichier dans l'éditeur de l'utilisateur (nano par défaut, sinon Helix).
 
 Bibliothèque standard uniquement, sans dépendance à GTK/gi. Même logique que
 `tui/src/editor.rs`, vérifiée sur les mêmes données (`tests/fixtures/editor/cases.toml`).
@@ -9,19 +9,21 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import shlex
 import shutil
 import stat
 import tarfile
+import tempfile
 import threading
 import urllib.request
 
 from .i18n import tr
 
 _SAFE_SHELL_EXTRA = frozenset("_+:,./-")
-_REUSE_UNSAFE = frozenset("'\"\\%#|`")
+_REUSE_UNSAFE = frozenset("'\"\\%#|`*?[]${};")
 
 
 @dataclass(frozen=True)
@@ -71,13 +73,11 @@ def in_path(program: str) -> bool:
     return False
 
 
-def resolve(
+def _explicit_editor(
     config: Sequence[str] | None,
     visual: str | None = None,
     env_editor: str | None = None,
-    in_path_fn: Callable[[str], bool] | None = None,
 ) -> list[str] | None:
-    """Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis Helix dans le `PATH`."""
     if config:
         return list(config)
     for var in (visual, env_editor):
@@ -89,17 +89,57 @@ def resolve(
             continue
         if argv:
             return argv
+    return None
+
+
+def resolve(
+    config: Sequence[str] | None,
+    visual: str | None = None,
+    env_editor: str | None = None,
+    in_path_fn: Callable[[str], bool] | None = None,
+) -> list[str] | None:
+    """Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis `nano` ou Helix dans le `PATH`."""
+    explicit = _explicit_editor(config, visual, env_editor)
+    if explicit is not None:
+        return explicit
     check = in_path_fn if in_path_fn is not None else in_path
-    for name in ("hx", "helix"):
+    for name in ("nano", "hx", "helix"):
         if check(name):
             return [name]
     return None
 
 
+def resolve_with_managed(
+    config: Sequence[str] | None,
+    visual: str | None,
+    env_editor: str | None,
+    managed: str | None,
+    in_path_fn: Callable[[str], bool] | None = None,
+) -> list[str] | None:
+    """Résout l'éditeur en tenant compte du Helix téléchargé par sidetty :
+    un réglage explicite (`editor`, `$VISUAL`, `$EDITOR`) reste prioritaire ; sans réglage,
+    un Helix déjà installé par sidetty passe avant `nano` (un Helix du `PATH` restant prioritaire)."""
+    check = in_path_fn if in_path_fn is not None else in_path
+    explicit = _explicit_editor(config, visual, env_editor)
+    if explicit is not None:
+        return with_managed_helix(explicit, managed, check)
+    if managed is not None:
+        for name in ("hx", "helix"):
+            if check(name):
+                return [name]
+        return [managed]
+    return resolve(None, None, None, check)
+
+
 def resolve_from_env(config: Sequence[str] | None) -> list[str] | None:
     """Éditeur résolu avec l'environnement réel du processus, Helix téléchargé par sidetty compris."""
-    resolved = resolve(config, os.environ.get("VISUAL"), os.environ.get("EDITOR"), in_path)
-    return with_managed_helix(resolved, managed_hx_from_env(), in_path)
+    return resolve_with_managed(
+        config,
+        os.environ.get("VISUAL"),
+        os.environ.get("EDITOR"),
+        managed_hx_from_env(),
+        in_path,
+    )
 
 
 # ------------------------------------------------------------------ #
@@ -170,6 +210,9 @@ def helix_available() -> bool:
     return in_path("hx") or in_path("helix") or managed_hx_from_env() is not None
 
 
+_HELIX_INSTALL_LOCK = threading.Lock()
+
+
 class DownloadCancelled(OSError):
     """Téléchargement de Helix arrêté à la demande de l'utilisateur."""
 
@@ -189,11 +232,14 @@ def download_helix(
         raise OSError(tr("Pas de version officielle de Helix pour cette machine ({arch})", arch=arch))
     asset, sha256, total = found
     report = progress or (lambda *_args: None)
-    final_dir = managed_helix_dir(os.environ.get("XDG_DATA_HOME"), os.environ.get("HOME", ""))
+    data_home = os.environ.get("XDG_DATA_HOME")
+    home = os.environ.get("HOME")
+    if not (data_home and data_home.startswith("/")) and not home:
+        raise OSError("HOME")
+    final_dir = managed_helix_dir(data_home, home or "")
     root = os.path.dirname(final_dir)
-    tmp = os.path.join(root, f".download-{os.getpid()}")
-    shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp)
+    os.makedirs(root, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=f".download-{os.getpid()}-", dir=root)
 
     def check_cancel():
         if cancel is not None and cancel.is_set():
@@ -215,7 +261,7 @@ def download_helix(
                     report("download", min(done, total), total)
         except DownloadCancelled:
             raise
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise OSError(tr("Téléchargement de Helix impossible : vérifie ta connexion.")) from exc
         report("verify")
         digest = hashlib.sha256()
@@ -237,8 +283,10 @@ def download_helix(
             raise OSError(tr("Archive de Helix illisible : extraction impossible."))
         # S'assure que `hx` est exécutable, quels que soient les droits notés dans l'archive.
         os.chmod(hx, 0o755)
-        shutil.rmtree(final_dir, ignore_errors=True)
-        os.rename(top, final_dir)
+        with _HELIX_INSTALL_LOCK:
+            check_cancel()
+            shutil.rmtree(final_dir, ignore_errors=True)
+            os.rename(top, final_dir)
         return os.path.join(final_dir, "hx")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -281,6 +329,8 @@ def with_helix_theme(argv: list[str], managed: str | None, user_config: bool) ->
     Helix prend alors le thème « sidetty ». Sinon, la commande reste telle quelle."""
     if managed is None or user_config or not argv or argv[0] != managed:
         return list(argv)
+    if any(arg in ("-c", "--config") or arg.startswith("--config=") for arg in argv[1:]):
+        return list(argv)
     root = os.path.dirname(os.path.dirname(managed))
     return [argv[0], "-c", os.path.join(root, "config.toml"), *argv[1:]]
 
@@ -321,6 +371,92 @@ def apply_helix_theme(argv: list[str]) -> list[str]:
     except OSError:
         return list(argv)
     return themed
+
+
+# ------------------------------------------------------------------ #
+# Réglages confort pour nano et rappel de commandes des éditeurs
+# ------------------------------------------------------------------ #
+
+
+def user_nano_configs(config_home: str | None, home: str) -> list[str]:
+    """Fichiers de configuration de nano de l'utilisateur (`~/.nanorc` et `$XDG_CONFIG_HOME/nano/nanorc`)."""
+    base = config_home if config_home and config_home.startswith("/") else os.path.join(home, ".config")
+    return [os.path.join(home, ".nanorc"), os.path.join(base, "nano", "nanorc")]
+
+
+def with_nano_defaults(argv: list[str], user_config: bool) -> list[str]:
+    """Ajoute `-l -m -i` (numéros de ligne, souris, indentation auto) quand la commande lance
+    `nano` sans options et que l'utilisateur n'a pas de configuration nano à lui. Sans `-f`,
+    `/etc/nanorc` reste lu : la coloration syntaxique du système reste active."""
+    if user_config or len(argv) != 1 or _program_name(argv) != "nano":
+        return list(argv)
+    return [argv[0], "-l", "-m", "-i"]
+
+
+def apply_nano_defaults(argv: list[str]) -> list[str]:
+    """`with_nano_defaults` avec l'environnement réel."""
+    if len(argv) != 1 or _program_name(argv) != "nano":
+        return list(argv)
+    home = os.environ.get("HOME", "")
+    config_home = os.environ.get("XDG_CONFIG_HOME")
+    if home:
+        user_config = any(os.path.isfile(path) for path in user_nano_configs(config_home, home))
+    elif config_home and config_home.startswith("/"):
+        user_config = os.path.isfile(os.path.join(config_home, "nano", "nanorc"))
+    else:
+        user_config = False
+    return with_nano_defaults(argv, user_config)
+
+
+def has_nano_multibuffer(argv: Sequence[str]) -> bool:
+    """Vrai si `argv` lance `nano` avec l'option `-F` / `--multibuffer`."""
+    if _program_name(argv) != "nano":
+        return False
+    for arg in argv[1:]:
+        if arg == "--":
+            break
+        if arg == "--multibuffer":
+            return True
+        if arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            if arg[1] not in "CJQTXYfors" and "F" in arg[1:]:
+                return True
+    return False
+
+
+def with_nano_multibuffer(argv: Sequence[str], reuse: bool) -> list[str]:
+    """Ajoute `-F` (`--multibuffer`) à `nano` quand `editor_reuse` est actif, afin que `Ctrl+R`
+    ouvre chaque fichier dans un nouvel espace sans jamais l'insérer dans le fichier en cours."""
+    out = list(argv)
+    if not reuse or _program_name(out) != "nano" or has_nano_multibuffer(out):
+        return out
+    return [out[0], "-F", *out[1:]]
+
+
+def command_hint(program: str | None) -> str | None:
+    """Court rappel des commandes essentielles de l'éditeur, traduit (`None` si inconnu)."""
+    if not program:
+        return None
+    raw = program.strip()
+    if not raw:
+        return None
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        parts = raw.split()
+    name = _program_name(parts)
+    if name == "nano":
+        return tr("nano : Ctrl+S enregistrer · Ctrl+X quitter · Ctrl+W chercher · Alt+u annuler · Ctrl+G aide")
+    if _is_helix(name):
+        return tr("Helix : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter · Espace menu")
+    if name in ("nvim", "vim", "vi"):
+        return tr("Vim : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter · / chercher")
+    if name == "micro":
+        return tr("micro : Ctrl+S enregistrer · Ctrl+Q quitter · Ctrl+F chercher · Ctrl+Z annuler")
+    if name == "emacs":
+        return tr("Emacs : Ctrl+X Ctrl+S enregistrer · Ctrl+X Ctrl+C quitter · Ctrl+S chercher")
+    if name == "kak":
+        return tr("Kakoune : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter")
+    return None
 
 
 def build_argv(editor: Sequence[str], target: Target) -> list[str]:
@@ -371,6 +507,8 @@ def process_names(editor: Sequence[str]) -> tuple[str, ...]:
     name = _program_name(editor)
     if name in ("hx", "helix"):
         return ("hx", "helix")
+    if name == "nano":
+        return ("nano",)
     if name == "nvim":
         return ("nvim",)
     if name == "vim":
@@ -380,13 +518,59 @@ def process_names(editor: Sequence[str]) -> tuple[str, ...]:
     return ()
 
 
+def nano_reuse_steps(editor: Sequence[str], target: Target, same_file: bool = False) -> list[bytes] | None:
+    """Séquences d'octets à envoyer à un `nano -F` déjà ouvert pour ouvrir `target` (ou aller à sa
+    ligne si c'est déjà le fichier courant). `None` si l'éditeur n'est pas `nano` ou si le chemin
+    contient un caractère de contrôle."""
+    if _program_name(editor) != "nano":
+        return None
+    file = target.file
+    if not file or any(ord(c) < 0x20 or ord(c) == 0x7F for c in file):
+        return None
+    goto: bytes | None = None
+    if target.line is not None:
+        pos = f"{target.line},{target.col}" if target.col is not None else str(target.line)
+        goto = f"\x1f{pos}\r".encode("utf-8")
+    if same_file:
+        return [b"\x03", goto] if goto is not None else []
+    steps = [b"\x03", b"\x12" + file.encode("utf-8") + b"\r"]
+    if goto is not None:
+        steps.append(goto)
+    return steps
+
+
+def nano_title_shows(title: str, file: str) -> bool:
+    """Vrai si la barre de titre de nano (`title`, première ligne de son écran) affiche `file`, le
+    chemin tel que sidetty l'a passé à nano : le tampon courant est alors ce fichier. nano y tronque
+    à gauche (`...`) un chemin trop long ; il faut alors en voir au moins le dernier dossier."""
+    if not file:
+        return False
+    row = title.rstrip()
+    start = row.find(file)
+    while start != -1:
+        end = start + len(file)
+        if (start == 0 or row[start - 1] == " ") and (end == len(row) or row[end] == " "):
+            return True
+        start = row.find(file, start + 1)
+    base = len(file.rsplit("/", 1)[-1])
+    for mark in ("...", "…"):
+        if row.startswith(mark):
+            rest = row[len(mark):]
+            for k in range(min(len(rest), len(file)), base, -1):
+                if (k == len(rest) or rest[k] == " ") and file.endswith(rest[:k]):
+                    return True
+    return False
+
+
 def reuse_command(editor: Sequence[str], target: Target) -> str | None:
     """Commande à taper (après Échap, sans Entrée) dans un éditeur déjà ouvert ; None si impossible."""
     file = target.file
-    if any(c.isspace() or c in _REUSE_UNSAFE for c in file):
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F or c in _REUSE_UNSAFE for c in file):
         return None
     name = _program_name(editor)
     if _is_helix(name):
+        if ":" in file:
+            return None
         if target.line is not None and target.col is not None:
             return f":open {file}:{target.line}:{target.col}"
         if target.line is not None:

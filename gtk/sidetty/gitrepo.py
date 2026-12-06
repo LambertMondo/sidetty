@@ -6,6 +6,8 @@ prendre le verrou de l'index pendant que l'utilisateur (ou Claude) lance git.
 """
 
 import os
+import signal
+import stat
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -37,29 +39,41 @@ def _git_env():
 
 def run_git(args, cwd, input=None, timeout=30, check=True):
     cmd = ["git", "-c", "core.quotepath=off", "-c", "color.ui=false", *args]
-    kwargs = dict(
-        cwd=cwd,
-        capture_output=True,
-        timeout=timeout,
-        env=_git_env(),
-        # Pas de terminal de contrôle : ssh/gpg ne peuvent pas bloquer en
-        # attendant une saisie dans le terminal qui a lancé Sidetty.
-        start_new_session=True,
-    )
-    if input is None:
-        kwargs["stdin"] = subprocess.DEVNULL
-    else:
-        kwargs["input"] = input
     try:
-        proc = subprocess.run(cmd, **kwargs)
-    except subprocess.TimeoutExpired:
-        raise GitError(tr("{label} : délai dépassé ({secs} s).", label=f"git {args[0]}", secs=timeout)) from None
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.DEVNULL if input is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_git_env(),
+            # Pas de terminal de contrôle : ssh/gpg ne peuvent pas bloquer en
+            # attendant une saisie dans le terminal qui a lancé Sidetty, et
+            # os.killpg permet de tuer tout le groupe au délai dépassé.
+            start_new_session=True,
+        )
     except OSError as exc:
         raise GitError(tr("Impossible de lancer git dans {cwd} : {err}", cwd=cwd, err=exc.strerror)) from None
-    if check and proc.returncode != 0:
-        message = (proc.stderr or proc.stdout).decode("utf-8", "replace").strip()
-        raise GitError(message or tr("git {what} a échoué (code {code}).", what=args[0], code=proc.returncode))
-    return proc
+    try:
+        stdout, stderr = proc.communicate(input=input, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        proc.wait()
+        raise GitError(tr("{label} : délai dépassé ({secs} s).", label=f"git {args[0]}", secs=timeout)) from None
+    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    if check and result.returncode != 0:
+        message = (result.stderr or result.stdout).decode("utf-8", "replace").strip()
+        raise GitError(message or tr("git {what} a échoué (code {code}).", what=args[0], code=result.returncode))
+    return result
 
 
 def _decode(data):
@@ -562,12 +576,15 @@ class Repo:
         if change.group == "untracked":
             full = os.path.join(self.root, change.path)
             try:
-                size = os.path.getsize(full)
+                st = os.lstat(full)
             except OSError:
-                size = 0
-            if size > MAX_OUTPUT_CHARS:
-                return tr("Fichier non suivi trop volumineux pour l'aperçu ({size} Kio).", size=size // 1024) + "\n"
-            out = self.git("diff", "--no-index", "--no-color", "--", "/dev/null", change.path, check=False)
+                st = None
+            if st is not None:
+                if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+                    return tr("(aucune différence de contenu : changement de mode ou de type)") + "\n"
+                if stat.S_ISREG(st.st_mode) and st.st_size > MAX_OUTPUT_CHARS:
+                    return tr("Fichier non suivi trop volumineux pour l'aperçu ({size} Kio).", size=st.st_size // 1024) + "\n"
+            out = self.git("diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", change.path, check=False)
             return self._limit(out) or tr("(fichier vide)") + "\n"
         args = ["diff", "--no-color", "--no-ext-diff", "-M"]
         if change.group == "staged":
@@ -582,7 +599,7 @@ class Repo:
         out = self.git(
             "show", "--no-color", "--no-ext-diff", "-M", "--patch-with-stat",
             "--diff-merges=first-parent", f"--date=format:{date_fmt}",
-            f"--format={fmt}", sha,
+            f"--format={fmt}", sha, "--",
         )
         return self._limit(out)
 

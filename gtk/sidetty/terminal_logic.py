@@ -1,9 +1,50 @@
 """Logique pure pour l'historique des terminaux : repère de défilement et recherche (sans gi)."""
 
+import os
+
 PCRE2_UTF = 0x00080000
 PCRE2_UCP = 0x00020000
 PCRE2_MULTILINE = 0x00000400
 PCRE2_CASELESS = 0x00000008
+
+# Noms de shells courants (tronqués à 15 caractères comme `/proc/<pid>/comm`).
+_KNOWN_SHELLS = frozenset((
+    "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "tcsh", "csh",
+    "nu", "elvish", "xonsh", "pwsh", "mksh", "oksh",
+))
+
+
+def shell_comm_names(shell: str | None) -> frozenset[str]:
+    """Noms `/proc/<pid>/comm` qui correspondent au shell lancé, pour distinguer le shell au repos
+    d'un programme lancé par `exec` (ex. `exec hx`, `exec python3`)."""
+    names = set(_KNOWN_SHELLS)
+    if shell:
+        base = os.path.basename(shell)
+        if base:
+            names.add(base[:15])
+        try:
+            real_base = os.path.basename(os.path.realpath(shell))
+            if real_base:
+                names.add(real_base[:15])
+        except OSError:
+            pass
+    return frozenset(names)
+
+
+def resolve_foreground_process(
+    pgrp: int, child_pid: int, comm: str | None, shell_comms: frozenset[str]
+) -> str | None:
+    """Déduit le nom du programme au premier plan depuis `tcgetpgrp` et `/proc/<pgrp>/comm`.
+    Quand `exec` remplace le shell (ex. `exec hx`), `pgrp == child_pid` mais `comm` n'est plus
+    le shell : on renvoie alors le nom du programme au lieu de `None`."""
+    if pgrp <= 0:
+        return None
+    cleaned = comm.strip() if comm else ""
+    if pgrp == child_pid:
+        if not cleaned or cleaned in shell_comms:
+            return None
+        return cleaned
+    return cleaned or "?"
 
 
 def scroll_offset_lines(upper: float, page_size: float, value: float) -> int:

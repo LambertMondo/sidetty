@@ -7,6 +7,7 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from . import agents, i18n
 
 MAX_CMD_ARGS = 20
 MAX_CMD_CHARS = 2000
+MAX_PENDING_LOG_BYTES = 65_536
 PR_SET_PDEATHSIG = 1
 
 _LIBC = None
@@ -157,8 +159,60 @@ def _prepare_agent_dir(agent_id: str) -> tuple[Path, int]:
     return sub, fd
 
 
-def _tee_stream(pipe, caller_stream, log_file, lock: threading.Lock | None) -> None:
-    pending = bytearray()
+class _SharedLog:
+    """Journal commun aux flux stdout et stderr de la commande. Chaque flux n'y écrit que des
+    lignes entières, pour que la ligne de l'un ne coupe jamais celle de l'autre (une ligne JSON
+    coupée serait perdue pour la vue de l'agent). Seule exception, une ligne sans fin qui dépasse
+    `MAX_PENDING_LOG_BYTES` s'écrit par morceaux pour borner la mémoire ; tant qu'elle n'est pas
+    terminée, les lignes de l'autre flux attendent (dans la même limite)."""
+
+    def __init__(self, file) -> None:
+        self.file = file
+        self.lock = threading.Lock()
+        self._pending: dict[str, bytearray] = {}
+        self._ended: set[str] = set()
+        self._open_by: str | None = None
+
+    def feed(self, stream: str, data: bytes = b"", end: bool = False) -> None:
+        """Ajoute `data` lu sur `stream` (`end` : le flux est fermé) et écrit ce qui peut l'être."""
+        with self.lock:
+            self._pending.setdefault(stream, bytearray()).extend(data)
+            if end:
+                self._ended.add(stream)
+            # Le flux dont une ligne est entamée passe d'abord : s'il la termine, les autres suivent.
+            for name in sorted(self._pending, key=lambda n: n != self._open_by):
+                self._flush(name)
+
+    def _flush(self, name: str) -> None:
+        buf = self._pending[name]
+        if self._open_by not in (None, name) and len(buf) < MAX_PENDING_LOG_BYTES:
+            return
+        nl = buf.rfind(b"\n")
+        if nl != -1:
+            self._write(bytes(buf[: nl + 1]))
+            del buf[: nl + 1]
+            if self._open_by == name:
+                self._open_by = None
+        if name in self._ended:
+            if buf or self._open_by == name:
+                self._write(bytes(buf) + b"\n")
+                buf.clear()
+                if self._open_by == name:
+                    self._open_by = None
+        elif len(buf) >= MAX_PENDING_LOG_BYTES:
+            self._write(bytes(buf))
+            buf.clear()
+            self._open_by = name
+
+    def _write(self, data: bytes) -> None:
+        try:
+            self.file.write(data)
+            self.file.flush()
+        except OSError:
+            pass
+
+
+def _tee_stream(pipe, caller_stream, log: _SharedLog | None, name: str) -> None:
     try:
         while True:
             chunk = pipe.read(4096)
@@ -169,26 +223,11 @@ def _tee_stream(pipe, caller_stream, log_file, lock: threading.Lock | None) -> N
                 caller_stream.flush()
             except OSError:
                 pass
-            if log_file is not None and lock is not None:
-                pending.extend(chunk)
-                nl = pending.rfind(b"\n")
-                if nl != -1:
-                    with lock:
-                        try:
-                            log_file.write(pending[: nl + 1])
-                            log_file.flush()
-                        except OSError:
-                            pass
-                    del pending[: nl + 1]
+            if log is not None:
+                log.feed(name, chunk)
     finally:
-        if pending and log_file is not None and lock is not None:
-            with lock:
-                try:
-                    log_file.write(pending)
-                    log_file.write(b"\n")
-                    log_file.flush()
-                except OSError:
-                    pass
+        if log is not None:
+            log.feed(name, end=True)
         try:
             pipe.close()
         except OSError:
@@ -306,12 +345,12 @@ def _cmd_run(args: list[str]) -> int:
 
     record_path = None
     log_file = None
-    log_lock = None
+    shared_log = None
     try:
         sub_dir, fd = _prepare_agent_dir(agent_id)
         record_path = sub_dir / "agent.json"
         log_file = os.fdopen(fd, "wb")
-        log_lock = threading.Lock()
+        shared_log = _SharedLog(log_file)
     except OSError as exc:
         sys.stderr.write(i18n.tr("agent : impossible d'enregistrer l'agent ({err})", err=exc) + "\n")
 
@@ -353,6 +392,8 @@ def _cmd_run(args: list[str]) -> int:
             signal.signal(sig, prev)
         if log_file is not None:
             log_file.close()
+        if record_path is not None:
+            shutil.rmtree(record_path.parent, ignore_errors=True)
         sys.stderr.write(i18n.tr("agent : impossible de lancer « {cmd} » : {err}", cmd=command[0], err=exc) + "\n")
         return 127 if isinstance(exc, FileNotFoundError) else 126
 
@@ -385,12 +426,12 @@ def _cmd_run(args: list[str]) -> int:
 
     t_out = threading.Thread(
         target=_tee_stream,
-        args=(proc.stdout, sys.stdout.buffer, log_file, log_lock),
+        args=(proc.stdout, sys.stdout.buffer, shared_log, "stdout"),
         daemon=True,
     )
     t_err = threading.Thread(
         target=_tee_stream,
-        args=(proc.stderr, sys.stderr.buffer, log_file, log_lock),
+        args=(proc.stderr, sys.stderr.buffer, shared_log, "stderr"),
         daemon=True,
     )
     t_out.start()

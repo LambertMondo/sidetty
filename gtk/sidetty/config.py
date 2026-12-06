@@ -1,9 +1,11 @@
 """Réglages (config.toml, écrit à la main) et état (state.json, géré par l'app)."""
 
 import json
+import math
 import os
 import shlex
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -46,6 +48,8 @@ def _migrate_old_config():
 
 
 _migrate_old_config()
+
+MAX_POLL_INTERVAL = 3600  # secondes entre deux sondages git, au plus
 
 DEFAULT_SETTINGS = {
     # Police du terminal ; vide = police à chasse fixe du système.
@@ -141,6 +145,16 @@ def load_settings(config_dir=None):
     else:
         print(tr("sidetty : language invalide : utilisation de « auto »"), file=sys.stderr)
         settings["language"] = "auto"
+    raw_scrollback = settings.get("scrollback")
+    if isinstance(raw_scrollback, bool) or not isinstance(raw_scrollback, int) or raw_scrollback < 1:
+        settings["scrollback"] = DEFAULT_SETTINGS["scrollback"]
+    # Même règle que la TUI : 0 (ou un type invalide) = valeur par défaut, sinon borné entre 1 s
+    # et `MAX_POLL_INTERVAL` (au-delà, `GLib.timeout_add_seconds` déborderait au démarrage).
+    raw_poll = settings.get("poll_interval")
+    if isinstance(raw_poll, bool) or not isinstance(raw_poll, int) or raw_poll == 0:
+        settings["poll_interval"] = DEFAULT_SETTINGS["poll_interval"]
+    else:
+        settings["poll_interval"] = min(max(raw_poll, 1), MAX_POLL_INTERVAL)
     if not isinstance(settings.get("agents"), bool):
         settings["agents"] = DEFAULT_SETTINGS["agents"]
     raw_retention = settings.get("agents_retention_days")
@@ -250,6 +264,40 @@ def load_settings(config_dir=None):
     return settings
 
 
+def safe_float(value, default, *, min_value=None, max_value=None):
+    """Convertit une valeur JSON en flottant fini borné ; renvoie `default` sinon."""
+    if isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(num):
+        return default
+    if min_value is not None and num < min_value:
+        num = min_value
+    if max_value is not None and num > max_value:
+        num = max_value
+    return num
+
+
+def safe_int(value, default, *, min_value=None, max_value=None):
+    """Convertit une valeur JSON en entier borné (sans OverflowError sur inf/1e999) ; renvoie `default` sinon."""
+    if isinstance(value, bool):
+        return default
+    try:
+        if isinstance(value, float) and not math.isfinite(value):
+            return default
+        num = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if min_value is not None and num < min_value:
+        num = min_value
+    if max_value is not None and num > max_value:
+        num = max_value
+    return num
+
+
 class State:
     """Petit magasin clé/valeur persistant (projets, tailles, préférences d'UI)."""
 
@@ -258,7 +306,8 @@ class State:
         self.path = self._dir / "state.json"
         self.data = {}
         try:
-            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            self.data = loaded if isinstance(loaded, dict) else {}
         except (OSError, ValueError):
             self.data = {}
 
@@ -269,10 +318,20 @@ class State:
         self.data[key] = value
 
     def save(self):
+        tmp = None
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=self._dir)
+            tmp = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(self.data, indent=2, ensure_ascii=False))
             tmp.replace(self.path)
+            tmp = None
         except OSError as exc:
             print(tr("sidetty : impossible d'enregistrer l'état ({err})", err=exc), file=sys.stderr)
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass

@@ -282,8 +282,15 @@ pub fn display_snippet(m: &Match, pattern: &str, regex: bool) -> (String, Vec<(u
         let start = m.col.saturating_sub(1);
         let pat_chars: Vec<char> = pattern.chars().collect();
         let end = start + pat_chars.len();
-        if end <= chars.len() && chars[start..end] == pat_chars[..] {
-            vec![(start, end)]
+        if end <= chars.len() {
+            let case_sensitive = pattern.chars().any(char::is_uppercase);
+            let matched = if case_sensitive {
+                chars[start..end] == pat_chars[..]
+            } else {
+                let slice: String = chars[start..end].iter().collect();
+                slice.to_lowercase() == pattern.to_lowercase()
+            };
+            if matched { vec![(start, end)] } else { Vec::new() }
         } else {
             Vec::new()
         }
@@ -389,8 +396,18 @@ pub fn run_search_with_limits(
 
     let stderr_thread = thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(pipe) = stderr {
-            let _ = pipe.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
+        if let Some(mut pipe) = stderr {
+            let cap = MAX_STDERR_BYTES as usize;
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < cap {
+                    let take = n.min(cap - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
         }
         String::from_utf8_lossy(&buf).into_owned()
     });
@@ -675,5 +692,15 @@ mod tests {
         };
         assert_eq!(display_snippet(&m_gg, "café", false), ("été café".into(), vec![(4, 8)]));
         assert_eq!(display_snippet(&m_gg, "café", true), ("été café".into(), Vec::new()));
+
+        let m_ci = Match {
+            path: "a.rs".into(),
+            line: 1,
+            col: 7,
+            text: "  été Café".into(),
+            ranges: Vec::new(),
+        };
+        assert_eq!(display_snippet(&m_ci, "café", false), ("été Café".into(), vec![(4, 8)]));
+        assert_eq!(display_snippet(&m_ci, "CAFÉ", false), ("été Café".into(), Vec::new()));
     }
 }

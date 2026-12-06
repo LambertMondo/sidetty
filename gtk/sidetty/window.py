@@ -14,6 +14,7 @@ from . import project_menu
 from . import worktree as worktree_mod
 from .agents_panel import AgentsPanel
 from .command_watch import format_duration
+from .config import safe_float, safe_int
 from .git_panel import GitPanel
 from .gitrepo import GitError, Repo
 from .i18n import tr
@@ -73,6 +74,7 @@ class Project:
         # il revient quand on quitte l'éditeur.
         self.preview_editor = None
         self.viewer_stash = None
+        self.viewer_prev_page = None
         self.project_files = None
         self.project_files_inflight = False
         self._project_files_callbacks = []
@@ -243,6 +245,8 @@ class GitController:
         for monitor in self.monitors:
             monitor.cancel()
         self.monitors = []
+        if project is None:
+            return
         git_dir = project.repo.git_dir
         if not git_dir:
             return
@@ -281,15 +285,14 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.projects = []
         self.views = {}
         self.active = None
-        self.zoom = float(self.state.get("zoom", 1.0))
+        self.zoom = safe_float(self.state.get("zoom", 1.0), 1.0, min_value=0.5, max_value=3.0)
         self.themes = theme_store.load()
-        self.theme_id = self.state.get("terminal_theme", "system")
-        if self.theme_id != "system" and self.theme_id not in self.themes:
-            self.theme_id = "system"
+        raw_theme = self.state.get("terminal_theme", "system")
+        self.theme_id = raw_theme if isinstance(raw_theme, str) and (raw_theme == "system" or raw_theme in self.themes) else "system"
         self._closing = False
         self._agent_stop_requests = {}  # clé d'agent -> instant monotonic du dernier SIGTERM
         self._sidebar_collapsed = bool(self.state.get("sidebar_collapsed", False))
-        self._expanded_sidebar_width = max(250, int(self.state.get("sidebar_width", 340)))
+        self._expanded_sidebar_width = safe_int(self.state.get("sidebar_width", 340), 340, min_value=250, max_value=16384)
         self._collapsed_cards = normalize_collapsed_cards(self.state.get("collapsed_cards", []))
         self._syncing_sidebar = False
         self._syncing_paned = False
@@ -306,7 +309,13 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._pending_editor_target = None
         self._hints = None
 
-        width, height = self.state.get("window_size", [1300, 820])
+        width, height = 1300, 820
+        raw_size = self.state.get("window_size", [1300, 820])
+        if isinstance(raw_size, (list, tuple)) and len(raw_size) == 2:
+            w = safe_int(raw_size[0], 0, max_value=16384)
+            h = safe_int(raw_size[1], 0, max_value=16384)
+            if w > 0 and h > 0:
+                width, height = w, h
         self.set_default_size(width, height)
         if self.state.get("maximized"):
             self.maximize()
@@ -326,9 +335,11 @@ class SidettyWindow(Adw.ApplicationWindow):
         Adw.StyleManager.get_default().connect("notify::dark", self._on_theme_changed)
         GLib.timeout_add_seconds(1, self._tick_activity)
 
-        for path in self.state.get("projects", []):
-            if os.path.isdir(path):
-                self.add_project(path, activate=False, save=False)
+        raw_projects = self.state.get("projects", [])
+        if isinstance(raw_projects, list):
+            for path in raw_projects:
+                if isinstance(path, str) and os.path.isdir(path):
+                    self.add_project(path, activate=False, save=False)
         last = self.state.get("active_project")
         target = next((p for p in self.projects if p.path == last), None) or (self.projects[0] if self.projects else None)
         if not self.projects:
@@ -430,7 +441,8 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.main_stack.add_named(welcome, "__welcome__")
 
         self.preview_panel = PreviewPanel(self)
-        self._viewer_width = self.state.get("viewer_width")
+        parsed_vw = safe_int(self.state.get("viewer_width"), 0, max_value=16384)
+        self._viewer_width = parsed_vw if parsed_vw >= 240 else None
         self.workspace_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, vexpand=True)
         self.workspace_paned.set_start_child(self.main_stack)
         self.workspace_paned.set_end_child(self.preview_panel)
@@ -633,6 +645,10 @@ class SidettyWindow(Adw.ApplicationWindow):
     def _do_remove_project(self, project):
         view = self.views.get(project.path)
         self._exit_pane_mode()
+        timer_id = self.git_ctl.timers.pop(project.path, None)
+        if timer_id is not None:
+            GLib.source_remove(timer_id)
+        self.git_ctl.again.discard(project.path)
         if view is not None:
             view.terminate_all()
             self.main_stack.remove(view)
@@ -652,6 +668,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             if self.projects:
                 self.activate_project(self.projects[min(index, len(self.projects) - 1)])
             else:
+                self.git_ctl.watch(None)
                 self.main_stack.set_visible_child_name("__welcome__")
                 self.agents_panel.update(None)
                 self.git_panel.set_project(None)
@@ -773,24 +790,26 @@ class SidettyWindow(Adw.ApplicationWindow):
     def _notify(self, project):
         if self.is_active() and project is self.active:
             return
-        notification = Gio.Notification.new(f"Sidetty — {project.name}")
+        notification = Gio.Notification.new(f"Sidetty — {safe_text(project.name)}")
         notification.set_body(tr("Un terminal demande ton attention."))
         notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
         self.app.send_notification(f"bell-{project.path}", notification)
 
     def on_long_command_done(self, project, name, secs):
         duration = format_duration(secs)
+        safe_name = safe_text(name)
+        safe_proj = safe_text(project.name)
         if project is self.active:
-            message = tr("{name} terminé ({duration})", name=name, duration=duration)
+            message = tr("{name} terminé ({duration})", name=safe_name, duration=duration)
         else:
-            message = tr("{name} terminé dans {project} ({duration})", name=name, project=project.name, duration=duration)
+            message = tr("{name} terminé dans {project} ({duration})", name=safe_name, project=safe_proj, duration=duration)
         self.toast(message)
         if project is not self.active and project.activity != "bell":
             project.activity = "done"
             self.projects_panel.update(project)
             self.sidebar_rail.refresh()
         if not self.is_active():
-            notification = Gio.Notification.new(f"Sidetty — {project.name}")
+            notification = Gio.Notification.new(f"Sidetty — {safe_proj}")
             notification.set_body(message)
             notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
             self.app.send_notification(f"done-{project.path}", notification)
@@ -896,8 +915,12 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.toast(tr("Appuie sur Entrée dans ce terminal pour installer Helix (ton mot de passe sera demandé)."))
 
     def open_in_editor(self, target):
-        """Ouvre `target` dans l'éditeur : réutilise celui déjà ouvert s'il tourne encore, sinon shell neuf."""
-        self._open_in_editor_from(target, None)
+        """Ouvre `target` dans l'éditeur : réutilise celui déjà ouvert s'il tourne encore, sinon
+        prend la place de l'aperçu s'il est ouvert, sinon ouvre un shell neuf."""
+        preview = None
+        if self.active is not None and self.preview_panel.get_visible() and self.active.viewer_path is not None:
+            preview = max(240, self.preview_panel.get_width())
+        self._open_in_editor_from(target, preview)
 
     def _open_in_editor_from(self, target, preview):
         """`open_in_editor`, avec `preview` = largeur de la colonne d'aperçu (en pixels) quand on
@@ -908,7 +931,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             return
         argv = editor_mod.resolve_from_env(self.settings.get("editor"))
         if not argv:
-            # Aucun éditeur : on propose d'installer Helix, l'éditeur par défaut.
+            # Aucun éditeur trouvé : on propose d'installer Helix.
             self._pending_editor_target = (target, preview)
             self.open_helix_install(missing=True)
             return
@@ -922,42 +945,93 @@ class SidettyWindow(Adw.ApplicationWindow):
         if not os.path.exists(target.file):
             self.toast(tr("Fichier introuvable dans le projet : {path}", path=target.file))
             return
-        if self.settings.get("editor_reuse", True):
-            cmd = editor_mod.reuse_command(argv, target)
+        reuse_on = bool(self.settings.get("editor_reuse", True))
+        if reuse_on:
             term = project.editor_terminal
-            if cmd is not None and term is not None and not term.has_exited:
-                fg = term.foreground_process()
-                if fg in editor_mod.process_names(argv) and view.reveal_terminal(term):
-                    term.feed_child(b"\x1b")
-
-                    def send_cmd(t=term, payload=f"{cmd}\r".encode("utf-8")):
-                        if not t.has_exited:
-                            t.feed_child(payload)
-                        return False
-
-                    GLib.timeout_add(EDITOR_ESC_DELAY_MS, send_cmd)
-                    if preview is not None:
-                        self.preview_panel.close_preview()
-                    return
-        line = editor_mod.shell_line(editor_mod.build_argv(editor_mod.apply_helix_theme(argv), target))
+            if term is not None and not term.has_exited and self._reuse_editor(project, view, term, argv, target, preview):
+                return
+        hint = editor_mod.command_hint(argv[0])
+        configured = editor_mod.with_nano_multibuffer(
+            editor_mod.apply_nano_defaults(editor_mod.apply_helix_theme(argv)),
+            reuse_on,
+        )
+        line = editor_mod.shell_line(editor_mod.build_argv(configured, target))
         if preview is not None and self._spawn_editor_in_preview(project, view, line, preview):
+            if hint is not None:
+                self.toast(hint, timeout=6)
             return
         term = view.spawn_program(self.settings.get("editor_placement", "split"), line)
         if term is not None:
             project.editor_terminal = term
+            if hint is not None:
+                self.toast(hint, timeout=6)
+
+    def _reuse_editor(self, project, view, term, argv, target, preview):
+        """Ouvre `target` dans l'éditeur qui tourne déjà dans `term` (Helix, Vim, ou `nano -F`).
+        Renvoie False si ce n'est pas possible : il faut alors lancer un nouvel éditeur."""
+        fg = term.foreground_process()
+        if fg not in editor_mod.process_names(argv):
+            return False
+        cmd = editor_mod.reuse_command(argv, target)
+        if cmd is not None:
+            if not view.reveal_terminal(term):
+                return False
+            term.feed_child(b"\x1b")
+
+            def send_cmd(t=term, payload=f"{cmd}\r".encode("utf-8")):
+                if not t.has_exited:
+                    t.feed_child(payload)
+                return False
+
+            GLib.timeout_add(EDITOR_ESC_DELAY_MS, send_cmd)
+        else:
+            # nano : seulement s'il tourne vraiment avec -F (sinon Ctrl+R insérerait le fichier
+            # dans le texte en cours), et sans rouvrir le fichier que sa barre de titre affiche.
+            if os.path.isdir(target.file) or not editor_mod.has_nano_multibuffer(term.foreground_argv() or []):
+                return False
+            same_file = editor_mod.nano_title_shows(term.screen_top_text(), target.file)
+            steps = editor_mod.nano_reuse_steps(argv, target, same_file=same_file)
+            if steps is None or not view.reveal_terminal(term):
+                return False
+            if steps:
+                term.feed_child(steps[0])
+            for i, step in enumerate(steps[1:]):
+
+                def send_step(t=term, payload=step):
+                    if not t.has_exited:
+                        t.feed_child(payload)
+                    return False
+
+                GLib.timeout_add(EDITOR_ESC_DELAY_MS + 80 * i, send_step)
+        if preview is not None and project.preview_editor is term:
+            # L'éditeur réutilisé remplace déjà l'aperçu : celui affiché se range (il reviendra
+            # à la fermeture de l'éditeur).
+            if project.viewer_path is not None:
+                project.viewer_stash = (
+                    project.viewer_path,
+                    self.preview_panel.scroller.get_vadjustment().get_value(),
+                )
+            self.preview_panel.close_preview()
+        return True
 
     def _spawn_editor_in_preview(self, project, view, line, width):
         """Lance l'éditeur à la place de la colonne d'aperçu : l'aperçu se ferme et un terminal de
-        la même largeur s'ajoute à droite de l'onglet. `exec` remplace son shell par l'éditeur :
-        quand on le quitte, le terminal se ferme et l'aperçu revient. Faux si l'onglet actif
-        n'est pas un onglet de terminaux."""
+        la même largeur s'ajoute à droite de l'onglet (ou s'ouvre en onglet temporaire si l'onglet
+        actif n'est pas un terminal). `exec` remplace son shell par l'éditeur : quand on le quitte,
+        le terminal se ferme et l'aperçu revient."""
         if not self.preview_panel.get_visible() or project.viewer_path is None:
             return False
         stash = (project.viewer_path, self.preview_panel.scroller.get_vadjustment().get_value())
+        prev_page = (
+            None
+            if (view.current_tab() is not None and view.current_terminal() is not None)
+            else view.tab_view.get_selected_page()
+        )
         term = view.spawn_in_preview(line, width)
         if term is None:
             return False
         project.viewer_stash = stash
+        project.viewer_prev_page = prev_page
         project.preview_editor = term
         project.editor_terminal = term
         term.connect("exited", lambda t: GLib.idle_add(self._on_preview_editor_exited, project, t))
@@ -971,6 +1045,14 @@ class SidettyWindow(Adw.ApplicationWindow):
             return False
         project.preview_editor = None
         stash, project.viewer_stash = project.viewer_stash, None
+        prev_page, project.viewer_prev_page = project.viewer_prev_page, None
+        view = self.views.get(project.path)
+        if prev_page is not None and view is not None:
+            tv = view.tab_view
+            for i in range(tv.get_n_pages()):
+                if tv.get_nth_page(i) is prev_page:
+                    tv.set_selected_page(prev_page)
+                    break
         if stash is not None and project.viewer_path is None:
             project.viewer_path, project.viewer_scroll = stash
             if self.active is project:
@@ -1129,12 +1211,13 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.set_title("Sidetty")
             return
         st = project.status
-        subtitle = shorten_home(project.path)
+        safe_name = safe_text(project.name)
+        subtitle = safe_text(shorten_home(project.path))
         if st is not None and st.branch:
-            subtitle += f"  ·  {st.branch}"
-        self.title_widget.set_title(project.name)
+            subtitle += f"  ·  {safe_text(st.branch)}"
+        self.title_widget.set_title(safe_name)
         self.title_widget.set_subtitle(subtitle)
-        self.set_title(f"{project.name} — Sidetty")
+        self.set_title(f"{safe_name} — Sidetty")
 
     def _focus_commit(self):
         self.set_sidebar_collapsed(False)
@@ -1476,6 +1559,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         if self.active is not None:
             self.active.project_files = None
         self.git_ctl.request(self.active, 0)
+        self.git_panel.graph.reload(force=True)
         self.git_panel.refresh_active_tab()
 
     def _focus_git_tab(self, tab_name):
@@ -1976,7 +2060,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 self.git_ctl.request(project, 0)
                 self.toast(tr("Worktree créé : {path}", path=shorten_home(folder)))
 
-            self.git_panel.run_git(tr("Nouveau worktree"), work, on_done=on_done)
+            self.git_panel.run_git(tr("Nouveau worktree"), work, on_done=on_done, project=project)
 
         branch_entry.connect("activate", submit)
         folder_entry.connect("activate", submit)
@@ -1994,8 +2078,12 @@ class SidettyWindow(Adw.ApplicationWindow):
         dialog.set_child(toolbar)
         rebuild_suggestions()
 
+        dialog_closed = [False]
+        dialog.connect("closed", lambda *_: dialog_closed.__setitem__(0, True))
         if initial_branches is None:
             def on_branches(loaded, error):
+                if dialog_closed[0]:
+                    return
                 if error is None and loaded is not None:
                     branches[:] = sorted(loaded, key=lambda b: (b.remote, not b.current))
                     sync_folder()
@@ -2004,7 +2092,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             run_async(repo.branches, on_branches)
 
         dialog.present(self)
-        GLib.idle_add(lambda: (branch_entry.grab_focus(), False)[1])
+        GLib.idle_add(lambda: (not dialog_closed[0] and branch_entry.grab_focus(), False)[1])
 
     def show_open_worktree(self):
         project, repo = self._active_git_repo()
@@ -2389,5 +2477,13 @@ class SidettyWindow(Adw.ApplicationWindow):
         return True
 
     def _shutdown(self):
+        self.cancel_hints()
+        if self._project_popover is not None:
+            self._project_popover.unparent()
+            self._project_popover = None
+        self.git_ctl.watch(None)
+        for timer_id in self.git_ctl.timers.values():
+            GLib.source_remove(timer_id)
+        self.git_ctl.timers.clear()
         for view in self.views.values():
             view.terminate_all()

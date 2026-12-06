@@ -87,7 +87,7 @@ pub fn relative_short(ts: i64) -> String {
     } else if days < 365 {
         i18n::tr_n("{n} mois", "{n} mois", days / 30, &[])
     } else {
-        i18n::tr_n("{n} an", "{n} an", days / 365, &[])
+        i18n::tr_n("{n} an", "{n} ans", days / 365, &[])
     }
 }
 
@@ -189,8 +189,9 @@ fn base64(data: &[u8]) -> String {
 
 /// Dossiers qui commencent par `prefix` (complétion avec Tab dans « ajouter un projet »).
 pub fn complete_dir(input: &str) -> Option<String> {
-    let expanded = if let Some(rest) = input.strip_prefix('~') {
-        format!("{}{}", home_dir().display(), rest)
+    let uses_tilde = input == "~" || input.starts_with("~/");
+    let expanded = if uses_tilde {
+        format!("{}{}", home_dir().display(), &input[1..])
     } else {
         input.to_owned()
     };
@@ -201,7 +202,7 @@ pub fn complete_dir(input: &str) -> Option<String> {
     let mut matches: Vec<String> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter(|e| e.path().is_dir())
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|name| name.starts_with(partial) && (!name.starts_with('.') || partial.starts_with('.')))
         .collect();
@@ -218,7 +219,7 @@ pub fn complete_dir(input: &str) -> Option<String> {
     if matches.len() == 1 {
         completed.push('/');
     }
-    if input.starts_with('~') {
+    if uses_tilde {
         let home = home_dir().display().to_string();
         if let Some(rest) = completed.strip_prefix(&home) {
             completed = format!("~{rest}");
@@ -229,8 +230,10 @@ pub fn complete_dir(input: &str) -> Option<String> {
 
 pub fn expand_path(input: &str) -> PathBuf {
     let trimmed = input.trim();
-    if let Some(rest) = trimmed.strip_prefix('~') {
-        PathBuf::from(format!("{}{}", home_dir().display(), rest))
+    if trimmed == "~" {
+        home_dir()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home_dir().join(rest)
     } else {
         PathBuf::from(trimmed)
     }

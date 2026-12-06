@@ -42,7 +42,7 @@ class FilesTreeView(Gtk.Box):
         self.window = window
         self.project = None
         self._active_tab = False
-        self._inflight = False
+        self._inflight_token = None
         self._ignored: set[str] = set()
         self._file_status: dict[str, tuple[str, str]] = {}
         self._dirty_dirs: set[str] = set()
@@ -83,6 +83,7 @@ class FilesTreeView(Gtk.Box):
 
     def set_project(self, project) -> None:
         self.project = project
+        self._inflight_token = None
         self._ignored = set()
         self._dir_cache = {}
         self._loading_dirs = set()
@@ -214,9 +215,10 @@ class FilesTreeView(Gtk.Box):
 
     def refresh(self) -> None:
         project = self.project
-        if project is None or self._inflight:
+        if project is None or self._inflight_token is not None:
             return
-        self._inflight = True
+        token = object()
+        self._inflight_token = token
         proj_path = project.path
         is_repo = project.repo.is_repo
         expanded = self._collect_expanded_paths()
@@ -234,7 +236,8 @@ class FilesTreeView(Gtk.Box):
             return ignored, listings, removed
 
         def done(result, error):
-            self._inflight = False
+            if self._inflight_token is token:
+                self._inflight_token = None
             if self.project is not project or error is not None or result is None:
                 return
             ignored, listings, removed = result
@@ -248,9 +251,12 @@ class FilesTreeView(Gtk.Box):
             selected = self._selected_rel_path()
             cur_expanded = self._collect_expanded_paths()
             for dead in removed:
+                prefix = dead + "/"
                 cur_expanded.discard(dead)
-                cur_expanded = {p for p in cur_expanded if not p.startswith(dead + "/")}
+                cur_expanded = {p for p in cur_expanded if not p.startswith(prefix)}
                 self._dir_cache.pop(dead, None)
+                for key in [k for k in self._dir_cache if k.startswith(prefix)]:
+                    self._dir_cache.pop(key, None)
             self._ignored = ignored
             self._dir_cache.update(listings)
             self._sync_git_maps()
@@ -483,7 +489,7 @@ class MarkdownListView(Gtk.Box):
         self.window = window
         self.project = None
         self._active_tab = False
-        self._inflight = False
+        self._inflight_token = None
         self._items: list[files_mod.MdFile] = []
         self._signature: tuple | None = None
         # Dossiers ouverts, par projet (gardés pendant la session).
@@ -516,6 +522,7 @@ class MarkdownListView(Gtk.Box):
 
     def set_project(self, project) -> None:
         self.project = project
+        self._inflight_token = None
         self._items = []
         self._signature = None
         clear_box(self.list)
@@ -537,9 +544,10 @@ class MarkdownListView(Gtk.Box):
 
     def refresh(self) -> None:
         project = self.project
-        if project is None or self._inflight:
+        if project is None or self._inflight_token is not None:
             return
-        self._inflight = True
+        token = object()
+        self._inflight_token = token
         proj_path = project.path
         is_repo = project.repo.is_repo
 
@@ -547,8 +555,13 @@ class MarkdownListView(Gtk.Box):
             return files_mod.list_markdown_files(proj_path, is_repo)
 
         def done(items, error):
-            self._inflight = False
-            if self.project is not project or error is not None or items is None:
+            if self._inflight_token is token:
+                self._inflight_token = None
+            if self.project is not project:
+                return
+            if error is not None or items is None:
+                if self._signature is None:
+                    self.stack.set_visible_child_name("empty")
                 return
             now = int(time.time())
             # Signature de ce qui est affiché (dates relatives et pastilles comprises) : la liste
@@ -603,7 +616,7 @@ class MarkdownListView(Gtk.Box):
             if entry[0] == "dir":
                 _, directory, members, expanded = entry
                 fresh = not expanded and any((now - items[m].mtime) < files_mod.FRESH_SECS for m in members)
-                label = directory or os.path.basename(self.project.path.rstrip("/"))
+                label = directory or os.path.basename(self.project.path.rstrip("/")) or self.project.name or self.project.path
                 row = MarkdownDirRow(directory, label, len(members), expanded, fresh)
                 if parent_key == f"{directory}/":
                     parent_row = row

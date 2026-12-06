@@ -69,6 +69,24 @@ class ConfigWriterTest(unittest.TestCase):
                 'scrollback = 2000\nlanguage = "fr"\nagents = false\n',
             )
 
+    def test_quoted_keys_and_multiline_string_comments(self):
+        # Clé racine citée valide en TOML : remplacée sans doublon.
+        src = '"theme" = "dark"\n'
+        self.assertEqual(config_edit.update_config_text(src, [("theme", '"light"')]), 'theme = "light"\n')
+
+        # Chaîne multiligne contenant `#` avant `"""` + commentaire après `"""`.
+        ml = 'editor = """\nfoo # pas un commentaire\nbar # non plus""" # garder\n'
+        self.assertEqual(
+            config_edit.update_config_text(ml, [("editor", '"hx"')]),
+            'editor = "hx" # garder\n',
+        )
+        # Chaîne multiligne sans commentaire final mais avec `#` sur sa dernière ligne.
+        ml2 = 'editor = """\nfoo # dans la chaine"""\n'
+        self.assertEqual(
+            config_edit.update_config_text(ml2, [("editor", '"hx"')]),
+            'editor = "hx"\n',
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

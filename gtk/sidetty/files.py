@@ -84,7 +84,7 @@ def file_stamp(path: str) -> tuple[int, int] | None:
         st = os.stat(path)
     except OSError:
         return None
-    if not os.path.isfile(path):
+    if not stat.S_ISREG(st.st_mode):
         return None
     return st.st_mtime_ns, st.st_size
 
@@ -255,27 +255,29 @@ def _list_markdown_git(project_root: str) -> list[MdFile] | None:
     if proc.returncode != 0:
         return None
     results: list[MdFile] = []
+    seen: set[str] = set()
     for part in proc.stdout.split(b"\0"):
         if not part:
             continue
         rel = part.decode("utf-8", "replace")
-        if not is_markdown_path(rel):
+        if rel in seen or not is_markdown_path(rel):
             continue
+        seen.add(rel)
         full = os.path.join(project_root, rel)
         try:
             lst = os.lstat(full)
         except OSError:
             continue
-        if os.path.islink(full):
+        if stat.S_ISLNK(lst.st_mode):
             try:
                 st = os.stat(full)
             except OSError:
                 continue
-            if not os.path.isfile(full):
+            if not stat.S_ISREG(st.st_mode):
                 continue
             mtime_ns = st.st_mtime_ns
             mtime = int(st.st_mtime)
-        elif os.path.isfile(full):
+        elif stat.S_ISREG(lst.st_mode):
             mtime_ns = lst.st_mtime_ns
             mtime = int(lst.st_mtime)
         else:
@@ -317,6 +319,8 @@ def _list_markdown_walk(project_root: str) -> list[MdFile]:
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
                         continue
                     directory, fname = _split_rel(rel)
                     results.append(
@@ -438,6 +442,11 @@ def read_preview(path: str) -> PreviewData:
         st = os.stat(path)
     except OSError as exc:
         return PreviewData(kind="error", message=tr("Lecture impossible : {error}", error=str(exc)))
+    if not stat.S_ISREG(st.st_mode):
+        return PreviewData(
+            kind="error",
+            message=tr("Lecture impossible : {error}", error=tr("ce n'est pas un fichier ordinaire")),
+        )
     if st.st_size > MAX_PREVIEW_BYTES:
         return PreviewData(
             kind="too_large",

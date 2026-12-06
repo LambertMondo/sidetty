@@ -178,6 +178,27 @@ class EditorConfigTest(unittest.TestCase):
         self.assertIsNone(settings["worktree_prefill"])
         self.assertIn("worktree_prefill", stderr)
 
+    def test_invalid_numeric_settings_and_non_object_state(self):
+        settings, _stderr = self._load('scrollback = "beaucoup"\npoll_interval = 0\n')
+        self.assertEqual(settings["scrollback"], 10000)
+        self.assertEqual(settings["poll_interval"], 3)
+
+        settings2, _stderr2 = self._load("scrollback = true\npoll_interval = -2\n")
+        self.assertEqual(settings2["scrollback"], 10000)
+        self.assertEqual(settings2["poll_interval"], 1)
+
+        settings3, _stderr3 = self._load("poll_interval = 5000000000\n")
+        self.assertEqual(settings3["poll_interval"], config.MAX_POLL_INTERVAL)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state.json"
+            state_path.write_text("null\n", encoding="utf-8")
+            st = config.State(config_dir=tmp)
+            self.assertEqual(st.data, {})
+            st.set("theme", "nord")
+            st.save()
+            self.assertEqual(config.State(config_dir=tmp).get("theme"), "nord")
+
 
 if __name__ == "__main__":
     unittest.main()

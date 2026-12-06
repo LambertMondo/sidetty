@@ -8,7 +8,7 @@ from . import agents as agent_mod
 from . import markdown as md_mod
 from . import md_view
 from .i18n import tr, tr_n
-from .util import run_async
+from .util import run_async, safe_text
 
 POLL_INTERVAL_MS = 350
 
@@ -188,10 +188,11 @@ class AgentView(Gtk.Box):
         agent = self.agent
         parts = []
         if agent.tool:
-            parts.append(f"{agent.tool} ({agent.agent_type})" if agent.agent_type else agent.tool)
+            tool = safe_text(agent.tool)
+            parts.append(f"{tool} ({safe_text(agent.agent_type)})" if agent.agent_type else tool)
         model = agent.model or self._tailer.detected_model
         if model:
-            parts.append(model)
+            parts.append(safe_text(model))
         parts.append(agent_mod.state_label(agent, now))
         parts.append(agent_mod.format_duration(agent.duration_secs(now)))
         if self._compact:
@@ -306,8 +307,9 @@ class AgentView(Gtk.Box):
             if not new_entries:
                 return
             self._entries.extend(new_entries)
-            if agent_mod.prune_entries(self._entries) > 0:
-                self._rebuild_buffer()
+            removed = agent_mod.prune_entries(self._entries)
+            if removed > 0:
+                self._rebuild_buffer(removed=removed)
             else:
                 for entry in new_entries:
                     self._append_entry(entry)
@@ -351,10 +353,12 @@ class AgentView(Gtk.Box):
                 break
         return best
 
-    def _rebuild_buffer(self) -> None:
+    def _rebuild_buffer(self, removed: int = 0) -> None:
         prev_val = self._vadj.get_value()
         was_follow = self._follow
         anchor_idx = None if was_follow else self._top_entry_index()
+        if anchor_idx is not None and removed > 0:
+            anchor_idx = max(0, anchor_idx - removed)
         self._clear_marks()
         self.buffer.set_text("")
         for entry in self._entries:

@@ -3,7 +3,7 @@
 from gi.repository import Gdk, Gtk, Pango
 
 from .i18n import N_, tr, tr_n
-from .util import shorten_home
+from .util import safe_text, shorten_home
 
 ACTIVITY_CLASSES = {
     "running": ("activity-running", N_("Un terminal produit de la sortie")),
@@ -23,7 +23,7 @@ class ProjectRow(Gtk.ListBoxRow):
         self.box = Gtk.Box(spacing=8, margin_start=6, margin_end=2, margin_top=3, margin_bottom=3)
         icon = Gtk.Image(icon_name="folder-symbolic")
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, valign=Gtk.Align.CENTER)
-        self.name = Gtk.Label(label=project.name, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.name = Gtk.Label(label=safe_text(project.name), xalign=0, ellipsize=Pango.EllipsizeMode.END)
         self.name.add_css_class("project-name")
         self.sub = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
         self.sub.add_css_class("dim-label")
@@ -49,7 +49,7 @@ class ProjectRow(Gtk.ListBoxRow):
             self.box.append(widget)
         self.panel = panel
         self.set_child(self.box)
-        self.set_tooltip_text(shorten_home(project.path))
+        self.set_tooltip_text(safe_text(shorten_home(project.path)))
 
         # Menu du projet : clic droit, ou Maj+F10 / touche Menu quand la ligne a le focus.
         right_click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
@@ -77,7 +77,8 @@ class ProjectRow(Gtk.ListBoxRow):
         main_repo = getattr(project, "worktree_of", None)
         is_child_wt = bool(main_repo) and any(p.path == main_repo for p in self.panel.window.projects)
         self.box.set_margin_start(22 if is_child_wt else 6)
-        self.name.set_label(f"⎇ {project.name}" if is_child_wt else project.name)
+        name = safe_text(project.name)
+        self.name.set_label(f"⎇ {name}" if is_child_wt else name)
         st = project.status
         if not project.repo.discovered:
             self.sub.set_label("…")
@@ -91,7 +92,7 @@ class ProjectRow(Gtk.ListBoxRow):
             extra = ""
             if st.ahead or st.behind:
                 extra = f"  ↓{st.behind} ↑{st.ahead}"
-            self.sub.set_label(f"{st.branch}{extra}")
+            self.sub.set_label(f"{safe_text(st.branch)}{extra}")
         total = st.total if st else 0
         self.count.set_visible(total > 0)
         self.count.set_label(str(total))

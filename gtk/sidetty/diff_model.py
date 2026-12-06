@@ -69,37 +69,47 @@ def _path_from_marker(line: str) -> str | None:
     return rest
 
 
-def _hunk_starts(line: str) -> tuple[int, int] | None:
-    if not line.startswith("@@ -"):
+def _hunk_starts(line: str) -> tuple[int, int, int] | None:
+    """Numéros de début `(old, new, prefix_len)` d'un en-tête `@@ -a,b +c,d @@` ou `@@@ … @@@`."""
+    at_count = len(line) - len(line.lstrip("@"))
+    if at_count < 2 or len(line) <= at_count or line[at_count] != " ":
         return None
-    rest = line[4:]
-    if " " not in rest:
+    old: int | None = None
+    new: int | None = None
+    for word in line[at_count + 1 :].split():
+        if word.startswith("@"):
+            break
+        if word.startswith("-") and old is None:
+            try:
+                old = int(word[1:].split(",", 1)[0])
+            except ValueError:
+                return None
+        elif word.startswith("+") and new is None:
+            try:
+                new = int(word[1:].split(",", 1)[0])
+            except ValueError:
+                return None
+    if old is None or new is None:
         return None
-    old, rest = rest.split(" ", 1)
-    if not rest.startswith("+"):
-        return None
-    new = rest[1:].split(" ", 1)[0]
-    try:
-        return int(old.split(",", 1)[0]), int(new.split(",", 1)[0])
-    except ValueError:
-        return None
+    return old, new, at_count - 1
 
 
 def parse(text: str) -> Model:
-    """Analyse un diff unifié."""
+    """Analyse un diff unifié (standard ou combiné `diff --cc`)."""
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
     model = Model(truncated=max(0, len(lines) - MAX_LINES))
     old = new = 0
     in_hunk = False
+    prefix_len = 1
     file = None
     for raw in lines[:MAX_LINES]:
         line = raw[:-1] if raw.endswith("\r") else raw
         expanded = line.replace("\t", "    ")
-        content = line[1:].replace("\t", "    ")
         if line.startswith(("diff --git", "diff --cc", "diff --combined")):
             in_hunk = False
+            prefix_len = 2 if line.startswith(("diff --cc", "diff --combined")) else 1
             model.files.append(_path_from_diff_line(line))
             file = len(model.files) - 1
             row = Row("file", expanded, file=file)
@@ -112,23 +122,30 @@ def parse(text: str) -> Model:
         elif line.startswith("@@"):
             starts = _hunk_starts(line)
             if starts is not None:
-                old, new = starts
+                old, new, prefix_len = starts
             in_hunk = True
             row = Row("hunk", expanded, file=file)
-        elif in_hunk and line.startswith("+"):
-            row = Row("add", content, None, new, file)
-            new += 1
-        elif in_hunk and line.startswith("-"):
-            row = Row("del", content, old, None, file)
-            old += 1
-        elif in_hunk and line.startswith(" "):
-            row = Row("context", content, old, new, file)
-            old += 1
-            new += 1
         elif in_hunk and line.startswith("\\"):
             row = Row("nonewline", expanded, file=file)
+        elif in_hunk and len(line) >= prefix_len and all(c in " +-" for c in line[:prefix_len]):
+            prefix = line[:prefix_len]
+            content = line[prefix_len:].replace("\t", "    ")
+            has_minus = "-" in prefix
+            has_plus = "+" in prefix
+            # Dans un diff combiné (`diff --cc`), la colonne 0 correspond au premier parent (`old`).
+            in_old = (prefix[0] == "-") if has_minus else (prefix[0] == " ")
+            in_new = not has_minus
+            row_old = old if in_old else None
+            row_new = new if in_new else None
+            if in_old:
+                old += 1
+            if in_new:
+                new += 1
+            kind = "del" if has_minus else ("add" if has_plus else "context")
+            row = Row(kind, content, row_old, row_new, file)
         else:
             in_hunk = False
+            prefix_len = 1
             file = None
             row = Row("header", expanded)
         model.rows.append(row)
@@ -142,7 +159,8 @@ def parse(text: str) -> Model:
 
 
 def _change_groups(rows: list[Row]) -> list[tuple[list[int], list[int]]]:
-    """Groupes de lignes modifiées : lignes retirées puis lignes ajoutées qui les suivent."""
+    """Groupes de lignes modifiées : lignes retirées puis lignes ajoutées qui les suivent
+    (en sautant un éventuel `\\ No newline at end of file` intercalé)."""
     groups = []
     i = 0
     while i < len(rows):
@@ -152,6 +170,8 @@ def _change_groups(rows: list[Row]) -> list[tuple[list[int], list[int]]]:
         dels = []
         while i < len(rows) and rows[i].kind == "del":
             dels.append(i)
+            i += 1
+        while i < len(rows) and rows[i].kind == "nonewline":
             i += 1
         adds = []
         while i < len(rows) and rows[i].kind == "add":
@@ -176,12 +196,18 @@ def split_rows(rows: list[Row]) -> list[tuple]:
             while i < len(rows) and rows[i].kind == "del":
                 dels.append(i)
                 i += 1
+            trail_nnl = []
+            while i < len(rows) and rows[i].kind == "nonewline":
+                trail_nnl.append(i)
+                i += 1
             adds = []
             while i < len(rows) and rows[i].kind == "add":
                 adds.append(i)
                 i += 1
             for t in range(max(len(dels), len(adds))):
                 out.append(("pair", dels[t] if t < len(dels) else None, adds[t] if t < len(adds) else None))
+            for n_idx in trail_nnl:
+                out.append(("full", n_idx))
         else:
             out.append(("full", i))
             i += 1
@@ -190,7 +216,16 @@ def split_rows(rows: list[Row]) -> list[tuple]:
 
 def change_starts(rows: list[Row]) -> list[int]:
     """Débuts des blocs modifiés (lignes retirées ou ajoutées qui se suivent)."""
-    return [i for i, r in enumerate(rows) if r.kind in CHANGE and (i == 0 or rows[i - 1].kind not in CHANGE)]
+    starts = []
+    for i, r in enumerate(rows):
+        if r.kind not in CHANGE:
+            continue
+        prev = i - 1
+        while prev >= 0 and rows[prev].kind == "nonewline":
+            prev -= 1
+        if prev < 0 or rows[prev].kind not in CHANGE:
+            starts.append(i)
+    return starts
 
 
 def split_change_starts(rows: list[Row], split: list[tuple]) -> list[int]:
@@ -315,13 +350,15 @@ def syntax_spans(model: Model, spans_fn) -> list[list[tuple[int, int, int]] | No
             continue
         for side in ("del", "add"):
             members = [r for r in range(start, i) if rows[r].kind in (side, "context")]
+            if not members:
+                continue
             offsets, pos = [], 0
             for r in members:
                 offsets.append(pos)
                 pos += len(rows[r].text) + 1
             found = spans_fn("\n".join(rows[r].text for r in members), model.files[file])
             if found is None:
-                break
+                continue
             per = {r: [] for r in members}
             k = 0
             for s, e, color in found:
@@ -400,21 +437,27 @@ def _decor(kind: str) -> tuple[str, str, str | None]:
     return " ", "gutter", None
 
 
-def _number(n: int | None) -> str:
-    return f"{n:>5}" if n is not None else " " * 5
+def _num_width(rows: list[Row]) -> int:
+    max_line = max((max(r.old or 0, r.new or 0) for r in rows), default=0)
+    return max(5, len(str(max_line)))
+
+
+def _number(n: int | None, width: int = 5) -> str:
+    return f"{n:>{width}}" if n is not None else " " * width
 
 
 def render_unified(model: Model, syntax=None):
     """Diff en une colonne : `(texte, étiquettes, débuts des blocs en numéros de ligne)`."""
     buf = _Buffer()
     block = set(change_starts(model.rows))
+    num_w = _num_width(model.rows)
     starts = []
     for i, row in enumerate(model.rows):
         if i in block:
             starts.append(buf.lines)
         if row.kind in CODE:
             sign, gutter_tag, line_tag = _decor(row.kind)
-            gutter = f"{_number(row.old)} {_number(row.new)} "
+            gutter = f"{_number(row.old, num_w)} {_number(row.new, num_w)} "
             start = buf.line([(gutter, gutter_tag), (sign + row.text, None)], line_tag)
             buf.ranges.extend(_code_tags(model, syntax, i, start + len(gutter) + 1))
         else:
@@ -429,6 +472,7 @@ def render_split(model: Model, split, syntax=None):
     Les deux tampons ont le même nombre de lignes, pour défiler ensemble."""
     left, right = _Buffer(), _Buffer()
     block = set(split_change_starts(model.rows, split))
+    num_w = _num_width(model.rows)
 
     def side(buf: _Buffer, i: int | None, old: bool):
         if i is None:
@@ -436,7 +480,7 @@ def render_split(model: Model, split, syntax=None):
             return
         row = model.rows[i]
         sign, gutter_tag, line_tag = _decor(row.kind)
-        gutter = _number(row.old if old else row.new) + " "
+        gutter = _number(row.old if old else row.new, num_w) + " "
         start = buf.line([(gutter, gutter_tag), (sign + row.text, None)], line_tag)
         buf.ranges.extend(_code_tags(model, syntax, i, start + len(gutter) + 1))
 
@@ -455,7 +499,7 @@ def render_split(model: Model, split, syntax=None):
             side(right, entry[2], False)
     if model.truncated:
         left.line([(_truncated_note(model.truncated), None)], "meta")
-        right.line([], "meta")
+        right.line([(" ", None)], "meta")
     return left.text(), left.ranges, right.text(), right.ranges, starts
 
 

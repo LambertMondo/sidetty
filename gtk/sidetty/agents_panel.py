@@ -6,7 +6,7 @@ from gi.repository import Gtk, Pango
 
 from . import agents as agent_mod
 from .i18n import tr
-from .util import clear_box, shorten_home
+from .util import clear_box, safe_text, shorten_home
 
 STATE_SYMBOLS = {
     "succeeded": ("✓", "agent-state-ok"),
@@ -38,11 +38,11 @@ class AgentRow(Gtk.ListBoxRow):
             icon.add_css_class(css)
             box.append(icon)
 
-        name = Gtk.Label(label=agent.name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        name = Gtk.Label(label=safe_text(agent.name), xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         box.append(name)
 
         if agent.tool:
-            tool = Gtk.Label(label=agent.tool)
+            tool = Gtk.Label(label=safe_text(agent.tool))
             tool.add_css_class("dim-label")
             tool.add_css_class("caption")
             box.append(tool)
@@ -57,14 +57,15 @@ class AgentRow(Gtk.ListBoxRow):
 
     def _update_tooltip(self, now):
         agent = self.agent
-        tip_parts = [agent.name]
+        tip_parts = [safe_text(agent.name)]
         if agent.tool:
-            tip_parts.append(f"{agent.tool} ({agent.agent_type})" if agent.agent_type else agent.tool)
+            tool = safe_text(agent.tool)
+            tip_parts.append(f"{tool} ({safe_text(agent.agent_type)})" if agent.agent_type else tool)
         if agent.model:
-            tip_parts.append(agent.model)
+            tip_parts.append(safe_text(agent.model))
         tip_parts.append(agent_mod.state_label(agent, now))
         if agent.cwd:
-            tip_parts.append(shorten_home(agent.cwd))
+            tip_parts.append(safe_text(shorten_home(agent.cwd)))
         self.set_tooltip_text(" · ".join(tip_parts))
 
     def update(self, agent, now):
@@ -151,6 +152,7 @@ class AgentsPanel(Gtk.Box):
     def update(self, project):
         if project is None or not self.window.settings.get("agents", True):
             self.visible_agents = []
+            self._active_n = 0
             self._rows = []
             self._row_sig = []
             clear_box(self.list)
@@ -160,6 +162,7 @@ class AgentsPanel(Gtk.Box):
         items = agent_mod.panel_agents(project.agents, project.last_active_agent, now)
         self.visible_agents = items
         if not items:
+            self._active_n = 0
             self._rows = []
             self._row_sig = []
             clear_box(self.list)

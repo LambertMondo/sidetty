@@ -72,6 +72,8 @@ const PROJECT_SEARCH_MIN_CHARS: usize = 2;
 
 pub enum AppEvent {
     Input(Event),
+    /// Le flux d'entrée du terminal s'est fermé (EOF ou déconnexion).
+    InputClosed,
     Term(PaneId, TermEvent),
     Git(GitMsg),
     Agents(AgentsMsg),
@@ -81,9 +83,9 @@ pub enum AppEvent {
     /// Ouvre une cible dans l'éditeur, une fois calculée hors du fil de l'interface.
     OpenEditor { project: PathBuf, target: editor::Target },
     /// Étape du téléchargement de Helix par sidetty (fenêtre de progression).
-    HelixProgress(editor::HelixProgress),
+    HelixProgress(u64, editor::HelixProgress),
     /// Fin du téléchargement de Helix par sidetty : chemin de `hx`, ou message d'erreur.
-    HelixDownloaded(Result<PathBuf, String>),
+    HelixDownloaded(u64, Result<PathBuf, String>),
 }
 
 pub enum FilesMsg {
@@ -286,6 +288,8 @@ pub struct Project {
     /// Dossiers ouverts de l'onglet Markdown (fichiers groupés par dossier).
     pub md_expanded: HashSet<String>,
     pub md_loaded: bool,
+    files_inflight: bool,
+    md_inflight: bool,
     pub viewer: Option<ViewerState>,
     /// Dernier terminal où sidetty a lancé l'éditeur (réutilisé s'il y tourne encore).
     pub editor_pane: Option<PaneId>,
@@ -293,6 +297,7 @@ pub struct Project {
     /// revient quand on quitte l'éditeur).
     pub preview_editor: Option<PaneId>,
     viewer_stash: Option<ViewerState>,
+    viewer_prev_tab: Option<usize>,
     /// État git de chaque fichier et dossiers modifiés, en chemins relatifs au projet (pour l'arborescence).
     pub file_status: HashMap<String, (char, Group)>,
     pub dirty_dirs: HashSet<String>,
@@ -345,10 +350,13 @@ impl Project {
             md_files: Vec::new(),
             md_expanded: HashSet::new(),
             md_loaded: false,
+            files_inflight: false,
+            md_inflight: false,
             viewer: None,
             editor_pane: None,
             preview_editor: None,
             viewer_stash: None,
+            viewer_prev_tab: None,
             file_status: HashMap::new(),
             dirty_dirs: HashSet::new(),
             project_files: None,
@@ -540,12 +548,13 @@ impl TextInput {
     /// Gère les touches d'édition communes ; renvoie true si la touche a été utilisée.
     fn edit(&mut self, key: &KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
             KeyCode::Char('u') if ctrl => {
                 self.text.clear();
                 self.cursor = 0;
             }
-            KeyCode::Char(c) if !ctrl => self.insert(c),
+            KeyCode::Char(c) if !ctrl && !alt => self.insert(c),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete(),
             KeyCode::Left => self.left(),
@@ -640,7 +649,7 @@ pub enum Modal {
     OpenWorktree { list: Vec<Worktree>, selected: usize, loading: bool, main_repo: PathBuf },
     Confirm { title: String, body: String, action: Pending },
     Error { title: String, body: String, scroll: u16 },
-    Help,
+    Help { scroll: u16 },
     Instructions { targets: Vec<InstructionTarget>, selected: usize },
     Palette { filter: TextInput, selected: usize, kind: PaletteKind },
     /// Menu contextuel d'un panneau (`pane`) ou du projet actif (`pane: None`).
@@ -674,6 +683,7 @@ pub enum Modal {
 
 /// Téléchargement de Helix lancé par sidetty : étape, erreur éventuelle, demande d'arrêt.
 pub struct HelixDownload {
+    pub id: u64,
     pub progress: editor::HelixProgress,
     pub error: Option<String>,
     pub cancel: Arc<AtomicBool>,
@@ -981,6 +991,8 @@ pub struct App {
     persist: bool,
     pub quit: bool,
     pub dirty: bool,
+    /// Le terminal extérieur rapporte les touches en protocole kitty (voir `keys::encode`).
+    pub enhanced_keys: bool,
     last_others_poll: Instant,
     last_git_watch: Instant,
     /// Dernière empreinte (git_dir, mtime de git_dir, mtime de refs/heads) du projet actif.
@@ -992,8 +1004,6 @@ pub struct App {
     last_agents_anim: Instant,
     /// Instant du dernier SIGTERM envoyé par cette instance, par clé d'agent (en mémoire seulement).
     stop_requests: HashMap<String, Instant>,
-    files_inflight: bool,
-    md_inflight: bool,
     last_files_poll: Instant,
     last_md_poll: Instant,
     last_viewer_check: Instant,
@@ -1064,19 +1074,18 @@ impl App {
             persist: true,
             quit: false,
             dirty: true,
+            enhanced_keys: false,
             last_others_poll: now,
-            last_git_watch: now - Duration::from_secs(1),
+            last_git_watch: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
             git_watch_state: None,
             agents_inflight: false,
-            last_agents_poll: now - AGENTS_POLL_ACTIVE,
-            last_agents_all_poll: now - AGENTS_POLL_ALL,
+            last_agents_poll: now.checked_sub(AGENTS_POLL_ACTIVE).unwrap_or(now),
+            last_agents_all_poll: now.checked_sub(AGENTS_POLL_ALL).unwrap_or(now),
             last_agents_cleanup: now,
             last_agents_anim: now,
             stop_requests: HashMap::new(),
-            files_inflight: false,
-            md_inflight: false,
-            last_files_poll: now - FILES_POLL_INTERVAL,
-            last_md_poll: now - FILES_POLL_INTERVAL,
+            last_files_poll: now.checked_sub(FILES_POLL_INTERVAL).unwrap_or(now),
+            last_md_poll: now.checked_sub(FILES_POLL_INTERVAL).unwrap_or(now),
             last_viewer_check: now,
             last_cmd_watch: now,
             last_tab_click: None,
@@ -1125,6 +1134,33 @@ impl App {
     // ------------------------------------------------------------------ //
     // Projets
     // ------------------------------------------------------------------ //
+
+    /// Remplace la fenêtre modale en libérant proprement la précédente (aperçu de l'assistant,
+    /// recherche en arrière-plan, surlignage de recherche, glisser/sélection souris en cours).
+    fn set_modal(&mut self, next: Modal) {
+        let prev = std::mem::replace(&mut self.modal, next);
+        match prev {
+            Modal::Setup(setup) => {
+                let cancel = setup.cancel();
+                i18n::init(cancel.restore_lang);
+                self.theme = cancel.restore_theme_id.as_deref().and_then(themes::find);
+            }
+            Modal::ProjectSearch { cancel: Some(c), .. } => {
+                c.store(true, Ordering::Relaxed);
+            }
+            Modal::Search { pane, .. } => {
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    p.clear_search();
+                }
+            }
+            _ => {}
+        }
+        if !matches!(self.modal, Modal::None) {
+            self.drag = None;
+            self.selecting = None;
+            self.mouse_target = None;
+        }
+    }
 
     pub fn project(&self) -> Option<&Project> {
         self.active.map(|i| &self.projects[i])
@@ -1682,29 +1718,32 @@ impl App {
     fn start_helix_download(&mut self, missing: bool) {
         if let Some(dl) = &self.helix_dl {
             if dl.error.is_none() {
-                self.modal = Modal::HelixDownload;
+                self.set_modal(Modal::HelixDownload);
                 return;
             }
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        static NEXT_DL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dl_id = NEXT_DL_ID.fetch_add(1, Ordering::Relaxed);
         let total = editor::helix_asset(std::env::consts::ARCH).map(|a| a.2).unwrap_or(0);
         self.helix_dl = Some(HelixDownload {
+            id: dl_id,
             progress: editor::HelixProgress::Download { done: 0, total },
             error: None,
             cancel: cancel.clone(),
             missing,
             opens_file: self.pending_editor_target.is_some(),
         });
-        self.modal = Modal::HelixDownload;
+        self.set_modal(Modal::HelixDownload);
         self.dirty = true;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let progress_tx = tx.clone();
             let report = move |p: editor::HelixProgress| {
-                let _ = progress_tx.send(AppEvent::HelixProgress(p));
+                let _ = progress_tx.send(AppEvent::HelixProgress(dl_id, p));
             };
             let result = editor::download_helix(std::env::consts::ARCH, &report, &cancel);
-            let _ = tx.send(AppEvent::HelixDownloaded(result));
+            let _ = tx.send(AppEvent::HelixDownloaded(dl_id, result));
         });
     }
 
@@ -1713,10 +1752,12 @@ impl App {
         match button {
             HelixButton::Hide => self.modal = Modal::None,
             HelixButton::Cancel => {
-                if let Some(dl) = &self.helix_dl {
+                if let Some(dl) = self.helix_dl.take() {
                     dl.cancel.store(true, Ordering::Relaxed);
                 }
+                self.pending_editor_target = None;
                 self.modal = Modal::None;
+                self.toast(i18n::tr("Téléchargement de Helix annulé."));
             }
             HelixButton::Retry => {
                 let missing = self.helix_dl.as_ref().is_some_and(|d| d.missing);
@@ -1756,9 +1797,11 @@ impl App {
     }
 
     /// Ouvre `target` dans l'éditeur : dans celui déjà lancé par sidetty s'il y tourne encore,
-    /// sinon dans un shell neuf (division ou onglet, selon `editor_placement`).
+    /// sinon à la place de l'aperçu s'il est ouvert, sinon dans un shell neuf (division ou onglet,
+    /// selon `editor_placement`).
     pub fn open_in_editor(&mut self, target: editor::Target) {
-        self.open_in_editor_from(target, None);
+        let preview = self.project().and_then(|p| p.viewer.as_ref()).map(|_| self.hit.viewer_area.map(|r| r.width + 1).unwrap_or(40));
+        self.open_in_editor_from(target, preview);
     }
 
     /// `open_in_editor`, avec `preview` = largeur de la colonne d'aperçu quand on ouvre le
@@ -1766,7 +1809,7 @@ impl App {
     fn open_in_editor_from(&mut self, target: editor::Target, preview: Option<u16>) {
         let Some(index) = self.active else { return };
         let Some(argv) = editor::resolve_from_env(self.settings.editor.as_deref()) else {
-            // Aucun éditeur : on installe Helix, l'éditeur par défaut, puis on ouvre le fichier.
+            // Aucun éditeur trouvé : on installe Helix, puis on ouvre le fichier.
             self.pending_editor_target = Some((target, preview));
             self.open_helix_install(true);
             return;
@@ -1786,27 +1829,17 @@ impl App {
             return;
         }
         if self.settings.editor_reuse {
-            if let (Some(cmd), Some(id)) = (editor::reuse_command(&argv, &target), self.projects[index].editor_pane) {
-                let names = editor::process_names(&argv);
-                let running = self.panes.get(&id).and_then(|p| p.foreground_process());
-                if running.is_some_and(|fg| names.contains(&fg.as_str())) && self.reveal_pane(id) {
-                    if let Some(pane) = self.panes.get(&id) {
-                        pane.write(&b"\x1b"[..]);
-                    }
-                    // Échap et `:` envoyés d'un bloc seraient lus comme Alt+: par l'éditeur.
-                    let tx = self.tx.clone();
-                    thread::spawn(move || {
-                        thread::sleep(EDITOR_ESC_DELAY);
-                        let _ = tx.send(AppEvent::PaneWrite(id, format!("{cmd}\r").into_bytes()));
-                    });
-                    if preview.is_some() {
-                        self.close_viewer();
-                    }
+            if let Some(id) = self.projects[index].editor_pane {
+                if self.reuse_editor(index, id, &argv, &target, preview) {
                     return;
                 }
             }
         }
-        let line = editor::shell_line(&editor::build_argv(&editor::apply_helix_theme(argv), &target));
+        let configured = editor::with_nano_multibuffer(
+            editor::apply_nano_defaults(editor::apply_helix_theme(argv)),
+            self.settings.editor_reuse,
+        );
+        let line = editor::shell_line(&editor::build_argv(&configured, &target));
         if let Some(width) = preview {
             if self.spawn_editor_in_preview(&line, width) {
                 return;
@@ -1819,26 +1852,89 @@ impl App {
         }
     }
 
-    /// Lance l'éditeur à la place de la colonne d'aperçu : l'aperçu se ferme et un terminal de
-    /// la même largeur s'ajoute à droite de l'onglet. `exec` remplace son shell par l'éditeur :
-    /// quand on le quitte, le terminal se ferme et l'aperçu revient (voir `close_pane`). Faux
-    /// si l'onglet actif n'est pas un onglet de terminaux.
-    fn spawn_editor_in_preview(&mut self, line: &str, width: u16) -> bool {
-        let Some(index) = self.active else { return false };
-        if self.active_pane().is_none() || self.projects[index].viewer.is_none() {
+    /// Ouvre `target` dans l'éditeur qui tourne déjà dans le terminal `id` (Helix, Vim, ou
+    /// `nano -F`). Renvoie false si ce n'est pas possible : il faut alors lancer un nouvel éditeur.
+    fn reuse_editor(&mut self, index: usize, id: PaneId, argv: &[String], target: &editor::Target, preview: Option<u16>) -> bool {
+        let Some(pane) = self.panes.get(&id) else { return false };
+        if !pane.foreground_process().is_some_and(|fg| editor::process_names(argv).contains(&fg.as_str())) {
             return false;
         }
-        let main = self.hit.main_area;
-        let size = Size { cols: width.saturating_sub(1).max(10) as usize, lines: main.height.saturating_sub(1).max(3) as usize };
-        let project_path = self.projects[index].path.clone();
-        let Some(id) = self.spawn_pane(&project_path, &project_path, size) else { return false };
-        let project = &mut self.projects[index];
-        if let Some(Tab::Term { root, active, zoomed, .. }) = project.tabs.get_mut(project.active_tab) {
-            root.attach_right(id, main.width.max(1), width.saturating_sub(1));
-            *active = id;
-            *zoomed = false;
+        let steps = if let Some(cmd) = editor::reuse_command(argv, target) {
+            // Échap et `:` envoyés d'un bloc seraient lus comme Alt+: par l'éditeur.
+            let esc = if pane.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES) { b"\x1b[27u".to_vec() } else { b"\x1b".to_vec() };
+            vec![esc, format!("{cmd}\r").into_bytes()]
+        } else {
+            // nano : seulement s'il tourne vraiment avec -F (sinon Ctrl+R insérerait le fichier
+            // dans le texte en cours), et sans rouvrir le fichier que sa barre de titre affiche.
+            if Path::new(&target.file).is_dir() || !pane.foreground_argv().is_some_and(|a| editor::has_nano_multibuffer(&a)) {
+                return false;
+            }
+            let same_file = editor::nano_title_shows(&pane.screen_top_text(), &target.file);
+            match editor::nano_reuse_steps(argv, target, same_file) {
+                Some(steps) => steps,
+                None => return false,
+            }
+        };
+        if !self.reveal_pane(id) {
+            return false;
         }
+        let mut steps = steps.into_iter();
+        if let (Some(first), Some(pane)) = (steps.next(), self.panes.get(&id)) {
+            pane.write(first);
+        }
+        let rest: Vec<Vec<u8>> = steps.collect();
+        if !rest.is_empty() {
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                for (i, payload) in rest.into_iter().enumerate() {
+                    thread::sleep(if i == 0 { EDITOR_ESC_DELAY } else { Duration::from_millis(80) });
+                    let _ = tx.send(AppEvent::PaneWrite(id, payload));
+                }
+            });
+        }
+        if preview.is_some() && self.projects[index].preview_editor == Some(id) {
+            // L'éditeur réutilisé remplace déjà l'aperçu : celui affiché se range (il reviendra
+            // à la fermeture de l'éditeur).
+            if let Some(viewer) = self.projects[index].viewer.take() {
+                self.projects[index].viewer_stash = Some(viewer);
+            }
+            if self.focus == Focus::Viewer {
+                self.focus = Focus::Main;
+            }
+            self.dirty = true;
+        }
+        true
+    }
+
+    /// Lance l'éditeur à la place de la colonne d'aperçu : l'aperçu se ferme et un terminal de
+    /// la même largeur s'ajoute à droite de l'onglet (ou s'ouvre en onglet temporaire si l'onglet
+    /// actif n'est pas un onglet de terminaux). `exec` remplace son shell par l'éditeur : quand on
+    /// le quitte, le terminal se ferme et l'aperçu revient (voir `close_pane`).
+    fn spawn_editor_in_preview(&mut self, line: &str, width: u16) -> bool {
+        let Some(index) = self.active else { return false };
+        if self.projects[index].viewer.is_none() {
+            return false;
+        }
+        let (id, prev_tab) = if self.active_pane().is_some() {
+            let main = self.hit.main_area;
+            let size = Size { cols: width.saturating_sub(1).max(10) as usize, lines: main.height.saturating_sub(1).max(3) as usize };
+            let project_path = self.projects[index].path.clone();
+            let Some(id) = self.spawn_pane(&project_path, &project_path, size) else { return false };
+            let project = &mut self.projects[index];
+            if let Some(Tab::Term { root, active, zoomed, .. }) = project.tabs.get_mut(project.active_tab) {
+                root.attach_right(id, main.width.max(1), width.saturating_sub(1));
+                *active = id;
+                *zoomed = false;
+            }
+            (id, None)
+        } else {
+            let prev = (!self.projects[index].tabs.is_empty()).then_some(self.projects[index].active_tab);
+            let Some(id) = self.new_tab_named(None, None, false) else { return false };
+            (id, prev)
+        };
+        let project = &mut self.projects[index];
         project.viewer_stash = project.viewer.take();
+        project.viewer_prev_tab = prev_tab;
         project.preview_editor = Some(id);
         project.editor_pane = Some(id);
         if let Some(pane) = self.panes.get(&id) {
@@ -1892,16 +1988,22 @@ impl App {
     fn close_pane(&mut self, id: PaneId, ask: bool) {
         if ask {
             if let Some(name) = self.panes.get(&id).and_then(|p| p.foreground_process()) {
-                self.modal = Modal::Confirm {
+                self.set_modal(Modal::Confirm {
                     title: i18n::tr("Fermer ce terminal ?").into(),
                     body: i18n::trf("« {name} » est encore en cours d'exécution.", &[("name", &name)]),
                     action: Pending::ClosePane(id),
-                };
+                });
                 return;
             }
         }
         let Some(path) = self.pane_project.remove(&id) else { return };
-        if matches!(self.modal, Modal::Search { pane, .. } if pane == id) {
+        if matches!(
+            self.modal,
+            Modal::Search { pane, .. } if pane == id
+        ) || matches!(
+            self.modal,
+            Modal::Confirm { action: Pending::ClosePane(pid), .. } if pid == id
+        ) {
             self.modal = Modal::None;
         }
         self.panes.remove(&id);
@@ -1924,21 +2026,52 @@ impl App {
                 }
             }
         }
+        if project.editor_pane == Some(id) {
+            project.editor_pane = None;
+        }
+        let mut restored_tab = None;
         if project.preview_editor == Some(id) {
             // L'éditeur ouvert à la place de l'aperçu s'est fermé : l'aperçu revient (il se
             // recharge tout seul si le fichier a changé).
             project.preview_editor = None;
             let stash = project.viewer_stash.take();
+            restored_tab = project.viewer_prev_tab.take();
             if project.viewer.is_none() {
                 project.viewer = stash;
             }
         }
         if let Some(t) = empty_tab {
             project.tabs.remove(t);
+            project.viewer_prev_tab = project.viewer_prev_tab.and_then(|prev| shift_tab_index_on_remove(prev, t));
+            if let Some(mut prev) = restored_tab {
+                if t < prev {
+                    prev -= 1;
+                }
+                if prev < project.tabs.len() {
+                    project.active_tab = prev;
+                }
+            } else if project.active_tab > t {
+                project.active_tab -= 1;
+            }
             if project.active_tab >= project.tabs.len() {
                 project.active_tab = project.tabs.len().saturating_sub(1);
             }
             if Some(index) == self.active {
+                self.last_tab_click = None;
+                if matches!(self.drag, Some(Drag::Tab { .. })) {
+                    self.drag = None;
+                }
+                match &mut self.modal {
+                    Modal::RenameTab { index: ri, .. } => match shift_tab_index_on_remove(*ri, t) {
+                        Some(next) => *ri = next,
+                        None => self.modal = Modal::None,
+                    },
+                    Modal::Confirm { action: Pending::CloseTab(ci), .. } => match shift_tab_index_on_remove(*ci, t) {
+                        Some(next) => *ci = next,
+                        None => self.modal = Modal::None,
+                    },
+                    _ => {}
+                }
                 self.clear_active_tab_done();
             }
         }
@@ -1975,8 +2108,9 @@ impl App {
             Some(Tab::Doc { .. } | Tab::Agent { .. }) => {
                 if let Some(project) = self.project_mut() {
                     project.tabs.remove(index);
-                    if project.active_tab >= project.tabs.len() {
-                        project.active_tab = project.tabs.len().saturating_sub(1);
+                    project.viewer_prev_tab = project.viewer_prev_tab.and_then(|prev| shift_tab_index_on_remove(prev, index));
+                    if project.active_tab > index || project.active_tab >= project.tabs.len() {
+                        project.active_tab = project.active_tab.saturating_sub(1).min(project.tabs.len().saturating_sub(1));
                     }
                 }
             }
@@ -1985,11 +2119,11 @@ impl App {
                 if ask {
                     let running: Vec<String> = ids.iter().filter_map(|id| self.panes.get(id).and_then(|p| p.foreground_process())).collect();
                     if !running.is_empty() {
-                        self.modal = Modal::Confirm {
+                        self.set_modal(Modal::Confirm {
                             title: i18n::tr("Fermer cet onglet ?").into(),
                             body: i18n::trf("Toujours en cours d'exécution : {list}.", &[("list", &running.join(", "))]),
                             action: Pending::CloseTab(index),
-                        };
+                        });
                         return;
                     }
                 }
@@ -2002,8 +2136,30 @@ impl App {
                     self.forget_pane_ui(*id);
                 }
                 if let Some(project) = self.project_mut() {
+                    if project.editor_pane.is_some_and(|ed| ids.contains(&ed)) {
+                        project.editor_pane = None;
+                    }
+                    let mut restored_tab = None;
+                    if project.preview_editor.is_some_and(|ed| ids.contains(&ed)) {
+                        project.preview_editor = None;
+                        let stash = project.viewer_stash.take();
+                        restored_tab = project.viewer_prev_tab.take();
+                        if project.viewer.is_none() {
+                            project.viewer = stash;
+                        }
+                    }
                     project.tabs.remove(index);
-                    if project.active_tab > index || project.active_tab >= project.tabs.len() {
+                    project.viewer_prev_tab = project.viewer_prev_tab.and_then(|prev| shift_tab_index_on_remove(prev, index));
+                    if let Some(mut prev) = restored_tab {
+                        if index < prev {
+                            prev -= 1;
+                        }
+                        if prev < project.tabs.len() {
+                            project.active_tab = prev;
+                        } else if project.active_tab >= project.tabs.len() {
+                            project.active_tab = project.tabs.len().saturating_sub(1);
+                        }
+                    } else if project.active_tab > index || project.active_tab >= project.tabs.len() {
                         project.active_tab = project.active_tab.saturating_sub(1).min(project.tabs.len().saturating_sub(1));
                     }
                 }
@@ -2016,8 +2172,10 @@ impl App {
 
     fn close_doc_tab(&mut self) {
         if let Some(project) = self.project_mut() {
-            if matches!(project.tabs.get(project.active_tab), Some(Tab::Doc { .. } | Tab::Agent { .. })) {
-                project.tabs.remove(project.active_tab);
+            let idx = project.active_tab;
+            if matches!(project.tabs.get(idx), Some(Tab::Doc { .. } | Tab::Agent { .. })) {
+                project.tabs.remove(idx);
+                project.viewer_prev_tab = project.viewer_prev_tab.and_then(|prev| shift_tab_index_on_remove(prev, idx));
                 if project.active_tab >= project.tabs.len() {
                     project.active_tab = project.tabs.len().saturating_sub(1);
                 }
@@ -2191,7 +2349,7 @@ impl App {
         match project.tabs.get(index) {
             Some(Tab::Term { name, .. }) => {
                 let current = name.as_deref().unwrap_or("");
-                self.modal = Modal::RenameTab { index, input: TextInput::new(current) };
+                self.set_modal(Modal::RenameTab { index, input: TextInput::new(current) });
                 self.dirty = true;
             }
             Some(_) => {
@@ -2230,6 +2388,7 @@ impl App {
                     let dst = target as usize;
                     project.tabs.swap(cur, dst);
                     project.active_tab = dst;
+                    project.viewer_prev_tab = project.viewer_prev_tab.map(|prev| shift_tab_index_on_move(prev, cur, dst));
                     moved = true;
                 }
             }
@@ -2257,7 +2416,7 @@ impl App {
             }
         }
         self.focus = Focus::Main;
-        self.modal = Modal::PaneMode { kind, changed: false };
+        self.set_modal(Modal::PaneMode { kind, changed: false });
         self.dirty = true;
     }
 
@@ -2328,27 +2487,17 @@ impl App {
         if running.is_empty() {
             self.quit = true;
         } else {
-            self.modal = Modal::Confirm {
+            self.set_modal(Modal::Confirm {
                 title: i18n::tr("Quitter Sidetty ?").into(),
                 body: i18n::trf("Toujours en cours d'exécution : {list}.", &[("list", &running.join(", "))]),
                 action: Pending::Quit,
-            };
+            });
         }
     }
 
     pub fn shutdown(&mut self) {
         // Quitter pendant l'assistant : annule les aperçus et ne marque pas l'assistant comme terminé.
-        match std::mem::replace(&mut self.modal, Modal::None) {
-            Modal::Setup(setup) => {
-                let cancel = setup.cancel();
-                i18n::init(cancel.restore_lang);
-                self.theme = cancel.restore_theme_id.as_deref().and_then(themes::find);
-            }
-            Modal::ProjectSearch { cancel: Some(c), .. } => {
-                c.store(true, Ordering::Relaxed);
-            }
-            _ => {}
-        }
+        self.set_modal(Modal::None);
         self.save_state();
         for pane in self.panes.values() {
             pane.shutdown();
@@ -2391,7 +2540,7 @@ impl App {
         state.open_in_editor = self.settings.path_links == PathLinks::Editor;
         state.helix_download = self.settings.helix_download && editor::helix_asset(std::env::consts::ARCH).is_some();
         i18n::init(state.preview_lang());
-        self.modal = Modal::Setup(Box::new(state));
+        self.set_modal(Modal::Setup(Box::new(state)));
         self.dirty = true;
     }
 
@@ -2414,8 +2563,8 @@ impl App {
         self.settings.agents = enabled;
         if enabled {
             let now = Instant::now();
-            self.last_agents_all_poll = now - AGENTS_POLL_ALL;
-            self.last_agents_poll = now - AGENTS_POLL_ACTIVE;
+            self.last_agents_all_poll = now.checked_sub(AGENTS_POLL_ALL).unwrap_or(now);
+            self.last_agents_poll = now.checked_sub(AGENTS_POLL_ACTIVE).unwrap_or(now);
         } else {
             for p in &mut self.projects {
                 p.agents.clear();
@@ -2575,7 +2724,7 @@ impl App {
             .collect();
         self.focus = Focus::Main;
         self.clear_hover_link();
-        self.modal = Modal::Hints { pane: pane_id, hints, typed: String::new() };
+        self.set_modal(Modal::Hints { pane: pane_id, hints, typed: String::new() });
         self.dirty = true;
     }
 
@@ -2635,7 +2784,7 @@ impl App {
             .position(|it| matches!(it, ContextEntry::Item { enabled: true, .. }))
             .unwrap_or(0);
         self.clear_hover_link();
-        self.modal = Modal::ContextMenu { pane: Some(pane), x, y, link, items, selected };
+        self.set_modal(Modal::ContextMenu { pane: Some(pane), x, y, link, items, selected });
         self.dirty = true;
     }
 
@@ -2671,7 +2820,7 @@ impl App {
             })
             .collect();
         self.clear_hover_link();
-        self.modal = Modal::ContextMenu { pane: None, x, y, link: None, items, selected: 0 };
+        self.set_modal(Modal::ContextMenu { pane: None, x, y, link: None, items, selected: 0 });
         self.dirty = true;
     }
 
@@ -2779,11 +2928,11 @@ impl App {
         } else {
             i18n::trf("Ses terminaux seront fermés. Toujours en cours : {list}.", &[("list", &running.join(", "))])
         };
-        self.modal = Modal::Confirm {
+        self.set_modal(Modal::Confirm {
             title: i18n::trf("Retirer « {name} » de la liste ?", &[("name", &name)]),
             body,
             action: Pending::RemoveProject(path),
-        };
+        });
     }
 
     pub fn error(&mut self, title: &str, body: &str) {
@@ -2792,7 +2941,7 @@ impl App {
             body.push_str("\n\n");
             body.push_str(i18n::tr("Authentification requise : lance la commande une fois dans un terminal pour enregistrer tes identifiants."));
         }
-        self.modal = Modal::Error { title: title.to_string(), body, scroll: 0 };
+        self.set_modal(Modal::Error { title: title.to_string(), body, scroll: 0 });
         self.dirty = true;
     }
 
@@ -3009,7 +3158,7 @@ impl App {
         } else {
             i18n::tr("Les modifications non indexées seront perdues.").to_string()
         };
-        self.modal = Modal::Confirm { title, body, action: Pending::Discard(changes) };
+        self.set_modal(Modal::Confirm { title, body, action: Pending::Discard(changes) });
     }
 
     fn commit(&mut self, message: String, amend: bool, push: bool) {
@@ -3053,6 +3202,9 @@ impl App {
     }
 
     fn generate_message(&mut self) {
+        if self.ai_busy {
+            return;
+        }
         if !self.ai_available {
             self.toast(i18n::tr("Claude Code (commande claude) introuvable"));
             return;
@@ -3075,7 +3227,7 @@ impl App {
         let Some(repo) = project.repo.clone() else { return };
         let path = project.path.clone();
         let tx = self.tx.clone();
-        self.modal = Modal::Branches { filter: TextInput::default(), list: Vec::new(), selected: 0, loading: true };
+        self.set_modal(Modal::Branches { filter: TextInput::default(), list: Vec::new(), selected: 0, loading: true });
         thread::spawn(move || {
             let result = repo.branches();
             let _ = tx.send(AppEvent::Git(GitMsg::Branches { project: path, result }));
@@ -3094,7 +3246,7 @@ impl App {
             return;
         }
         let draft = project.draft.clone();
-        self.modal = Modal::Message { input: TextInput::new(&draft), amend };
+        self.set_modal(Modal::Message { input: TextInput::new(&draft), amend });
         self.dirty = true;
     }
 
@@ -3135,7 +3287,10 @@ impl App {
                     follow: true,
                     tailer,
                     inflight: false,
-                    last_poll: Instant::now() - AGENT_LOG_POLL,
+                    last_poll: {
+                        let now = Instant::now();
+                        now.checked_sub(AGENT_LOG_POLL).unwrap_or(now)
+                    },
                     end_appended: false,
                 });
                 self.projects[index].active_tab = self.projects[index].tabs.len() - 1;
@@ -3160,24 +3315,24 @@ impl App {
         match agents::stop_decision(self.stop_requests.get(&agent.key).copied(), Instant::now()) {
             agents::StopDecision::AskTerm => {
                 let pid_str = pid.to_string();
-                self.modal = Modal::Confirm {
+                self.set_modal(Modal::Confirm {
                     title: i18n::tr("Arrêter l'agent ?").into(),
                     body: i18n::trf(
                         "sidetty va envoyer un signal d'arrêt (SIGTERM) à « {name} » (PID {pid}).",
                         &[("name", &agent.name), ("pid", &pid_str)],
                     ),
                     action: Pending::StopAgent { agent, force: false },
-                };
+                });
             }
             agents::StopDecision::AlreadyRequested => {
                 self.toast(i18n::trf("Arrêt déjà demandé : {name}", &[("name", &agent.name)]));
             }
             agents::StopDecision::AskKill => {
-                self.modal = Modal::Confirm {
+                self.set_modal(Modal::Confirm {
                     title: i18n::tr("L'agent ne répond pas").into(),
                     body: i18n::trf("Forcer l'arrêt de « {name} » (SIGKILL) ?", &[("name", &agent.name)]),
                     action: Pending::StopAgent { agent, force: true },
-                };
+                });
             }
         }
         self.dirty = true;
@@ -3397,15 +3552,15 @@ impl App {
     }
 
     pub fn refresh_files_tree(&mut self) {
-        if self.files_inflight {
+        let Some(index) = self.active else { return };
+        if self.projects[index].files_inflight {
             return;
         }
-        let Some(project) = self.project() else { return };
-        let path = project.path.clone();
-        let is_repo = project.repo.is_some();
+        let path = self.projects[index].path.clone();
+        let is_repo = self.projects[index].repo.is_some();
         let mut dirs: Vec<String> = vec![String::new()];
-        dirs.extend(project.expanded_dirs.iter().cloned());
-        self.files_inflight = true;
+        dirs.extend(self.projects[index].expanded_dirs.iter().cloned());
+        self.projects[index].files_inflight = true;
         self.last_files_poll = Instant::now();
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -3440,13 +3595,13 @@ impl App {
     }
 
     pub fn refresh_markdown_list(&mut self) {
-        if self.md_inflight {
+        let Some(index) = self.active else { return };
+        if self.projects[index].md_inflight {
             return;
         }
-        let Some(project) = self.project() else { return };
-        let path = project.path.clone();
-        let is_repo = project.repo.is_some();
-        self.md_inflight = true;
+        let path = self.projects[index].path.clone();
+        let is_repo = self.projects[index].repo.is_some();
+        self.projects[index].md_inflight = true;
         self.last_md_poll = Instant::now();
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -3522,9 +3677,9 @@ impl App {
     fn handle_files(&mut self, msg: FilesMsg) {
         match msg {
             FilesMsg::TreeRefreshed { project, ignored, listings, removed_dirs } => {
-                self.files_inflight = false;
                 let Some(index) = self.project_index(&project) else { return };
                 let p = &mut self.projects[index];
+                p.files_inflight = false;
                 p.ignored = ignored;
                 for dead in &removed_dirs {
                     p.expanded_dirs.remove(dead);
@@ -3552,8 +3707,8 @@ impl App {
                 self.dirty = true;
             }
             FilesMsg::MarkdownListed { project, items } => {
-                self.md_inflight = false;
                 let Some(index) = self.project_index(&project) else { return };
+                self.projects[index].md_inflight = false;
                 self.projects[index].md_files = items;
                 self.projects[index].md_loaded = true;
                 if Some(index) == self.active {
@@ -3666,13 +3821,13 @@ impl App {
             self.spawn_project_files_load(index);
             (Vec::new(), true)
         };
-        self.modal = Modal::QuickOpen {
+        self.set_modal(Modal::QuickOpen {
             project: path,
             filter: TextInput::default(),
             results,
             selected: 0,
             loading,
-        };
+        });
         self.dirty = true;
     }
 
@@ -3683,7 +3838,7 @@ impl App {
         };
         let path = project.path.clone();
         let eng = search::engine(search::rg_available(), project.repo.is_some());
-        self.modal = Modal::ProjectSearch {
+        self.set_modal(Modal::ProjectSearch {
             project: path,
             engine: eng,
             input: TextInput::default(),
@@ -3699,7 +3854,7 @@ impl App {
             pending_at: None,
             search_id: 0,
             cancel: None,
-        };
+        });
         self.dirty = true;
     }
 
@@ -3930,6 +4085,10 @@ impl App {
     pub fn handle(&mut self, event: AppEvent) {
         match event {
             AppEvent::Input(ev) => self.handle_input(ev),
+            AppEvent::InputClosed => {
+                self.quit = true;
+                return;
+            }
             AppEvent::Term(id, ev) => self.handle_term(id, ev),
             AppEvent::Git(msg) => self.handle_git(msg),
             AppEvent::Agents(msg) => self.handle_agents(msg),
@@ -3944,13 +4103,16 @@ impl App {
                     self.open_in_editor(target);
                 }
             }
-            AppEvent::HelixProgress(progress) => {
-                if let Some(dl) = self.helix_dl.as_mut() {
+            AppEvent::HelixProgress(dl_id, progress) => {
+                if let Some(dl) = self.helix_dl.as_mut().filter(|d| d.id == dl_id) {
                     dl.progress = progress;
                     self.dirty = true;
                 }
             }
-            AppEvent::HelixDownloaded(result) => {
+            AppEvent::HelixDownloaded(dl_id, result) => {
+                if !self.helix_dl.as_ref().is_some_and(|d| d.id == dl_id) {
+                    return;
+                }
                 let cancelled = self.helix_dl.as_ref().is_some_and(|d| d.cancel.load(Ordering::Relaxed));
                 let shown = matches!(self.modal, Modal::HelixDownload);
                 match result {
@@ -4188,7 +4350,7 @@ impl App {
                             if let Modal::Message { input, .. } = &mut self.modal {
                                 *input = TextInput::new(&text);
                             } else {
-                                self.modal = Modal::Message { input: TextInput::new(&text), amend: false };
+                                self.set_modal(Modal::Message { input: TextInput::new(&text), amend: false });
                             }
                         }
                         self.toast(i18n::tr("Message généré : Entrée pour valider le commit"));
@@ -4413,15 +4575,21 @@ impl App {
             }
         }
         // Actualisation périodique (3 s) des onglets Fichiers et Markdown quand ils sont visibles.
-        if self.focused_window && !self.sidebar_collapsed && !self.collapsed_cards.contains(&Card::Git) && self.active.is_some() {
-            match self.git_tab {
-                GitTab::Files if !self.files_inflight && now.duration_since(self.last_files_poll) >= FILES_POLL_INTERVAL => {
-                    self.refresh_files_tree();
+        if self.focused_window && !self.sidebar_collapsed && !self.collapsed_cards.contains(&Card::Git) {
+            if let Some(index) = self.active {
+                match self.git_tab {
+                    GitTab::Files
+                        if !self.projects[index].files_inflight && now.duration_since(self.last_files_poll) >= FILES_POLL_INTERVAL =>
+                    {
+                        self.refresh_files_tree();
+                    }
+                    GitTab::Markdown
+                        if !self.projects[index].md_inflight && now.duration_since(self.last_md_poll) >= FILES_POLL_INTERVAL =>
+                    {
+                        self.refresh_markdown_list();
+                    }
+                    _ => {}
                 }
-                GitTab::Markdown if !self.md_inflight && now.duration_since(self.last_md_poll) >= FILES_POLL_INTERVAL => {
-                    self.refresh_markdown_list();
-                }
-                _ => {}
             }
         }
         if now.duration_since(self.last_cmd_watch) >= CMD_WATCH_INTERVAL {
@@ -4483,17 +4651,30 @@ impl App {
                     self.request_refresh(i, Duration::ZERO, false);
                 }
             }
-            Event::FocusLost => self.focused_window = false,
+            Event::FocusLost => {
+                self.focused_window = false;
+                self.drag = None;
+                self.selecting = None;
+                self.mouse_target = None;
+            }
             _ => {}
         }
     }
 
     fn handle_paste(&mut self, text: &str) {
+        let single_line = |s: &str| s.replace(['\r', '\n'], " ");
         match &mut self.modal {
-            Modal::Message { input, .. } => input.insert_str(text),
-            Modal::AddProject { input } => input.insert_str(text.trim()),
+            Modal::Message { input, .. } => {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+                input.insert_str(&normalized);
+            }
+            Modal::AddProject { input } => {
+                let cleaned = single_line(text);
+                input.insert_str(cleaned.trim());
+            }
             Modal::NewWorktree { branch, folder, folder_edited, focus, main_repo, branches, selected, .. } => {
-                let cleaned = text.trim();
+                let cleaned = single_line(text);
+                let cleaned = cleaned.trim();
                 match focus {
                     WorktreeField::Branch => {
                         branch.insert_str(cleaned);
@@ -4509,8 +4690,23 @@ impl App {
                     }
                 }
             }
-            Modal::RenameTab { input, .. } => input.insert_str(text.replace(['\r', '\n'], " ").trim()),
-            Modal::Branches { filter, .. } => filter.insert_str(text.trim()),
+            Modal::RenameTab { input, .. } => input.insert_str(single_line(text).trim()),
+            Modal::Palette { filter, selected, .. } => {
+                let cleaned = single_line(text);
+                let cleaned = cleaned.trim();
+                if !cleaned.is_empty() {
+                    filter.insert_str(cleaned);
+                    *selected = 0;
+                }
+            }
+            Modal::Branches { filter, selected, .. } => {
+                let cleaned = single_line(text);
+                let cleaned = cleaned.trim();
+                if !cleaned.is_empty() {
+                    filter.insert_str(cleaned);
+                    *selected = 0;
+                }
+            }
             Modal::QuickOpen { project, filter, results, selected, .. } => {
                 let cleaned = text.replace(['\r', '\n'], " ");
                 let cleaned = cleaned.trim();
@@ -4624,9 +4820,9 @@ impl App {
                         pane.scroll_to(scroll);
                         return;
                     }
-                    if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT {
+                    if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT && !mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
                         pane.send_input(keys::shift_enter_bytes(pane.foreground_process().is_some()).to_vec());
-                    } else if let Some(bytes) = keys::encode(key, mode) {
+                    } else if let Some(bytes) = keys::encode(key, mode, self.enhanced_keys) {
                         pane.send_input(bytes);
                     }
                 }
@@ -4642,7 +4838,7 @@ impl App {
     }
 
     pub fn open_palette(&mut self, kind: PaletteKind) {
-        self.modal = Modal::Palette { filter: TextInput::default(), selected: 0, kind };
+        self.set_modal(Modal::Palette { filter: TextInput::default(), selected: 0, kind });
         self.dirty = true;
     }
 
@@ -4891,7 +5087,7 @@ impl App {
             }
             Action::AgentInstructions => {
                 let targets = agents::existing_instruction_files(&util::home_dir());
-                self.modal = Modal::Instructions { targets, selected: 0 };
+                self.set_modal(Modal::Instructions { targets, selected: 0 });
             }
             Action::GitPanel => {
                 self.set_sidebar_collapsed(false);
@@ -4995,7 +5191,7 @@ impl App {
                 self.save_state();
             }
             Action::SetupAssistant => self.open_setup(false),
-            Action::Help => self.modal = Modal::Help,
+            Action::Help => self.set_modal(Modal::Help { scroll: 0 }),
             Action::OpenPalette => self.open_palette(PaletteKind::Commands),
             Action::Quit => self.request_quit(),
             Action::SearchTerminal => self.open_search(),
@@ -5017,7 +5213,7 @@ impl App {
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.clear_search();
         }
-        self.modal = Modal::Search { pane: id, input: TextInput::default(), not_found: false };
+        self.set_modal(Modal::Search { pane: id, input: TextInput::default(), not_found: false });
         self.dirty = true;
     }
 
@@ -5049,7 +5245,7 @@ impl App {
         if !text.ends_with('/') {
             text.push('/');
         }
-        self.modal = Modal::AddProject { input: TextInput::new(&text) };
+        self.set_modal(Modal::AddProject { input: TextInput::new(&text) });
     }
 
     fn open_or_activate_worktree(&mut self, wt_path: &Path) {
@@ -5094,7 +5290,7 @@ impl App {
         let branches = initial_branches.clone().unwrap_or_default();
         let folder_text = default_worktree_folder_text(&main_repo, branch_text, &branches);
         let loading = initial_branches.is_none();
-        self.modal = Modal::NewWorktree {
+        self.set_modal(Modal::NewWorktree {
             branch: TextInput::new(branch_text),
             folder: TextInput::new(&folder_text),
             folder_edited: false,
@@ -5103,7 +5299,7 @@ impl App {
             branches,
             selected: 0,
             loading,
-        };
+        });
         if loading {
             let tx = self.tx.clone();
             thread::spawn(move || {
@@ -5153,7 +5349,7 @@ impl App {
             .unwrap_or_else(|| repo.root.canonicalize().unwrap_or_else(|_| repo.root.clone()));
         let path = project.path.clone();
         let tx = self.tx.clone();
-        self.modal = Modal::OpenWorktree { list: Vec::new(), selected: 0, loading: true, main_repo: main_repo.clone() };
+        self.set_modal(Modal::OpenWorktree { list: Vec::new(), selected: 0, loading: true, main_repo: main_repo.clone() });
         thread::spawn(move || {
             let result = worktree::list_worktrees(&repo.root);
             let _ = tx.send(AppEvent::Git(GitMsg::Worktrees { project: path, main_repo, result }));
@@ -5167,14 +5363,14 @@ impl App {
         let path = project.path.clone();
         let name = project.name.clone();
         let branch = project.status.as_ref().and_then(|s| s.branch.clone()).unwrap_or_else(|| "HEAD".into());
-        self.modal = Modal::Confirm {
+        self.set_modal(Modal::Confirm {
             title: i18n::trf("Supprimer le worktree {name} ?", &[("name", &name)]),
             body: i18n::trf(
                 "Le dossier {path} sera effacé. La branche {branch} est conservée.",
                 &[("path", &util::shorten_home(&path)), ("branch", &branch)],
             ),
             action: Pending::RemoveWorktree { path, main_repo, check_running: true },
-        };
+        });
         self.dirty = true;
     }
 
@@ -5387,11 +5583,11 @@ impl App {
             }
             KeyCode::Char('O') => {
                 if let Some(op) = self.project().and_then(|p| p.status.as_ref()).and_then(|s| s.operation.clone()) {
-                    self.modal = Modal::Confirm {
+                    self.set_modal(Modal::Confirm {
                         title: i18n::trf("Abandonner le {op} ?", &[("op", &op)]),
                         body: i18n::tr("Le dépôt reviendra à son état d'avant l'opération.").into(),
                         action: Pending::AbortOperation(op),
-                    };
+                    });
                 }
                 return;
             }
@@ -5607,11 +5803,29 @@ impl App {
                 }
                 self.modal = Modal::Palette { filter, selected, kind };
             }
-            Modal::Help => {
-                if !matches!(key.code, KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('?')) {
-                    self.modal = Modal::Help;
+            Modal::Help { mut scroll } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter | KeyCode::Char('?') => {}
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    self.modal = Modal::Help { scroll };
                 }
-            }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Modal::Help { scroll };
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    scroll = scroll.saturating_add(10);
+                    self.modal = Modal::Help { scroll };
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(10);
+                    self.modal = Modal::Help { scroll };
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    self.modal = Modal::Help { scroll: 0 };
+                }
+                _ => self.modal = Modal::Help { scroll },
+            },
             Modal::Instructions { targets, mut selected } => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {}
                 KeyCode::Char('c') | KeyCode::Char('C') => {
@@ -5643,8 +5857,11 @@ impl App {
             },
             Modal::Error { title, body, scroll } => match key.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {}
-                KeyCode::Down | KeyCode::Char('j') => self.modal = Modal::Error { title, body, scroll: scroll + 1 },
+                KeyCode::Down | KeyCode::Char('j') => self.modal = Modal::Error { title, body, scroll: scroll.saturating_add(1) },
                 KeyCode::Up | KeyCode::Char('k') => self.modal = Modal::Error { title, body, scroll: scroll.saturating_sub(1) },
+                KeyCode::PageDown | KeyCode::Char(' ') => self.modal = Modal::Error { title, body, scroll: scroll.saturating_add(10) },
+                KeyCode::PageUp => self.modal = Modal::Error { title, body, scroll: scroll.saturating_sub(10) },
+                KeyCode::Home | KeyCode::Char('g') => self.modal = Modal::Error { title, body, scroll: 0 },
                 _ => self.modal = Modal::Error { title, body, scroll },
             },
             Modal::Confirm { title, body, action } => match key.code {
@@ -5869,8 +6086,8 @@ impl App {
                         let name = filter.text.trim().to_string();
                         if !name.is_empty() {
                             self.create_branch(name);
+                            return;
                         }
-                        return;
                     }
                     KeyCode::Char('f') if ctrl => {
                         if let Some(branch) = visible.get(selected).filter(|b| !b.current) {
@@ -5880,8 +6097,8 @@ impl App {
                                 body: i18n::trf("Fusionner « {branch} » dans « {current} ».", &[("branch", &branch.name), ("current", &current)]),
                                 action: Pending::Merge(branch.name.clone()),
                             };
+                            return;
                         }
-                        return;
                     }
                     KeyCode::Char('d') if ctrl => {
                         if let Some(branch) = visible.get(selected).filter(|b| !b.current && !b.remote) {
@@ -5898,8 +6115,8 @@ impl App {
                                 body,
                                 action: Pending::DeleteBranch(branch.name.clone()),
                             };
+                            return;
                         }
-                        return;
                     }
                     _ => {
                         if filter.edit(&key) {
@@ -6284,7 +6501,8 @@ impl App {
                         self.stop_requests.insert(agent.key.clone(), Instant::now());
                         self.toast(i18n::trf("Arrêt demandé : {name}", &[("name", &agent.name)]));
                     }
-                    self.last_agents_poll = Instant::now() - AGENTS_POLL_ACTIVE;
+                    let now = Instant::now();
+                    self.last_agents_poll = now.checked_sub(AGENTS_POLL_ACTIVE).unwrap_or(now);
                 }
                 Err(err) => {
                     if matches!(err, agents::StopError::AlreadyFinished) {
@@ -6492,6 +6710,10 @@ impl App {
                         }
                         return;
                     }
+                    if !self.hit.modal_rect.is_some_and(|r| inside(&r)) {
+                        self.modal = Modal::None;
+                    }
+                    return;
                 }
                 if let Modal::QuickOpen { project, filter, results, .. } = &self.modal {
                     if let Some((i, _)) = self.hit.palette_items.iter().find(|(_, r)| inside(r)) {
@@ -6531,13 +6753,29 @@ impl App {
                     }
                     return;
                 }
-                if matches!(self.modal, Modal::Help | Modal::Error { .. } | Modal::Palette { .. }) {
+                if matches!(self.modal, Modal::Help { .. } | Modal::Error { .. }) {
                     self.modal = Modal::None;
                 }
             }
             if let MouseEventKind::ScrollDown | MouseEventKind::ScrollUp = mouse.kind {
                 let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
                 match &self.modal {
+                    Modal::Help { .. } => {
+                        if let Modal::Help { scroll } = &mut self.modal {
+                            *scroll = if up { scroll.saturating_sub(3) } else { scroll.saturating_add(3) };
+                        }
+                    }
+                    Modal::Error { .. } => {
+                        if let Modal::Error { scroll, .. } = &mut self.modal {
+                            *scroll = if up { scroll.saturating_sub(3) } else { scroll.saturating_add(3) };
+                        }
+                    }
+                    Modal::Instructions { .. } => {
+                        if let Modal::Instructions { targets, selected } = &mut self.modal {
+                            let max = targets.len().saturating_sub(1);
+                            *selected = if up { selected.saturating_sub(1) } else { (*selected + 1).min(max) };
+                        }
+                    }
                     Modal::Palette { filter, kind, .. } => {
                         let max = filter_entries(self.palette_entries(*kind), &filter.text).len().saturating_sub(1);
                         if let Modal::Palette { selected, .. } = &mut self.modal {
@@ -6594,6 +6832,9 @@ impl App {
                                         let tab = project.tabs.remove(index);
                                         project.tabs.insert(target, tab);
                                         project.active_tab = target;
+                                        project.viewer_prev_tab = project
+                                            .viewer_prev_tab
+                                            .map(|prev| shift_tab_index_on_move(prev, index, target));
                                         index = target;
                                         dragged = true;
                                         self.dirty = true;
@@ -7067,6 +7308,28 @@ impl App {
     }
 }
 
+fn shift_tab_index_on_remove(idx: usize, removed: usize) -> Option<usize> {
+    if removed == idx {
+        None
+    } else if removed < idx {
+        Some(idx - 1)
+    } else {
+        Some(idx)
+    }
+}
+
+fn shift_tab_index_on_move(idx: usize, from: usize, to: usize) -> usize {
+    if idx == from {
+        to
+    } else if from < to && idx > from && idx <= to {
+        idx - 1
+    } else if to < from && idx >= to && idx < from {
+        idx + 1
+    } else {
+        idx
+    }
+}
+
 /// Première modification git du projet correspondant au fichier canonique `canon`.
 /// Ligne du fichier à ouvrir depuis la colonne d'aperçu : la ligne ciblée si elle est
 /// visible, sinon la première ligne visible (texte brut) ; None pour le Markdown rendu.
@@ -7333,6 +7596,7 @@ pub(crate) mod tests {
             persist: false,
             quit: false,
             dirty: false,
+            enhanced_keys: false,
             last_others_poll: now,
             last_git_watch: now,
             git_watch_state: None,
@@ -7342,8 +7606,6 @@ pub(crate) mod tests {
             last_agents_cleanup: now,
             last_agents_anim: now,
             stop_requests: HashMap::new(),
-            files_inflight: false,
-            md_inflight: false,
             last_files_poll: now,
             last_md_poll: now,
             last_viewer_check: now,
@@ -7559,6 +7821,7 @@ pub(crate) mod tests {
             persist: false,
             quit: false,
             dirty: false,
+            enhanced_keys: false,
             last_others_poll: now,
             last_git_watch: now,
             git_watch_state: None,
@@ -7568,8 +7831,6 @@ pub(crate) mod tests {
             last_agents_cleanup: now,
             last_agents_anim: now,
             stop_requests: HashMap::new(),
-            files_inflight: false,
-            md_inflight: false,
             last_files_poll: now,
             last_md_poll: now,
             last_viewer_check: now,
@@ -8532,5 +8793,182 @@ pub(crate) mod tests {
         assert_eq!(paths, vec![main.clone(), wt1, wt2, other]);
         assert_eq!(app.projects[1].worktree_of.as_ref(), Some(&main));
         assert_eq!(app.projects[2].worktree_of.as_ref(), Some(&main));
+    }
+
+    #[test]
+    fn text_input_ignores_alt_chars_and_close_tab_preserves_active_and_preview() {
+        // Alt+lettre ne doit pas insérer de caractère dans un champ texte.
+        let mut input = TextInput::new("abc");
+        assert!(!input.edit(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)));
+        assert_eq!(input.text, "abc");
+
+        // Fermer un onglet Doc situé avant l'onglet actif garde le même onglet actif.
+        let mut app = test_app_with_projects();
+        let make_doc = |key: &str| Tab::Doc {
+            key: key.into(),
+            title: key.into(),
+            subtitle: String::new(),
+            lines: Vec::new(),
+            scroll: 0,
+            loading: false,
+            diff: None,
+        };
+        app.projects[0].tabs = vec![make_doc("d0"), make_doc("d1"), make_doc("d2")];
+        app.projects[0].active_tab = 1;
+        app.close_tab(0, false);
+        assert_eq!(app.projects[0].active_tab, 0);
+        assert!(matches!(app.projects[0].tabs[0], Tab::Doc { ref key, .. } if key == "d1"));
+
+        // Fermer l'onglet contenant `preview_editor` restaure l'aperçu et l'onglet précédent.
+        let prev_viewer = ViewerState::new("README.md".into(), PathBuf::from("/tmp/README.md"), None);
+        app.projects[0].tabs = vec![
+            make_doc("diff"),
+            Tab::Term { root: Node::Leaf(42), active: 42, zoomed: false, done: false, name: None },
+        ];
+        app.projects[0].active_tab = 1;
+        app.projects[0].preview_editor = Some(42);
+        app.projects[0].editor_pane = Some(42);
+        app.projects[0].viewer_stash = Some(prev_viewer);
+        app.projects[0].viewer_prev_tab = Some(0);
+        app.close_tab(1, false);
+        assert_eq!(app.projects[0].preview_editor, None);
+        assert_eq!(app.projects[0].editor_pane, None);
+        assert_eq!(app.projects[0].active_tab, 0);
+        assert_eq!(app.projects[0].viewer.as_ref().map(|v| v.rel_path.as_str()), Some("README.md"));
+    }
+
+    #[test]
+    fn paste_and_modals_handle_palette_branches_help_and_cancellation() {
+        let mut app = test_app_with_projects();
+
+        // Coller dans la palette filtre et remet la sélection à 0.
+        app.open_palette(PaletteKind::Commands);
+        if let Modal::Palette { ref mut selected, .. } = app.modal {
+            *selected = 3;
+        }
+        app.handle_paste("  thème\n");
+        match &app.modal {
+            Modal::Palette { filter, selected, .. } => {
+                assert_eq!(filter.text, "thème");
+                assert_eq!(*selected, 0);
+            }
+            _ => panic!("la palette devrait rester ouverte"),
+        }
+
+        // Un clic dans la palette (hors entrée) ne la ferme pas ; un clic dehors la ferme.
+        app.hit.modal_rect = Some(Rect::new(10, 5, 60, 20));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 15,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.modal, Modal::Palette { .. }));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.modal, Modal::None));
+
+        // Branches : coller nettoie les retours à la ligne et réinitialise `selected`,
+        // et Ctrl+N vide / Ctrl+F sur la branche courante / Ctrl+D sur une distante gardent la modale ouverte.
+        let mk_branch = |name: &str, current: bool, remote: bool| Branch {
+            name: name.into(),
+            current,
+            remote,
+            upstream: None,
+            merged: false,
+            date: 0,
+            subject: String::new(),
+            worktree_path: None,
+        };
+        app.set_modal(Modal::Branches {
+            filter: TextInput::default(),
+            list: vec![mk_branch("main", true, false), mk_branch("origin/dev", false, true)],
+            selected: 1,
+            loading: false,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Modal::Branches { .. }));
+        app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Modal::Branches { .. }));
+        app.handle_paste("main\n");
+        match &app.modal {
+            Modal::Branches { filter, selected, .. } => {
+                assert_eq!(filter.text, "main");
+                assert_eq!(*selected, 0);
+            }
+            _ => panic!("branches modal should remain open"),
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Modal::Branches { .. }));
+
+        // Remplacer ProjectSearch par une autre modale annule la recherche en arrière-plan et nettoie `drag`.
+        let flag = Arc::new(AtomicBool::new(false));
+        app.open_project_search();
+        if let Modal::ProjectSearch { ref mut cancel, .. } = app.modal {
+            *cancel = Some(Arc::clone(&flag));
+        }
+        app.drag = Some(Drag::Sidebar);
+        app.error("Erreur", "détail");
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(app.drag.is_none());
+
+        // Help défile au clavier et à la molette, et InputClosed quitte proprement.
+        app.run_action(Action::Help);
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(app.modal, Modal::Help { scroll: 1 }));
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(matches!(app.modal, Modal::Help { scroll: 4 }));
+        app.handle(AppEvent::InputClosed);
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn tab_drag_close_doc_and_async_pane_exit_keep_indices_consistent() {
+        let mut app = test_app_with_projects();
+        let make_term = |id: PaneId| Tab::Term { root: Node::Leaf(id), active: id, zoomed: false, done: false, name: None };
+        let path = app.projects[0].path.clone();
+
+        // Glisser un onglet met à jour `viewer_prev_tab`.
+        app.projects[0].tabs = vec![dummy_doc_tab("d0"), dummy_doc_tab("d1"), dummy_doc_tab("d2")];
+        app.projects[0].active_tab = 0;
+        app.projects[0].viewer_prev_tab = Some(2);
+        app.hit.tabs = vec![(0, Rect::new(0, 0, 10, 1)), (1, Rect::new(14, 0, 10, 1)), (2, Rect::new(28, 0, 10, 1))];
+        app.drag = Some(Drag::Tab { index: 0, dragged: false, last_x: 2 });
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 30,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.projects[0].active_tab, 2);
+        assert_eq!(app.projects[0].viewer_prev_tab, Some(1));
+        app.drag = None;
+
+        // `close_doc_tab` décale `viewer_prev_tab`.
+        app.projects[0].active_tab = 0;
+        app.close_doc_tab();
+        assert_eq!(app.projects[0].viewer_prev_tab, Some(0));
+
+        // Fermeture asynchrone d'un panneau avant l'onglet en cours de renommage : l'indice suit.
+        app.projects[0].tabs = vec![make_term(101), make_term(102), make_term(103)];
+        app.pane_project.insert(101, path.clone());
+        app.pane_project.insert(102, path.clone());
+        app.pane_project.insert(103, path);
+        app.projects[0].active_tab = 2;
+        app.open_rename_tab(2);
+        app.close_pane(101, false);
+        assert!(matches!(app.modal, Modal::RenameTab { index: 1, .. }));
+        // Si l'onglet en cours de renommage se ferme lui-même, la modale se ferme.
+        app.close_pane(103, false);
+        assert!(matches!(app.modal, Modal::None));
     }
 }

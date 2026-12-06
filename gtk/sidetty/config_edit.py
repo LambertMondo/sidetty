@@ -46,8 +46,11 @@ def _advance_toml_state(text: str, state: str | None, bracket_depth: int) -> tup
                 i += 2
                 continue
             if i + 2 < n and text[i : i + 3] == state * 3:
+                end_q = i + 3
+                while end_q < n and end_q < i + 5 and text[end_q] == state:
+                    end_q += 1
                 state = None
-                i += 3
+                i = end_q
                 continue
             i += 1
             continue
@@ -101,46 +104,68 @@ def _key_value_end_line(lines: list[str], start_idx: int, after_eq: str, limit: 
 
 
 def _match_key_line(line: str, key: str) -> str | None:
-    """Vérifie si `line` correspond à `^\\s*<key>\\s*=` et renvoie la partie après `=`."""
+    """Vérifie si `line` correspond à `^\\s*(<key>|"<key>"|'<key>')\\s*=` et renvoie la partie après `=`."""
     trimmed = line.lstrip(" \t")
-    if not trimmed.startswith(key):
-        return None
-    rest = trimmed[len(key) :].lstrip(" \t")
-    if not rest.startswith("="):
-        return None
-    return rest[1:]
+    for candidate in (key, f'"{key}"', f"'{key}'"):
+        if trimmed.startswith(candidate):
+            rest = trimmed[len(candidate) :].lstrip(" \t")
+            if rest.startswith("="):
+                return rest[1:]
+    return None
 
 
-def _split_trailing_comment(after_eq: str) -> tuple[str, str] | None:
-    """Extrait `(espaces_avant_commentaire, "# ...")` hors chaîne dans la partie après `=`."""
+def _split_trailing_comment(text: str, ml_quote: str | None = None) -> tuple[str, str] | None:
+    """Extrait `(espaces_avant_commentaire, "# ...")` hors chaîne (simple ou multiligne)."""
     i = 0
-    n = len(after_eq)
-    in_double = False
-    in_single = False
+    n = len(text)
+    state = ml_quote
     while i < n:
-        ch = after_eq[i]
-        if in_double:
-            if ch == "\\":
+        if state is not None:
+            if state == '"' and text[i] == "\\":
                 i += 2
                 continue
-            if ch == '"':
-                in_double = False
+            if i + 2 < n and text[i : i + 3] == state * 3:
+                end_q = i + 3
+                while end_q < n and end_q < i + 5 and text[end_q] == state:
+                    end_q += 1
+                state = None
+                i = end_q
+                continue
             i += 1
-        elif in_single:
-            if ch == "'":
-                in_single = False
-            i += 1
+            continue
+        ch = text[i]
+        if ch == '"':
+            if i + 2 < n and text[i : i + 3] == '"""':
+                state = '"'
+                i += 3
+            else:
+                i += 1
+                while i < n:
+                    if text[i] == "\\":
+                        i += 2
+                    elif text[i] == '"':
+                        i += 1
+                        break
+                    else:
+                        i += 1
+        elif ch == "'":
+            if i + 2 < n and text[i : i + 3] == "'''":
+                state = "'"
+                i += 3
+            else:
+                i += 1
+                while i < n:
+                    if text[i] == "'":
+                        i += 1
+                        break
+                    i += 1
+        elif ch == "#":
+            ws_start = i
+            while ws_start > 0 and text[ws_start - 1] in (" ", "\t"):
+                ws_start -= 1
+            ws = text[ws_start:i] or " "
+            return ws, text[i:]
         else:
-            if ch == '"':
-                in_double = True
-            elif ch == "'":
-                in_single = True
-            elif ch == "#":
-                ws_start = i
-                while ws_start > 0 and after_eq[ws_start - 1] in (" ", "\t"):
-                    ws_start -= 1
-                ws = after_eq[ws_start:i] or " "
-                return ws, after_eq[i:]
             i += 1
     return None
 
@@ -190,8 +215,15 @@ def update_config_text(
         if found_range is not None:
             start, end = found_range
             if value is not None:
-                tail = (_match_key_line(lines[start], key) or "") if start == end else lines[end]
-                comment_info = _split_trailing_comment(tail)
+                after_start = _match_key_line(lines[start], key) or ""
+                if start == end:
+                    tail, tail_quote = after_start, None
+                else:
+                    tail_quote, tail_depth = _advance_toml_state(after_start, None, 0)
+                    for mid in range(start + 1, end):
+                        tail_quote, tail_depth = _advance_toml_state(lines[mid], tail_quote, tail_depth)
+                    tail = lines[end]
+                comment_info = _split_trailing_comment(tail, tail_quote)
                 if comment_info is not None:
                     ws, comment = comment_info
                     lines[start] = f"{key} = {value}{ws}{comment}"

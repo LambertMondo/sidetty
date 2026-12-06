@@ -32,7 +32,8 @@ fn base_command(cwd: &Path, args: &[&str]) -> Command {
         .env("GIT_MERGE_AUTOEDIT", "no")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_PREFIX");
     cmd
 }
 
@@ -716,14 +717,19 @@ impl Repo {
     pub fn diff_change(&self, change: &Change) -> GitResult<String> {
         if change.group == Group::Untracked {
             let full = self.root.join(&change.path);
-            let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
-            if size as usize > MAX_OUTPUT {
-                return Ok(format!(
-                    "{}\n",
-                    i18n::trf("Fichier non suivi trop volumineux pour l'aperçu ({size} Kio).", &[("size", &(size / 1024).to_string())])
-                ));
+            if let Ok(meta) = std::fs::symlink_metadata(&full) {
+                let ft = meta.file_type();
+                if !ft.is_file() && !ft.is_symlink() {
+                    return Ok(format!("{}\n", i18n::tr("(aucune différence de contenu : changement de mode ou de type)")));
+                }
+                if ft.is_file() && meta.len() as usize > MAX_OUTPUT {
+                    return Ok(format!(
+                        "{}\n",
+                        i18n::trf("Fichier non suivi trop volumineux pour l'aperçu ({size} Kio).", &[("size", &(meta.len() / 1024).to_string())])
+                    ));
+                }
             }
-            let out = run(&self.root, &["diff", "--no-index", "--no-color", "--", "/dev/null", &change.path], None)?;
+            let out = run(&self.root, &["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", &change.path], None)?;
             let s = text(&out.stdout);
             return Ok(if s.is_empty() { format!("{}\n", i18n::tr("(fichier vide)")) } else { limit(s) });
         }
@@ -761,6 +767,7 @@ impl Repo {
             &date_arg,
             &fmt_arg,
             sha,
+            "--",
         ])
         .map(limit)
     }
@@ -834,9 +841,7 @@ pub fn generate_commit_message(repo: &Repo, command: Option<&[String]>) -> GitRe
 }
 
 pub fn claude_available() -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|p| p.join("claude").is_file()))
-        .unwrap_or(false)
+    crate::editor::in_path("claude")
 }
 
 #[cfg(test)]

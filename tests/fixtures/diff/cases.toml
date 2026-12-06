@@ -115,6 +115,63 @@ rows = [
 ]
 files = ["c.py"]
 
+[[parse]]
+name = "diff combiné (merge)"
+text = '''
+diff --cc src/m.rs
+index 111,222..333
+--- a/src/m.rs
++++ b/src/m.rs
+@@@ -1,5 -1,5 +1,5 @@@
+  fn main() {
+ -    let from_p2 = 0;
+ +    let from_p1 = 1;
+++    let added = 2;
+-     let dropped_p1 = 3;
+--    let dropped_both = 4;
++     let kept_p2 = 5;
+  }
+'''
+rows = [
+    ["file", 0, 0, "diff --cc src/m.rs"],
+    ["meta", 0, 0, "index 111,222..333"],
+    ["meta", 0, 0, "--- a/src/m.rs"],
+    ["meta", 0, 0, "+++ b/src/m.rs"],
+    ["hunk", 0, 0, "@@@ -1,5 -1,5 +1,5 @@@"],
+    ["context", 1, 1, "fn main() {"],
+    ["del", 0, 0, "    let from_p2 = 0;"],
+    ["add", 2, 2, "    let from_p1 = 1;"],
+    ["add", 0, 3, "    let added = 2;"],
+    ["del", 3, 0, "    let dropped_p1 = 3;"],
+    ["del", 4, 0, "    let dropped_both = 4;"],
+    ["add", 0, 4, "    let kept_p2 = 5;"],
+    ["context", 5, 5, "}"],
+]
+files = ["src/m.rs"]
+
+[[parse]]
+name = "fin sans retour à la ligne entre retrait et ajout"
+text = '''
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1 +1 @@
+-let total = prix * 2;
+\ No newline at end of file
++let total = prix * 3;
+'''
+rows = [
+    ["file", 0, 0, "diff --git a/a.rs b/a.rs"],
+    ["meta", 0, 0, "--- a/a.rs"],
+    ["meta", 0, 0, "+++ b/a.rs"],
+    ["hunk", 0, 0, "@@ -1 +1 @@"],
+    ["del", 1, 0, "let total = prix * 2;"],
+    ["nonewline", 0, 0, '\ No newline at end of file'],
+    ["add", 0, 1, "let total = prix * 3;"],
+]
+files = ["a.rs"]
+emphasis = [[4, [[19, 20]]], [6, [[19, 20]]]]
+
 [[intraline]]
 name = "un mot changé"
 a = "let total = prix * 2;"
@@ -188,3 +245,15 @@ text = '''
 rows = [["full", 0], ["pair", -1, 1], ["pair", 2, 2], ["pair", 3, -1]]
 starts = [1, 3]
 split_starts = [1, 3]
+
+[[split]]
+name = "fin sans retour à la ligne entre retrait et ajout"
+text = '''
+@@ -1 +1 @@
+-ancien
+\ No newline at end of file
++nouveau
+'''
+rows = [["full", 0], ["pair", 1, 3], ["full", 2]]
+starts = [1]
+split_starts = [1]

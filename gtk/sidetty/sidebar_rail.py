@@ -62,7 +62,7 @@ class _RailProjectButton(Gtk.Button):
             self.dot.add_css_class(activity[0])
 
         # Infobulle : nom du projet et état (branche, modifications, agents, activité).
-        parts = [project.name]
+        parts = [safe_text(project.name)]
         st = project.status
         if project.repo.discovered:
             if not project.repo.is_repo:

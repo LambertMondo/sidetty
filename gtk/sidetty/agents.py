@@ -694,7 +694,9 @@ def scan_generic_agents(directory: str | Path, projects: list[str], now: int, al
         log_path = sub_dir / log_name
         try:
             canon_dir = sub_dir.resolve()
-            if log_path.exists():
+            if log_path.is_symlink():
+                log_path.resolve(strict=True).relative_to(canon_dir)
+            elif log_path.exists():
                 log_path.resolve().relative_to(canon_dir)
         except (OSError, ValueError):
             continue
@@ -1580,8 +1582,8 @@ def upsert_instructions(path: str | Path) -> str:
         content = ""
 
     start = content.find(INSTRUCTIONS_START)
-    end = content.find(INSTRUCTIONS_END)
-    if start != -1 and end != -1 and start < end:
+    end = content.find(INSTRUCTIONS_END, start + len(INSTRUCTIONS_START)) if start != -1 else -1
+    if start != -1 and end != -1:
         end_pos = end + len(INSTRUCTIONS_END)
         new_content = content[:start] + INSTRUCTIONS_TEXT + content[end_pos:]
         outcome = "replaced"

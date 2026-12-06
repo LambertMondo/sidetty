@@ -1,4 +1,4 @@
-//! Ouverture d'un fichier dans l'éditeur de l'utilisateur (Helix par défaut).
+//! Ouverture d'un fichier dans l'éditeur de l'utilisateur (nano par défaut, sinon Helix).
 //!
 //! sidetty ne lance pas l'éditeur lui-même : il tape la commande dans un shell neuf du projet,
 //! qui garde ainsi l'environnement de l'utilisateur. Ce module ne fait que des calculs purs
@@ -7,7 +7,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static DL_SEQ: AtomicU64 = AtomicU64::new(0);
+static HELIX_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::i18n;
 
@@ -32,9 +36,7 @@ fn is_template(editor: &[String]) -> bool {
     editor.iter().any(|a| a.contains("{file}"))
 }
 
-/// Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis Helix s'il est
-/// dans le `PATH` (`hx`, ou `helix` sous Arch).
-pub fn resolve(config: Option<&[String]>, visual: Option<&str>, env_editor: Option<&str>, in_path: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+fn explicit_editor(config: Option<&[String]>, visual: Option<&str>, env_editor: Option<&str>) -> Option<Vec<String>> {
     if let Some(argv) = config.filter(|a| !a.is_empty()) {
         return Some(argv.to_vec());
     }
@@ -45,7 +47,38 @@ pub fn resolve(config: Option<&[String]>, visual: Option<&str>, env_editor: Opti
             }
         }
     }
-    ["hx", "helix"].into_iter().find(|name| in_path(name)).map(|name| vec![name.to_string()])
+    None
+}
+
+/// Éditeur à utiliser : réglage `editor`, puis `$VISUAL`, puis `$EDITOR`, puis `nano` ou Helix
+/// dans le `PATH` (`nano`, puis `hx`, ou `helix` sous Arch).
+pub fn resolve(config: Option<&[String]>, visual: Option<&str>, env_editor: Option<&str>, in_path: &dyn Fn(&str) -> bool) -> Option<Vec<String>> {
+    if let Some(argv) = explicit_editor(config, visual, env_editor) {
+        return Some(argv);
+    }
+    ["nano", "hx", "helix"].into_iter().find(|name| in_path(name)).map(|name| vec![name.to_string()])
+}
+
+/// Résout l'éditeur en tenant compte du Helix téléchargé par sidetty : un réglage explicite
+/// (`editor`, `$VISUAL`, `$EDITOR`) reste prioritaire ; sans réglage, un Helix déjà installé par
+/// sidetty passe avant `nano` (un Helix du `PATH` restant prioritaire).
+pub fn resolve_with_managed(
+    config: Option<&[String]>,
+    visual: Option<&str>,
+    env_editor: Option<&str>,
+    managed: Option<&str>,
+    in_path: &dyn Fn(&str) -> bool,
+) -> Option<Vec<String>> {
+    if let Some(explicit) = explicit_editor(config, visual, env_editor) {
+        return with_managed_helix(Some(explicit), managed, in_path);
+    }
+    if let Some(managed) = managed {
+        if let Some(sys_hx) = ["hx", "helix"].into_iter().find(|name| in_path(name)) {
+            return Some(vec![sys_hx.to_string()]);
+        }
+        return Some(vec![managed.to_string()]);
+    }
+    resolve(None, None, None, in_path)
 }
 
 /// Vrai si `program` est exécutable : chemin donné tel quel, sinon cherché dans le `PATH`.
@@ -64,9 +97,8 @@ pub fn in_path(program: &str) -> bool {
 pub fn resolve_from_env(config: Option<&[String]>) -> Option<Vec<String>> {
     let visual = std::env::var("VISUAL").ok();
     let env_editor = std::env::var("EDITOR").ok();
-    let resolved = resolve(config, visual.as_deref(), env_editor.as_deref(), &in_path);
     let managed = managed_hx_from_env().map(|p| p.to_string_lossy().into_owned());
-    with_managed_helix(resolved, managed.as_deref(), &in_path)
+    resolve_with_managed(config, visual.as_deref(), env_editor.as_deref(), managed.as_deref(), &in_path)
 }
 
 // ------------------------------------------------------------------ //
@@ -178,11 +210,15 @@ pub fn download_helix(arch: &str, progress: &dyn Fn(HelixProgress), cancel: &Ato
     if !in_path("curl") && !in_path("wget") {
         return Err(i18n::tr("Pour télécharger Helix, installe curl ou wget.").to_string());
     }
-    let home = std::env::var("HOME").map_err(|_| "HOME".to_string())?;
     let data_home = std::env::var("XDG_DATA_HOME").ok();
-    let final_dir = managed_helix_dir(data_home.as_deref(), &home);
+    let home = std::env::var("HOME").ok();
+    if !data_home.as_deref().is_some_and(|d| d.starts_with('/')) && home.as_deref().unwrap_or("").is_empty() {
+        return Err("HOME".to_string());
+    }
+    let final_dir = managed_helix_dir(data_home.as_deref(), home.as_deref().unwrap_or(""));
     let root = final_dir.parent().map(Path::to_path_buf).unwrap_or_else(|| final_dir.clone());
-    let tmp = root.join(format!(".download-{}", std::process::id()));
+    let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!(".download-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let cancelled = || i18n::tr("Téléchargement de Helix annulé.").to_string();
@@ -219,6 +255,10 @@ pub fn download_helix(arch: &str, progress: &dyn Fn(HelixProgress), cancel: &Ato
         if !extracted || !top.join("hx").is_file() {
             return Err(i18n::tr("Archive de Helix illisible : extraction impossible.").to_string());
         }
+        let _guard = HELIX_INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         let _ = std::fs::remove_dir_all(&final_dir);
         std::fs::rename(&top, &final_dir).map_err(|e| format!("{}: {e}", final_dir.display()))?;
         Ok(final_dir.join("hx"))
@@ -248,6 +288,9 @@ popup-border = \"all\"\n";
 pub fn with_helix_theme(argv: Vec<String>, managed: Option<&str>, user_config: bool) -> Vec<String> {
     let Some(managed) = managed else { return argv };
     if user_config || argv.first().map(String::as_str) != Some(managed) {
+        return argv;
+    }
+    if argv.iter().skip(1).any(|a| a == "-c" || a == "--config" || a.starts_with("--config=")) {
         return argv;
     }
     let Some(root) = Path::new(managed).parent().and_then(Path::parent) else { return argv };
@@ -292,6 +335,108 @@ pub fn apply_helix_theme(argv: Vec<String>) -> Vec<String> {
         return argv;
     }
     themed
+}
+
+// ------------------------------------------------------------------ //
+// Réglages confort pour nano et rappel de commandes des éditeurs
+// ------------------------------------------------------------------ //
+
+/// Fichiers de configuration de nano de l'utilisateur (`~/.nanorc` et `$XDG_CONFIG_HOME/nano/nanorc`).
+pub fn user_nano_configs(config_home: Option<&str>, home: &str) -> [PathBuf; 2] {
+    let base = match config_home.filter(|d| d.starts_with('/')) {
+        Some(d) => PathBuf::from(d),
+        None => Path::new(home).join(".config"),
+    };
+    [Path::new(home).join(".nanorc"), base.join("nano").join("nanorc")]
+}
+
+/// Ajoute `-l -m -i` (numéros de ligne, souris, indentation auto) quand la commande lance
+/// `nano` sans options et que l'utilisateur n'a pas de configuration nano à lui. Sans `-f`,
+/// `/etc/nanorc` reste lu : la coloration syntaxique du système reste active.
+pub fn with_nano_defaults(argv: Vec<String>, user_config: bool) -> Vec<String> {
+    if user_config || argv.len() != 1 || program_name(&argv) != "nano" {
+        return argv;
+    }
+    vec![argv[0].clone(), "-l".to_string(), "-m".to_string(), "-i".to_string()]
+}
+
+/// `with_nano_defaults` avec l'environnement réel.
+pub fn apply_nano_defaults(argv: Vec<String>) -> Vec<String> {
+    if argv.len() != 1 || program_name(&argv) != "nano" {
+        return argv;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let config_home = std::env::var("XDG_CONFIG_HOME").ok();
+    let user_config = if home.is_empty() {
+        config_home
+            .as_deref()
+            .filter(|d| d.starts_with('/'))
+            .is_some_and(|d| Path::new(d).join("nano").join("nanorc").is_file())
+    } else {
+        user_nano_configs(config_home.as_deref(), &home).iter().any(|p| p.is_file())
+    };
+    with_nano_defaults(argv, user_config)
+}
+
+/// Vrai si `argv` lance `nano` avec l'option `-F` / `--multibuffer`.
+pub fn has_nano_multibuffer(argv: &[String]) -> bool {
+    if program_name(argv) != "nano" {
+        return false;
+    }
+    for arg in argv.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--multibuffer" {
+            return true;
+        }
+        if let Some(rest) = arg.strip_prefix('-') {
+            if !rest.starts_with('-') {
+                let first = rest.chars().next();
+                if first.is_some_and(|c| !"CJQTXYfors".contains(c)) && rest.contains('F') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Ajoute `-F` (`--multibuffer`) à `nano` quand `editor_reuse` est actif, afin que `Ctrl+R`
+/// ouvre chaque fichier dans un nouvel espace sans jamais l'insérer dans le fichier en cours.
+pub fn with_nano_multibuffer(argv: Vec<String>, reuse: bool) -> Vec<String> {
+    if !reuse || program_name(&argv) != "nano" || has_nano_multibuffer(&argv) {
+        return argv;
+    }
+    let mut out = Vec::with_capacity(argv.len() + 1);
+    out.push(argv[0].clone());
+    out.push("-F".to_string());
+    out.extend(argv.into_iter().skip(1));
+    out
+}
+
+/// Court rappel des commandes essentielles de l'éditeur, traduit (`None` si inconnu).
+pub fn command_hint(program: &str) -> Option<&'static str> {
+    let raw = program.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = crate::config::split_command(raw).ok();
+    let first = parsed
+        .as_deref()
+        .and_then(|v| v.first().map(String::as_str))
+        .or_else(|| raw.split_whitespace().next())
+        .unwrap_or("");
+    let name = first.rsplit('/').next().unwrap_or(first);
+    match name {
+        "nano" => Some(i18n::tr("nano : Ctrl+S enregistrer · Ctrl+X quitter · Ctrl+W chercher · Alt+u annuler · Ctrl+G aide")),
+        "hx" | "helix" => Some(i18n::tr("Helix : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter · Espace menu")),
+        "nvim" | "vim" | "vi" => Some(i18n::tr("Vim : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter · / chercher")),
+        "micro" => Some(i18n::tr("micro : Ctrl+S enregistrer · Ctrl+Q quitter · Ctrl+F chercher · Ctrl+Z annuler")),
+        "emacs" => Some(i18n::tr("Emacs : Ctrl+X Ctrl+S enregistrer · Ctrl+X Ctrl+C quitter · Ctrl+S chercher")),
+        "kak" => Some(i18n::tr("Kakoune : i écrire · Échap normal · :wq enregistrer et quitter · :q! quitter")),
+        _ => None,
+    }
 }
 
 /// Commande complète qui ouvre `target` dans `editor`.
@@ -347,6 +492,7 @@ pub fn shell_line(argv: &[String]) -> String {
 pub fn process_names(editor: &[String]) -> &'static [&'static str] {
     match program_name(editor) {
         "hx" | "helix" => &["hx", "helix"],
+        "nano" => &["nano"],
         "nvim" => &["nvim"],
         "vim" => &["vim"],
         "vi" => &["vi", "vim"],
@@ -354,16 +500,80 @@ pub fn process_names(editor: &[String]) -> &'static [&'static str] {
     }
 }
 
+/// Vrai si la barre de titre de nano (`title`, première ligne de son écran) affiche `file`, le
+/// chemin tel que sidetty l'a passé à nano : le tampon courant est alors ce fichier. nano y tronque
+/// à gauche (`...`) un chemin trop long ; il faut alors en voir au moins le dernier dossier.
+pub fn nano_title_shows(title: &str, file: &str) -> bool {
+    if file.is_empty() {
+        return false;
+    }
+    let row = title.trim_end();
+    let bounded = |start: usize, end: usize| {
+        (start == 0 || row[..start].ends_with(' ')) && (end == row.len() || row[end..].starts_with(' '))
+    };
+    if row.char_indices().any(|(i, _)| row[i..].starts_with(file) && bounded(i, i + file.len())) {
+        return true;
+    }
+    let file_chars: Vec<char> = file.chars().collect();
+    let base = file.rsplit('/').next().unwrap_or(file).chars().count();
+    for mark in ["...", "…"] {
+        if let Some(rest) = row.strip_prefix(mark) {
+            let rest: Vec<char> = rest.chars().collect();
+            for k in (base + 1..=rest.len().min(file_chars.len())).rev() {
+                if (k == rest.len() || rest[k] == ' ') && file_chars.ends_with(&rest[..k]) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Séquences d'octets à envoyer à un `nano -F` déjà ouvert pour ouvrir `target` (ou aller à sa
+/// ligne si c'est déjà le fichier courant). `None` si l'éditeur n'est pas `nano` ou si le chemin
+/// contient un caractère de contrôle.
+pub fn nano_reuse_steps(editor: &[String], target: &Target, same_file: bool) -> Option<Vec<Vec<u8>>> {
+    if program_name(editor) != "nano" {
+        return None;
+    }
+    let file = &target.file;
+    if file.is_empty() || file.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let goto = target.line.map(|l| match target.col {
+        Some(c) => format!("\x1f{l},{c}\r").into_bytes(),
+        None => format!("\x1f{l}\r").into_bytes(),
+    });
+    if same_file {
+        return Some(match goto {
+            Some(g) => vec![b"\x03".to_vec(), g],
+            None => Vec::new(),
+        });
+    }
+    let mut open = Vec::with_capacity(file.len() + 2);
+    open.push(0x12);
+    open.extend_from_slice(file.as_bytes());
+    open.push(b'\r');
+    let mut steps = vec![b"\x03".to_vec(), open];
+    if let Some(g) = goto {
+        steps.push(g);
+    }
+    Some(steps)
+}
+
 /// Commande à taper (après Échap, sans Entrée) dans un éditeur déjà ouvert pour y ouvrir
 /// `target` ; None si l'éditeur ne s'y prête pas ou si le chemin contient un caractère que
 /// la ligne de commande de l'éditeur interpréterait.
 pub fn reuse_command(editor: &[String], target: &Target) -> Option<String> {
     let file = &target.file;
-    if file.chars().any(|c| c.is_whitespace() || "'\"\\%#|`".contains(c)) {
+    if file.chars().any(|c| c.is_whitespace() || c.is_control() || "'\"\\%#|`*?[]${};".contains(c)) {
         return None;
     }
     let name = program_name(editor);
     if is_helix(name) {
+        if file.contains(':') {
+            return None;
+        }
         return Some(match (target.line, target.col) {
             (Some(l), Some(c)) => format!(":open {file}:{l}:{c}"),
             (Some(l), None) => format!(":open {file}:{l}"),
@@ -615,6 +825,66 @@ mod tests {
             let got = user_helix_config(case.get("config_home").and_then(|v| v.as_str()), case["home"].as_str().unwrap());
             assert_eq!(got, PathBuf::from(case["expected"].as_str().unwrap()), "cas {name}");
         }
+    }
+
+    #[test]
+    fn shared_fixtures_nano_defaults() {
+        for case in cases("nano_defaults") {
+            let name = case["name"].as_str().unwrap();
+            let user_config = case.get("user_config").and_then(|v| v.as_bool()).unwrap_or(false);
+            let got = with_nano_defaults(strings(&case["argv"]), user_config);
+            assert_eq!(got, strings(&case["expected"]), "cas {name}");
+        }
+        for case in cases("nano_user_configs") {
+            let name = case["name"].as_str().unwrap();
+            let got = user_nano_configs(case.get("config_home").and_then(|v| v.as_str()), case["home"].as_str().unwrap());
+            let expected: Vec<PathBuf> = strings(&case["expected"]).into_iter().map(PathBuf::from).collect();
+            assert_eq!(got.to_vec(), expected, "cas {name}");
+        }
+        for case in cases("resolve_managed") {
+            let name = case["name"].as_str().unwrap();
+            let config = case.get("config").map(strings);
+            let in_path_list = case.get("in_path").map(strings).unwrap_or_default();
+            let got = resolve_with_managed(
+                config.as_deref(),
+                case.get("visual").and_then(|v| v.as_str()),
+                case.get("env_editor").and_then(|v| v.as_str()),
+                case.get("managed").and_then(|v| v.as_str()),
+                &|p| in_path_list.iter().any(|x| x == p),
+            );
+            assert_eq!(got, case.get("expected").map(strings), "cas {name}");
+        }
+        for case in cases("nano_multibuffer") {
+            let name = case["name"].as_str().unwrap();
+            let got = with_nano_multibuffer(strings(&case["argv"]), case["reuse"].as_bool().unwrap());
+            assert_eq!(got, strings(&case["expected"]), "cas {name}");
+        }
+        for case in cases("reuse_nano") {
+            let name = case["name"].as_str().unwrap();
+            let got = nano_reuse_steps(&strings(&case["editor"]), &target(&case), case["same_file"].as_bool().unwrap());
+            let expected = case.get("steps").map(|v| strings(v).into_iter().map(String::into_bytes).collect::<Vec<_>>());
+            assert_eq!(got, expected, "cas {name}");
+        }
+        for case in cases("nano_title") {
+            let name = case["name"].as_str().unwrap();
+            let got = nano_title_shows(case["title"].as_str().unwrap(), case["file"].as_str().unwrap());
+            assert_eq!(got, case["expected"].as_bool().unwrap(), "cas {name}");
+        }
+        assert_eq!(process_names(&["nano".to_string()]), &["nano"]);
+    }
+
+    #[test]
+    fn command_hint_known_and_unknown() {
+        assert!(command_hint("nano").is_some_and(|h| h.contains("Ctrl+S")));
+        assert!(command_hint("/usr/bin/nano -l").is_some_and(|h| h.contains("Ctrl+S")));
+        assert!(command_hint("hx").is_some_and(|h| h.contains(":wq")));
+        assert!(command_hint("/opt/helix").is_some_and(|h| h.contains(":wq")));
+        assert!(command_hint("nvim").is_some_and(|h| h.contains(":wq")));
+        assert!(command_hint("micro").is_some_and(|h| h.contains("Ctrl+Q")));
+        assert!(command_hint("emacs").is_some_and(|h| h.contains("Ctrl+X")));
+        assert!(command_hint("kak").is_some_and(|h| h.contains(":wq")));
+        assert!(command_hint("joe").is_none());
+        assert!(command_hint("   ").is_none());
     }
 
     #[test]

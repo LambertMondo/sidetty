@@ -185,6 +185,10 @@ class GraphView(Gtk.Box):
 
     def set_project(self, project):
         self.project = project
+        self._token = None
+        self.loading = False
+        self.has_more = False
+        self.head_oid = None
         self.limit = PAGE
         self._shas = []
         self.store.remove_all()
