@@ -21,6 +21,8 @@
 | :---: | :---: |
 | ![sidetty desktop app](docs/screenshots/gui-dark.png) | ![sidetty-tui inside a terminal](docs/screenshots/tui-overview.png) |
 
+[![sidetty — Featured on Builderswave](https://api.builderswave.com/v1/products/e9590a45-f0cc-4739-af2b-f6a11c3f2a84/badge.svg?theme=light)](https://builderswave.com/product/sidetty)
+
 ## Table of Contents
 - [Features](#features)
 - [Getting Started](#getting-started)
