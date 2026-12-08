@@ -1,5 +1,8 @@
-//! Sidetty dans le terminal : projets, arbre git et terminaux intégrés,
-//! sans fenêtre graphique.
+//! Sidetty : projets, arbre git et terminaux intégrés.
+//!
+//! Sur un bureau Linux (Wayland/X11, hors SSH), s'ouvre dans sa propre fenêtre
+//! graphique native sans barre de titre ; en SSH, en console Linux ou avec `--tty`,
+//! tourne directement dans le terminal courant.
 
 mod agent_cli;
 mod agents;
@@ -11,10 +14,11 @@ mod editor;
 mod files;
 mod fuzzy;
 mod git;
-mod highlight;
 mod graph;
+mod highlight;
 mod i18n;
 mod keys;
+mod launch;
 mod layout;
 mod links;
 mod logo;
@@ -27,6 +31,8 @@ mod state;
 mod themes;
 mod ui;
 mod util;
+#[cfg(feature = "window")]
+mod window;
 mod worktree;
 
 use std::io::stdout;
@@ -43,14 +49,29 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 
 use app::{App, AppEvent};
+use config::Settings;
+#[cfg(feature = "window")]
+use launch::{CallerContext, DetachOutcome};
+use launch::RunMode;
 
 const FRAME: Duration = Duration::from_millis(16);
 const IDLE_TICK: Duration = Duration::from_millis(250);
 
-const USAGE: &str = i18n::n_("sidetty-tui — projets, arbre git et terminaux intégrés, dans le terminal\n\n\
-Usage : sidetty-tui [DOSSIER…]\n\n\
-Sans argument, le dossier courant devient le projet actif (tes autres projets restent listés).\n\
-Dans l'application : Ctrl+Espace ou Alt+Maj+X ouvre la palette de commandes, Alt+Maj+H l'aide.");
+const USAGE: &str = i18n::n_("sidetty-tui — projets, arbre git et terminaux intégrés (fenêtre borderless ou terminal)\n\n\
+Usage : sidetty-tui [OPTIONS] [DOSSIER…]\n\n\
+Options :\n  \
+-w, --window          Ouvre dans sa propre fenêtre native sans barre de titre\n  \
+-t, --tty             Force le mode terminal classique dans le terminal courant\n  \
+-k, --keep-terminal   Garde le terminal appelant ouvert lors du lancement en fenêtre\n  \
+-f, --foreground      Reste attaché au processus appelant (sans détachement)\n      \
+--replace-terminal Ferme le shell appelant dès que la fenêtre est prête\n  \
+-h, --help            Affiche cette aide\n  \
+-V, --version         Affiche la version\n\n\
+Sous-commandes :\n  \
+agent …               Suit un outil en arrière-plan dans le panneau Agents\n  \
+shell-init [SHELL]    Affiche une fonction shell optionnelle (bash, zsh, fish)\n\n\
+Sans option : fenêtre borderless automatique sur bureau Linux (hors SSH), sinon terminal.\n\
+Dans l'application : Ctrl+Espace ou Alt+Maj+X ouvre la palette, Alt+Maj+H l'aide, F11 plein écran.");
 
 fn main() -> std::io::Result<()> {
     let env = |k: &str| std::env::var(k).ok();
@@ -64,17 +85,75 @@ fn main() -> std::io::Result<()> {
         // l'environnement de la commande enveloppée reste intact.
         std::process::exit(agent_cli::run(&args[1..]));
     }
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+
+    let opts = match launch::parse_args(&args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("sidetty-tui : {msg}");
+            std::process::exit(2);
+        }
+    };
+
+    if let Some(shell) = opts.shell_init.as_deref() {
+        print!("{}", launch::shell_init_snippet(shell));
+        return Ok(());
+    }
+    if opts.show_help {
         println!("{}", i18n::tr(USAGE));
         return Ok(());
     }
-    if args.iter().any(|a| a == "-V" || a == "--version") {
+    if opts.show_version {
         println!("sidetty-tui {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    util::scrub_environment();
-    let dirs: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
 
+    // Détecté AVANT `scrub_environment()` pour savoir si on tourne dans un shell autonome,
+    // dans un IDE, tmux ou Sidetty lui-même.
+    #[cfg(feature = "window")]
+    let caller = CallerContext::detect();
+
+    #[cfg(feature = "window")]
+    {
+        let want_window = match opts.mode {
+            RunMode::Window => true,
+            RunMode::Tty => false,
+            RunMode::Auto => launch::has_local_display(),
+        };
+        if want_window {
+            if !opts.foreground && caller.is_tty {
+                match launch::spawn_detached_window(&opts.dirs, caller, opts.close_terminal) {
+                    DetachOutcome::Launched { close_parent } => {
+                        if close_parent {
+                            launch::close_calling_shell(caller.ppid);
+                        }
+                        return Ok(());
+                    }
+                    DetachOutcome::Failed(err) => {
+                        if opts.mode == RunMode::Window {
+                            eprintln!("sidetty-tui : impossible d'ouvrir la fenêtre ({err})");
+                            std::process::exit(1);
+                        }
+                        // En mode Auto, repli transparent sur le terminal courant.
+                    }
+                }
+            } else {
+                util::scrub_environment();
+                return window::run(opts.dirs, settings, config_warning, opts.ready_fd);
+            }
+        }
+    }
+
+    #[cfg(not(feature = "window"))]
+    if opts.mode == RunMode::Window {
+        eprintln!("sidetty-tui : ce binaire a été compilé sans la fonctionnalité « window ».");
+        std::process::exit(1);
+    }
+
+    util::scrub_environment();
+    run_tty(opts.dirs, settings, config_warning)
+}
+
+fn run_tty(dirs: Vec<PathBuf>, settings: Settings, config_warning: Option<String>) -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     if let Err(e) = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste, EnableFocusChange) {
         ratatui::restore();

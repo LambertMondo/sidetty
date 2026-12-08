@@ -2,9 +2,11 @@
 
 [English](build-tui.md)
 
-`sidetty-tui` est un binaire unique. Il tourne dans ton terminal habituel
-(Ptyxis, GNOME Terminal, Kitty, Alacritty, WezTerm, foot…) et prend tout l'écran,
-comme une application terminal en plein écran.
+`sidetty-tui` est un binaire unique. Sur un bureau Linux (Wayland ou X11, hors SSH),
+il s'ouvre par défaut dans sa propre **fenêtre native sans barre de titre** qui
+dessine directement la grille `ratatui`. En SSH, en console Linux (`/dev/tty*`) ou
+avec `--tty`, il tourne directement dans ton terminal habituel (Ptyxis, GNOME
+Terminal, Kitty, Alacritty, WezTerm, foot…).
 
 ## Télécharger un binaire
 
@@ -37,8 +39,11 @@ install -Dm755 sidetty-tui ~/.local/bin/sidetty-tui
   Ubuntu/Debian, `gcc` sous Fedora, `base-devel` sous Arch) pour lier le
   binaire.
 - `git` à l'exécution.
-- Aucune bibliothèque de développement supplémentaire : le presse-papiers passe
-  par X11/XWayland en Rust pur, avec OSC 52 en repli.
+- Aucune bibliothèque de développement supplémentaire : Wayland/X11 sont chargés
+  dynamiquement à l'exécution (`dlopen`), le rendu texte (`cosmic-text`) et le
+  presse-papiers fonctionnent en Rust pur, avec OSC 52 en repli en mode `--tty`.
+  Pour un binaire strictement terminal (sans la fonctionnalité `window`), compile
+  avec `cargo build --release --locked --no-default-features`.
 
 **Compiler**
 
@@ -52,8 +57,13 @@ cargo build --release --locked
 **Installer**
 
 ```sh
+# Pour ton utilisateur (~/.local/bin) :
 install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
-# ou (installe dans ~/.cargo/bin)
+
+# Ou pour tout le système (/usr/local/bin) :
+sudo install -Dm755 target/release/sidetty-tui /usr/local/bin/sidetty-tui
+
+# Ou via Cargo (~/.cargo/bin) :
 cargo install --locked --path .
 ```
 
@@ -70,7 +80,31 @@ sidetty-tui --version
 cargo test --locked
 ```
 
-## Ton terminal
+## Fenêtre native borderless et options CLI
+
+Par défaut, quand `$WAYLAND_DISPLAY` ou `$DISPLAY` est présent (et hors SSH),
+`sidetty-tui` ouvre sa propre fenêtre sans barre de titre, détachée (`setsid`), et
+ferme automatiquement le shell interactif appelant s'il est autonome (jamais dans
+`tmux`, un IDE, SSH, Sidetty ou quand d'autres tâches tournent).
+
+```sh
+sidetty-tui                     # auto : fenêtre borderless sur bureau, terminal en SSH/console
+sidetty-tui --window            # force la fenêtre native borderless
+sidetty-tui --tty               # force le mode terminal classique dans le terminal courant
+sidetty-tui --keep-terminal     # détache la fenêtre sans fermer le terminal appelant
+sidetty-tui --foreground        # reste attaché au processus appelant (sans détachement)
+sidetty-tui --replace-terminal  # ferme explicitement le shell parent dès la fenêtre ouverte
+sidetty-tui shell-init bash     # affiche un wrapper shell optionnel (bash, zsh ou fish)
+```
+
+En mode fenêtre borderless :
+- **Déplacer la fenêtre** : glisser la zone vide de la barre d'onglets (en haut) ou la barre d'état (en bas), ou `Super + glisser`.
+- **Maximiser / restaurer** : double-clic sur la zone vide de la barre d'onglets.
+- **Redimensionner** : glisser les 4 bords ou les 4 coins.
+- **Plein écran / zoom / presse-papiers** : `F11`, `Ctrl++` / `Ctrl+-` / `Ctrl+0` (`Ctrl+à` sur AZERTY), `Ctrl+Maj+C` / `Ctrl+Maj+V` (`Maj+Inser`).
+- **Police** : utilise `font` de `~/.config/sidetty/config.toml` (ex. `font = "JetBrains Mono 11"`), sinon la police monospace GNOME (`monospace-font-name`).
+
+## En mode terminal (`--tty`)
 
 - **Couleurs** : par défaut, sidetty-tui utilise la palette de ton terminal. Les
   autres thèmes demandent la couleur 24 bits (truecolor), que tous les terminaux
@@ -91,7 +125,9 @@ cargo test --locked
 tui/
   Cargo.toml
   src/
-    main.rs      boucle principale (événements, rendu limité à 60 images/s)
+    main.rs      point d'entrée, sélection fenêtre borderless / terminal et boucle TTY
+    launch.rs    analyse CLI, détection desktop/SSH, détachement (`setsid`) et fermeture du shell appelant
+    window/      fenêtre native borderless (`winit`, `softbuffer`, `cosmic-text`, dessin procédural, entrées)
     app.rs       état, clavier, souris, palette, opérations git en arrière-plan
     ui.rs        dessin : barre latérale, onglets, terminaux, fenêtres, diffs
     pane.rs      terminal intégré (PTY + émulateur Alacritty), sélection

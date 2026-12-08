@@ -38,11 +38,11 @@
 - **Agents panel & live Markdown preview:** Automatic zero-setup tracking for Claude Code sub-agents, a built-in launcher (`sidetty-tui agent`) for other CLIs (`agy`, `codex exec`…), and a read-only preview column that live-reloads Markdown and files as agents write them.
 - **One feature set, two flavours:** Shared `Alt+Shift` shortcuts, command palette (`Ctrl+Space` or `Alt+Shift+X`), themes, EN/FR translations, and `~/.config/sidetty/config.toml`.
 
-| | **sidetty** (desktop app) | **sidetty-tui** (100% terminal) |
+| | **sidetty** (desktop app) | **sidetty-tui** (Rust: borderless window or terminal) |
 | :--- | :--- | :--- |
-| **Runs** | In its own window | Inside the terminal you already use |
-| **Built with** | Python, GTK 4, libadwaita, VTE | Rust, ratatui, alacritty_terminal |
-| **Memory** | ~145 MB | **~10 MB** |
+| **Runs** | In its own window (GTK 4) | Native borderless window on desktop, or inside your terminal (SSH / `--tty`) |
+| **Built with** | Python, GTK 4, libadwaita, VTE | Rust, ratatui, alacritty_terminal, winit, softbuffer, cosmic-text |
+| **Memory** | ~145 MB | **~30 MB** (window) · **~10 MB** (`--tty`) |
 | **Platform** | Linux | Linux |
 
 <details>
@@ -90,7 +90,9 @@ cd sidetty/gtk && ./install.sh
 ```sh
 sidetty                                     # desktop app: reopen saved projects
 sidetty .                                   # desktop app: add or reopen current folder
-sidetty-tui                                 # terminal flavour: current folder becomes active project
+sidetty-tui                                 # native borderless window on desktop (closes calling shell); terminal over SSH
+sidetty-tui --keep-terminal                 # borderless window while keeping the calling terminal open
+sidetty-tui --tty                           # force classic terminal mode inside the current terminal
 sidetty-tui ~/proj-a ~/proj-b               # open multiple projects at once
 sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agents panel (or: sidetty agent)
 ```
@@ -124,6 +126,8 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 | Terminal menu (incl. *Open in editor* on paths) / paste selection | Right-click (`Shift+right-click` in mouse apps) / Middle-click |
 | Rename / reorder a tab | Double-click / Drag the tab |
 | Project menu (new terminal, open a file, search, worktrees, remove) | Right-click a project (`Space` or `Shift+F10` in the list) |
+| Borderless window (`sidetty-tui`): move / maximize / resize | Drag empty tab bar space or status bar · Double-click empty tab bar · Drag window edges |
+| Borderless window (`sidetty-tui`): fullscreen / zoom / copy · paste | `F11` · `Ctrl++` / `Ctrl+-` / `Ctrl+0` · `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 
 #### Git panel (`Alt+Shift+G`, `Esc` to return to terminal)
 | Key | Action |
@@ -178,7 +182,7 @@ Optional settings live in `~/.config/sidetty/config.toml` (shared by both flavou
 | `diff_side_by_side` | Both | Show diffs side by side (before \| after) when there is room (`false` = one column) | `true` |
 | `[[commands]]` | Both | Custom commands for the palette (`name`, `run`, optional `placement`: `"tab"` or `"split"`) | None |
 | `worktree_prefill` | Both | Command pre-filled without Enter in the first terminal of a newly created worktree (e.g. `"claude"`) | Unset |
-| `font` | Desktop | Monospace font (e.g. `"JetBrains Mono 12"`) | System monospace |
+| `font` | Both | Monospace font (e.g. `"JetBrains Mono 12"`; used by GTK and the borderless window) | System monospace |
 | `theme` | Desktop | Window theme: `"system"`, `"dark"`, or `"light"` | `"system"` |
 | `SIDETTY_NO_SETUP` | Both (env) | Any non-empty value skips the first-run setup assistant | Unset |
 
@@ -186,7 +190,7 @@ Optional settings live in `~/.config/sidetty/config.toml` (shared by both flavou
 <summary><strong>Example <code>~/.config/sidetty/config.toml</code></strong></summary>
 
 ```toml
-font = "JetBrains Mono 12"     # desktop app only
+font = "JetBrains Mono 12"     # desktop app and sidetty-tui borderless window
 scrollback = 10000             # both flavours
 shell = "/usr/bin/zsh"         # both flavours
 theme = "system"               # desktop app only: "system", "dark" or "light"
@@ -226,7 +230,8 @@ diff_side_by_side = true       # both flavours
 - **Markdown tab:** Markdown files are grouped by folder (the project root first). Click a folder, or use `→` and `←`, to open or close it; a green dot marks a file changed in the last minutes, even in a closed folder.
 - **Agents & docs:** Full agent launcher and file protocol specification in [docs/agents.md](docs/agents.md) ([français](docs/agents.fr.md)).
 - **Preview:** Read-only CommonMark/GFM (tables, task lists, strikethrough, YAML front matter) and syntax-coloured code (bat's engine in the terminal flavour, Pygments in the desktop app, colours from your theme; `syntax_highlight = false` turns it off). The `✎ editor (e)` button opens the file in your editor, in place of the preview: quit the editor and the preview comes back, reloaded. Files over 2 MiB and binary files are skipped.
-- **Host terminal tips:** Some terminals intercept `Shift+PgUp/PgDn` (use mouse wheel or `Alt+Shift+S` search); `Shift+Enter` inside TUI panes requires kitty keyboard protocol support (otherwise use `Alt+Enter`). In the terminal flavour, programs that turn on the kitty keyboard protocol inside a pane (Helix, for example) get it, so `Esc`, `Shift+Enter` and `Ctrl`/`Alt` keys reach them without ambiguity; keys the host terminal can only send the old way (`Ctrl+\`, `Ctrl+]`, `Ctrl+^`, `Ctrl+_`) are passed on unchanged.
+- **Native borderless window (`sidetty-tui`):** On a local Linux desktop (Wayland or X11, outside SSH), `sidetty-tui` opens by default in its own native titlebar-free window rendering the `ratatui` grid directly (pixel-exact procedural Box Drawing, Block Elements and Braille, system monospace or `font` from `config.toml`, native Wayland clipboard). When launched from a standalone interactive shell, it detaches (`setsid`) and closes that shell as soon as the window is ready (never closing `tmux`, an IDE terminal, SSH, Sidetty itself, or a shell with other jobs; pass `--keep-terminal` to leave it open, `--tty` to stay inside the current terminal, or build with `--no-default-features` for a pure terminal-only binary).
+- **Host terminal tips (`--tty`):** Some terminals intercept `Shift+PgUp/PgDn` (use mouse wheel or `Alt+Shift+S` search); `Shift+Enter` inside TUI panes requires kitty keyboard protocol support (otherwise use `Alt+Enter`). In native window mode, disambiguated keys are always enabled. In the terminal flavour, programs that turn on the kitty keyboard protocol inside a pane (Helix, for example) get it, so `Esc`, `Shift+Enter` and `Ctrl`/`Alt` keys reach them without ambiguity; keys the host terminal can only send the old way (`Ctrl+\`, `Ctrl+]`, `Ctrl+^`, `Ctrl+_`) are passed on unchanged.
 - **Git credentials:** Push and pull reuse your existing SSH agent or git credential helper — sidetty never prompts for passwords.
 
 ## Contributing
@@ -257,7 +262,8 @@ sidetty stands on the shoulders of these projects. Thank you to their authors.
 | [bat](https://github.com/sharkdp/bat), through [syntect](https://github.com/trishume/syntect) and [two-face](https://github.com/CosmicHorrorDev/two-face) | Syntax colouring of the preview (terminal flavour): bat's engine, languages and `ansi` theme ([licenses of the language definitions](https://github.com/CosmicHorrorDev/two-face/blob/main/generated/acknowledgements_full.md)) | MIT / Apache-2.0 |
 | [Pygments](https://pygments.org) | Syntax colouring of the preview (desktop app) | BSD-2-Clause |
 | [ripgrep](https://github.com/BurntSushi/ripgrep) | Project search, when installed | Unlicense / MIT |
-| [ratatui](https://ratatui.rs) and [alacritty_terminal](https://github.com/alacritty/alacritty) | Interface and terminals of the terminal flavour | MIT / Apache-2.0 |
+| [ratatui](https://ratatui.rs) and [alacritty_terminal](https://github.com/alacritty/alacritty) | Interface and terminals of `sidetty-tui` | MIT / Apache-2.0 |
+| [winit](https://github.com/rust-windowing/winit), [softbuffer](https://github.com/rust-windowing/softbuffer), [cosmic-text](https://github.com/pop-os/cosmic-text) and [smithay-clipboard](https://github.com/Smithay/smithay-clipboard) | Native borderless window, text rendering and Wayland clipboard for `sidetty-tui` | MIT / Apache-2.0 |
 | [GTK](https://gtk.org), [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/) and [VTE](https://gitlab.gnome.org/GNOME/vte) | Interface and terminals of the desktop app | LGPL |
 | [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) | Markdown preview | MIT |
 

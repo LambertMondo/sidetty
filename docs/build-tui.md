@@ -2,9 +2,11 @@
 
 [Français](build-tui.fr.md)
 
-`sidetty-tui` is a single binary. It runs inside your usual terminal (Ptyxis,
-GNOME Terminal, Kitty, Alacritty, WezTerm, foot…) and takes over the whole
-screen, like a full-screen terminal application.
+`sidetty-tui` is a single binary. On a local Linux desktop (Wayland or X11,
+outside SSH), it opens by default in its own **native borderless window** that
+draws the `ratatui` grid directly. Over SSH, on a Linux console (`/dev/tty*`), or
+with `--tty`, it runs inside your usual terminal (Ptyxis, GNOME Terminal, Kitty,
+Alacritty, WezTerm, foot…).
 
 ## Download a binary
 
@@ -36,8 +38,11 @@ install -Dm755 sidetty-tui ~/.local/bin/sidetty-tui
 - A C compiler/linker (`cc`, e.g. `build-essential` on Ubuntu/Debian, `gcc` on
   Fedora, `base-devel` on Arch) to link the binary.
 - `git` at runtime.
-- No extra development libraries: the clipboard goes through X11/XWayland in
-  pure Rust, with OSC 52 as a fallback.
+- No extra development libraries: Wayland/X11 are loaded dynamically at runtime
+  (`dlopen`), text rendering (`cosmic-text`) and clipboard handling are pure Rust,
+  with OSC 52 as a fallback in `--tty` mode. For a strictly terminal-only binary
+  (without the `window` feature), build with
+  `cargo build --release --locked --no-default-features`.
 
 **Build**
 
@@ -51,8 +56,13 @@ cargo build --release --locked
 **Install**
 
 ```sh
+# For your user (~/.local/bin):
 install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
-# or (installs into ~/.cargo/bin)
+
+# Or system-wide (/usr/local/bin):
+sudo install -Dm755 target/release/sidetty-tui /usr/local/bin/sidetty-tui
+
+# Or via Cargo (~/.cargo/bin):
 cargo install --locked --path .
 ```
 
@@ -68,7 +78,32 @@ sidetty-tui --version
 cargo test --locked
 ```
 
-## Your terminal
+## Native borderless window and CLI options
+
+By default, when `$WAYLAND_DISPLAY` or `$DISPLAY` is set (and outside SSH),
+`sidetty-tui` opens its own titlebar-free window detached (`setsid`) and
+automatically closes the calling interactive shell if it is standalone (never
+touching `tmux`, an IDE terminal, SSH, Sidetty itself, or a shell with other
+running jobs).
+
+```sh
+sidetty-tui                     # auto: borderless window on desktop, terminal over SSH/console
+sidetty-tui --window            # force native borderless window
+sidetty-tui --tty               # force classic terminal mode inside the current terminal
+sidetty-tui --keep-terminal     # detach window without closing the calling terminal
+sidetty-tui --foreground        # stay attached to the calling process (no detach)
+sidetty-tui --replace-terminal  # explicitly close the parent shell once the window is ready
+sidetty-tui shell-init bash     # print an optional shell wrapper function (bash, zsh or fish)
+```
+
+In borderless window mode:
+- **Move window**: drag the empty area of the top tab bar or the bottom status bar (or `Super + drag`).
+- **Maximize / restore**: double-click the empty area of the top tab bar.
+- **Resize**: drag any of the 4 edges or 4 corners.
+- **Fullscreen / zoom / clipboard**: `F11`, `Ctrl++` / `Ctrl+-` / `Ctrl+0`, `Ctrl+Shift+C` / `Ctrl+Shift+V` (`Shift+Insert`).
+- **Font**: uses `font` from `~/.config/sidetty/config.toml` (e.g. `font = "JetBrains Mono 11"`), falling back to GNOME's `monospace-font-name` or system monospace.
+
+## Terminal mode (`--tty`)
 
 - **Colours**: by default sidetty-tui uses your terminal's palette. The other
   themes need 24-bit colour (truecolor), which all modern terminals support.
@@ -87,7 +122,9 @@ cargo test --locked
 tui/
   Cargo.toml
   src/
-    main.rs      main loop (events, rendering capped at 60 frames per second)
+    main.rs      entry point, borderless window / terminal dispatch and TTY loop
+    launch.rs    CLI parsing, desktop/SSH detection, detach (`setsid`) and calling-shell handoff
+    window/      native borderless window (`winit`, `softbuffer`, `cosmic-text`, procedural glyphs, input)
     app.rs       state, keyboard, mouse, palette, background git operations
     ui.rs        drawing: sidebar, tabs, terminals, dialogs, diffs
     pane.rs      embedded terminal (PTY + Alacritty emulator), selection

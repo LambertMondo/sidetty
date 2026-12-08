@@ -993,6 +993,10 @@ pub struct App {
     pub dirty: bool,
     /// Le terminal extérieur rapporte les touches en protocole kitty (voir `keys::encode`).
     pub enhanced_keys: bool,
+    /// Dimensions d'une cellule en pixels (utilisées pour CSI 16t / TextAreaSizeRequest).
+    pub cell_px: (u16, u16),
+    /// Sonnerie déclenchée hors focus en mode fenêtre native.
+    bell_triggered: bool,
     last_others_poll: Instant,
     last_git_watch: Instant,
     /// Dernière empreinte (git_dir, mtime de git_dir, mtime de refs/heads) du projet actif.
@@ -1075,6 +1079,8 @@ impl App {
             quit: false,
             dirty: true,
             enhanced_keys: false,
+            cell_px: (8, 16),
+            bell_triggered: false,
             last_others_poll: now,
             last_git_watch: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
             git_watch_state: None,
@@ -1609,6 +1615,93 @@ impl App {
 
     pub fn cursor_style(&self) -> SetCursorStyle {
         self.wanted_cursor_style
+    }
+
+    /// Titre de la fenêtre native (« Sidetty — projet » ou « Sidetty »).
+    #[cfg(feature = "window")]
+    pub fn window_title(&self) -> String {
+        match self.project() {
+            Some(p) => format!("Sidetty — {}", p.name),
+            None => "Sidetty".into(),
+        }
+    }
+
+    /// Copie la sélection du panneau actif (pour Ctrl+Maj+C en mode fenêtre).
+    #[cfg(feature = "window")]
+    pub fn copy_active_selection(&mut self) -> bool {
+        let Some(id) = self.active_pane() else { return false };
+        let Some(text) = self.panes.get(&id).and_then(|p| p.selected_text()) else {
+            return false;
+        };
+        self.copy_selection(text);
+        self.dirty = true;
+        true
+    }
+
+    /// Lit le presse-papiers du bureau (pour Ctrl+Maj+V / Maj+Inser en mode fenêtre).
+    #[cfg(feature = "window")]
+    pub fn read_clipboard_text(&mut self) -> Option<String> {
+        util::read_clipboard(&mut self.clipboard)
+    }
+
+    /// Géométrie de fenêtre sauvegardée dans `tui-state.json`.
+    #[cfg(feature = "window")]
+    pub fn window_geometry(&self) -> (Option<(u32, u32)>, Option<bool>, Option<f32>) {
+        (self.state.window_size, self.state.window_maximized, self.state.font_scale)
+    }
+
+    /// Met à jour la géométrie de fenêtre mémorisée (écrite au prochain `save_state` / `shutdown`).
+    #[cfg(feature = "window")]
+    pub fn set_window_geometry(&mut self, size: Option<(u32, u32)>, maximized: Option<bool>, font_scale: Option<f32>) {
+        if size.is_some() {
+            self.state.window_size = size;
+        }
+        if maximized.is_some() {
+            self.state.window_maximized = maximized;
+        }
+        if font_scale.is_some() {
+            self.state.font_scale = font_scale;
+        }
+    }
+
+    #[cfg(feature = "window")]
+    pub fn take_bell_triggered(&mut self) -> bool {
+        std::mem::replace(&mut self.bell_triggered, false)
+    }
+
+    /// Vrai si `(col, row)` est une zone vide permettant de déplacer la fenêtre borderless :
+    /// espace libre de la barre d'onglets (ligne 0) ou barre d'état en bas.
+    #[cfg(feature = "window")]
+    pub fn is_window_drag_cell(&self, col: u16, row: u16, total_rows: u16) -> bool {
+        if !matches!(self.modal, Modal::None) || self.drag.is_some() || self.selecting.is_some() {
+            return false;
+        }
+        if total_rows > 1 && row + 1 == total_rows {
+            return true;
+        }
+        if row != 0 {
+            return false;
+        }
+        let ws = self.hit.workspace_area;
+        if col < ws.x || col >= ws.right() {
+            return false;
+        }
+        let inside = |r: &Rect| col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height;
+        if self.hit.sidebar_border.is_some_and(|r| inside(&r))
+            || self.hit.viewer_border.is_some_and(|r| inside(&r))
+            || self.hit.viewer_close.is_some_and(|r| inside(&r))
+            || self.hit.new_tab.is_some_and(|r| inside(&r))
+            || self.hit.tabs.iter().any(|(_, r)| inside(r))
+            || self.hit.tab_close.iter().any(|(_, r)| inside(r))
+            || self.hit.buttons.iter().any(|(_, r)| inside(r))
+        {
+            return false;
+        }
+        // Exclut la colonne d'aperçu si ouverte (son en-tête est sur la ligne 0).
+        if self.hit.viewer_area.is_some_and(|r| inside(&r)) {
+            return false;
+        }
+        true
     }
 
     fn forget_pane_ui(&mut self, id: PaneId) {
@@ -4193,7 +4286,8 @@ impl App {
                 pane.write(format(rgb).into_bytes());
             }
             TermEvent::TextAreaSizeRequest(format) => {
-                let size = WindowSize { num_lines: pane.size.lines as u16, num_cols: pane.size.cols as u16, cell_width: 8, cell_height: 16 };
+                let (cell_width, cell_height) = self.cell_px;
+                let size = WindowSize { num_lines: pane.size.lines as u16, num_cols: pane.size.cols as u16, cell_width, cell_height };
                 pane.write(format(size).into_bytes());
             }
             TermEvent::ClipboardStore(_, text) => util::copy_to_clipboard(&text, &mut self.clipboard),
@@ -4205,10 +4299,14 @@ impl App {
                             self.projects[index].activity = Activity::Bell;
                         }
                     }
-                    // Relaie la sonnerie au terminal hôte (notification, icône d'urgence).
-                    let mut out = std::io::stdout();
-                    let _ = out.write_all(b"\x07");
-                    let _ = out.flush();
+                    if util::is_window_mode() {
+                        self.bell_triggered = true;
+                    } else {
+                        // Relaie la sonnerie au terminal hôte (notification, icône d'urgence).
+                        let mut out = std::io::stdout();
+                        let _ = out.write_all(b"\x07");
+                        let _ = out.flush();
+                    }
                 }
                 self.dirty = true;
             }
@@ -7597,6 +7695,8 @@ pub(crate) mod tests {
             quit: false,
             dirty: false,
             enhanced_keys: false,
+            cell_px: (8, 16),
+            bell_triggered: false,
             last_others_poll: now,
             last_git_watch: now,
             git_watch_state: None,
@@ -7822,6 +7922,8 @@ pub(crate) mod tests {
             quit: false,
             dirty: false,
             enhanced_keys: false,
+            cell_px: (8, 16),
+            bell_triggered: false,
             last_others_poll: now,
             last_git_watch: now,
             git_watch_state: None,
