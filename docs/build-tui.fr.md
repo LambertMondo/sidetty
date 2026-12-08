@@ -8,13 +8,28 @@ dessine directement la grille `ratatui`. En SSH, en console Linux (`/dev/tty*`) 
 avec `--tty`, il tourne directement dans ton terminal habituel (Ptyxis, GNOME
 Terminal, Kitty, Alacritty, WezTerm, foot…).
 
-## Télécharger un binaire
+## Installation rapide (binaires précompilés)
 
-Chaque [release](https://github.com/LambertMondo/sidetty/releases) fournit un
-binaire `sidetty-tui` pour Linux x86_64 :
+Chaque [release](https://github.com/LambertMondo/sidetty/releases) fournit des
+binaires `sidetty-tui` précompilés pour Linux `x86_64` et `aarch64` :
 
 ```sh
-tar xzf sidetty-tui-*-x86_64-linux.tar.gz
+# Installateur en 1 ligne (télécharge la dernière release et vérifie l'empreinte SHA-256)
+curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install.sh | sh
+
+# Ou via npm / npx (optionalDependencies, sans script postinstall)
+npx sidetty
+# npm install -g sidetty
+
+# Ou via Cargo (binaire précompilé via cargo-binstall) / Nix
+cargo binstall sidetty-tui
+# nix run github:LambertMondo/sidetty
+```
+
+Ou télécharge l'archive manuellement depuis les [Releases](https://github.com/LambertMondo/sidetty/releases) :
+
+```sh
+tar xzf sidetty-tui-*-x86_64-linux.tar.gz   # ou aarch64-linux.tar.gz
 install -Dm755 sidetty-tui ~/.local/bin/sidetty-tui
 ```
 
@@ -143,8 +158,8 @@ tui/
     config.rs    lit et met à jour ~/.config/sidetty/config.toml
     setup.rs     état et logique de l'assistant de premier lancement
     state.rs     état persistant de l'interface (~/.config/sidetty/tui-state.json)
-    themes.rs    lit ../themes/themes.toml (intégré au binaire)
-    i18n.rs      lit ../i18n/ (traductions et consignes de commit, intégrées au binaire)
+    themes.rs    lit assets/themes.toml (lien vers ../themes/themes.toml, intégré au binaire)
+    i18n.rs      lit assets/i18n/ (liens vers ../i18n/, intégrés au binaire)
     util.rs      chemins, dates relatives, nettoyage de l'environnement, presse-papiers
     logo.rs      le logo dessiné dans les espaces vides
 ```

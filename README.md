@@ -25,6 +25,7 @@
 - [Features](#features)
 - [Getting Started](#getting-started)
 - [Usage & Shortcuts](#usage--shortcuts)
+- [Remote Development & SSH](#remote-development--ssh)
 - [Configuration](#configuration)
 - [Good to Know](#good-to-know)
 - [Contributing](#contributing)
@@ -60,13 +61,32 @@
 ## Getting Started
 
 ### Prerequisites
-- **Linux** and **`git`** at runtime
-- **Terminal flavour (`sidetty-tui`):** Rust **1.85+** (edition 2024) and a C linker (`cc`, e.g. `build-essential` on Ubuntu/Debian)
+- **Linux** (`x86_64` or `aarch64`) and **`git`** at runtime
+- **Rust flavour (`sidetty-tui`):** no extra runtime dependencies for prebuilt binaries (Rust **1.85+** and `cc` only if building from source)
 - **Desktop app (`sidetty`):** Python **3.11+**, GTK **4.12+**, libadwaita **1.5+**, VTE for GTK 4 (`Vte-3.91`), PyGObject, and pycairo
 
 ### Installation
 
-**Terminal flavour (`sidetty-tui`)** - download from [Releases](https://github.com/LambertMondo/sidetty/releases) or build from source ([full guide](docs/build-tui.md) · [français](docs/build-tui.fr.md)):
+**Rust flavour (`sidetty-tui`)** — prebuilt binaries for Linux `x86_64` & `aarch64` ([full build & CLI guide](docs/build-tui.md) · [français](docs/build-tui.fr.md)):
+
+```sh
+# 1-line installer (downloads latest GitHub Release & verifies SHA-256)
+curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install.sh | sh
+
+# Or run / install via npm (no Rust toolchain needed)
+npx sidetty
+# npm install -g sidetty
+
+# Or via Cargo (prebuilt with cargo-binstall, or compiled from source) / Nix
+cargo binstall sidetty-tui
+# cargo install sidetty-tui --locked
+# nix run github:LambertMondo/sidetty
+```
+
+<details>
+<summary><strong>Build from source or download from Releases</strong></summary>
+
+Download `sidetty-tui-v*-<arch>-linux.tar.gz` from [Releases](https://github.com/LambertMondo/sidetty/releases), or build from source:
 ```sh
 # If your distro's rustc is older than 1.85 (e.g. Ubuntu 24.04 ships 1.75):
 # curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
@@ -77,6 +97,8 @@ cargo build --release --locked
 install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
 sidetty-tui --version
 ```
+
+</details>
 
 **Desktop app (`sidetty`)** - Ubuntu 24.04+ / Debian 13+ ([Fedora & Arch guide](docs/build-gtk.md) · [français](docs/build-gtk.fr.md)):
 ```sh
@@ -158,6 +180,23 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 | `e` | Open the file in your editor at the first changed line |
 
 </details>
+
+## Remote Development & SSH
+
+Because **`sidetty-tui` runs inside any terminal at ~10 MB of RAM**, it works natively over SSH—turning a headless Linux server or cloud VM into a full agentic workspace without installing heavy remote IDE daemons or file-syncing tunnels.
+
+* **Offload heavy compute:** Run coding agents (`claude`, `codex exec`, `agy`), compilers, and test suites on a remote server from a low-powered laptop or tablet.
+* **Zero server bloat:** No background indexing servers, Node.js runtimes, or multi-gigabyte binaries to deploy—just the single `sidetty-tui` binary.
+* **Live agent & Git visibility:** Watch the file tree, diffs, and Markdown preview column update in real time while background agents (`sidetty-tui agent`) edit files on the server.
+* **Built-in editor & previews:** Inspect files in the read-only preview column or press `e` to edit directly on the server with `nano` or Helix—no `sshfs` mounts required.
+
+```bash
+# Connect to your server inside tmux/screen so agents survive disconnects
+ssh user@your-server -t "tmux new -As sidetty"
+
+# Launch sidetty-tui in your project folder
+sidetty-tui ~/my-project
+```
 
 ## Configuration
 
@@ -242,12 +281,15 @@ Contributions are welcome - including macOS/Windows ports for the TUI, new trans
 <summary><strong>Repository layout</strong></summary>
 
 ```text
-gtk/      desktop app (Python, GTK 4, libadwaita, VTE)
-tui/      terminal flavour (Rust, ratatui, alacritty_terminal)
-themes/   colour themes shared by both
-i18n/     translations shared by both
-tests/    shared parity test fixtures (agents, Markdown, config.toml, links, editor, fuzzy, search, worktrees, project menu)
-docs/     build guides, agents protocol, screenshots, logo
+gtk/         desktop app (Python, GTK 4, libadwaita, VTE)
+tui/         Rust flavour (native borderless window + terminal TUI: ratatui, alacritty_terminal, winit)
+npm/         npm/npx wrapper & platform binary packaging scripts
+themes/      colour themes shared by both
+i18n/        translations shared by both
+tests/       shared parity test fixtures (agents, Markdown, config.toml, links, editor, fuzzy, search, worktrees, project menu)
+docs/        build guides, agents protocol, screenshots, logo
+install.sh   1-line Linux binary installer (x86_64 & aarch64)
+flake.nix    Nix Flake for sidetty-tui
 ```
 
 </details>

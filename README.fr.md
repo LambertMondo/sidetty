@@ -25,6 +25,7 @@
 - [Fonctions](#fonctions)
 - [Démarrer](#démarrer)
 - [Utilisation et raccourcis](#utilisation-et-raccourcis)
+- [Développement distant et SSH](#développement-distant-et-ssh)
 - [Réglages](#réglages)
 - [À savoir](#à-savoir)
 - [Contribuer](#contribuer)
@@ -60,13 +61,32 @@
 ## Démarrer
 
 ### Prérequis
-- **Linux** et **`git`** à l'exécution
-- **Version terminal (`sidetty-tui`) :** Rust **1.85+** (édition 2024) et un éditeur de liens C (`cc`, par ex. `build-essential` sous Ubuntu/Debian)
+- **Linux** (`x86_64` ou `aarch64`) et **`git`** à l'exécution
+- **Version Rust (`sidetty-tui`) :** aucune dépendance supplémentaire pour les binaires précompilés (Rust **1.85+** et `cc` uniquement pour compiler depuis les sources)
 - **Application de bureau (`sidetty`) :** Python **3.11+**, GTK **4.12+**, libadwaita **1.5+**, VTE pour GTK 4 (`Vte-3.91`), PyGObject et pycairo
 
 ### Installation
 
-**Version terminal (`sidetty-tui`)** - télécharge un binaire depuis les [Releases](https://github.com/LambertMondo/sidetty/releases) ou compile depuis les sources ([guide complet](docs/build-tui.fr.md) · [english](docs/build-tui.md)) :
+**Version Rust (`sidetty-tui`)** — binaires précompilés pour Linux `x86_64` et `aarch64` ([guide complet](docs/build-tui.fr.md) · [english](docs/build-tui.md)) :
+
+```sh
+# Installation en 1 ligne (télécharge la dernière release GitHub et vérifie l'empreinte SHA-256)
+curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install.sh | sh
+
+# Ou via npm / npx (sans installer Rust)
+npx sidetty
+# npm install -g sidetty
+
+# Ou via Cargo (binaire précompilé avec cargo-binstall, ou compilé depuis les sources) / Nix
+cargo binstall sidetty-tui
+# cargo install sidetty-tui --locked
+# nix run github:LambertMondo/sidetty
+```
+
+<details>
+<summary><strong>Compiler depuis les sources ou télécharger depuis Releases</strong></summary>
+
+Télécharge `sidetty-tui-v*-<arch>-linux.tar.gz` depuis les [Releases](https://github.com/LambertMondo/sidetty/releases), ou compile depuis les sources :
 ```sh
 # Si le rustc de ta distribution est antérieur à 1.85 (Ubuntu 24.04 fournit 1.75) :
 # curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
@@ -77,6 +97,8 @@ cargo build --release --locked
 install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
 sidetty-tui --version
 ```
+
+</details>
 
 **Application de bureau (`sidetty`)** - Ubuntu 24.04+ / Debian 13+ ([guide Fedora & Arch](docs/build-gtk.fr.md) · [english](docs/build-gtk.md)) :
 ```sh
@@ -158,6 +180,23 @@ sidetty-tui agent --name "Relecture" -- <cmd> # suit un outil en arrière-plan d
 | `e` | Ouvrir le fichier dans l'éditeur, au premier bloc modifié |
 
 </details>
+
+## Développement distant et SSH
+
+Parce que **`sidetty-tui` tourne dans n'importe quel terminal avec ~10 Mo de RAM**, il fonctionne nativement en SSH — transformant un serveur Linux sans interface graphique ou une VM cloud en un véritable espace de travail agentique, sans installer de lourds démons IDE distants ni de tunnels de synchronisation de fichiers.
+
+* **Déporter les calculs lourds :** exécute des agents de code (`claude`, `codex exec`, `agy`), des compilateurs et des suites de tests sur un serveur distant depuis un ordinateur léger ou une tablette.
+* **Zéro surcharge serveur :** aucun serveur d'indexation en arrière-plan, aucun runtime Node.js ni binaire de plusieurs gigaoctets à déployer — uniquement le binaire autonome `sidetty-tui`.
+* **Visibilité Agents & Git en direct :** observe l'arborescence des fichiers, les diffs et la colonne d'aperçu Markdown se mettre à jour en temps réel pendant que tes agents en arrière-plan (`sidetty-tui agent`) modifient les fichiers sur le serveur.
+* **Éditeur et aperçus intégrés :** consulte les fichiers dans la colonne d'aperçu en lecture seule ou appuie sur `e` pour éditer directement sur le serveur avec `nano` ou Helix — sans montage `sshfs`.
+
+```bash
+# Se connecter au serveur dans tmux/screen pour que les agents survivent aux déconnexions
+ssh user@your-server -t "tmux new -As sidetty"
+
+# Lancer sidetty-tui dans ton dossier de projet
+sidetty-tui ~/my-project
+```
 
 ## Réglages
 
@@ -242,12 +281,15 @@ Les contributions sont les bienvenues - notamment les portages macOS/Windows de 
 <summary><strong>Organisation du dépôt</strong></summary>
 
 ```text
-gtk/      application de bureau (Python, GTK 4, libadwaita, VTE)
-tui/      version terminal (Rust, ratatui, alacritty_terminal)
-themes/   thèmes de couleurs partagés par les deux
-i18n/     traductions partagées par les deux
-tests/    données de test partagées (agents, Markdown, config.toml, liens, éditeur, fuzzy, recherche, worktrees, menu de projet)
-docs/     guides de compilation, protocole des agents, captures, logo
+gtk/         application de bureau (Python, GTK 4, libadwaita, VTE)
+tui/         version Rust (fenêtre native borderless + terminal TUI : ratatui, alacritty_terminal, winit)
+npm/         paquet npm/npx et scripts d'empaquetage binaire
+themes/      thèmes de couleurs partagés par les deux
+i18n/        traductions partagées par les deux
+tests/       données de test partagées (agents, Markdown, config.toml, liens, éditeur, fuzzy, recherche, worktrees, menu de projet)
+docs/        guides de compilation, protocole des agents, captures, logo
+install.sh   installateur Linux en 1 ligne (x86_64 et aarch64)
+flake.nix    Flake Nix pour sidetty-tui
 ```
 
 </details>

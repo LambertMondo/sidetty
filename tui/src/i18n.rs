@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(test)]
 use std::cell::Cell;
 
-const EN_CATALOG: &str = include_str!("../../i18n/en.toml");
-const COMMIT_PROMPT_FR: &str = include_str!("../../i18n/commit_prompt.fr.txt");
-const COMMIT_PROMPT_EN: &str = include_str!("../../i18n/commit_prompt.en.txt");
+const EN_CATALOG: &str = include_str!("../assets/i18n/en.toml");
+const COMMIT_PROMPT_FR: &str = include_str!("../assets/i18n/commit_prompt.fr.txt");
+const COMMIT_PROMPT_EN: &str = include_str!("../assets/i18n/commit_prompt.en.txt");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
