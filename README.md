@@ -27,6 +27,7 @@
 - [Features](#features)
 - [Getting Started](#getting-started)
 - [Usage & Shortcuts](#usage--shortcuts)
+- [Remote Development & SSH](#remote-development--ssh)
 - [Configuration](#configuration)
 - [Good to Know](#good-to-know)
 - [Contributing](#contributing)
@@ -40,11 +41,11 @@
 - **Agents panel & live Markdown preview:** Automatic zero-setup tracking for Claude Code sub-agents, a built-in launcher (`sidetty-tui agent`) for other CLIs (`agy`, `codex exec`…), and a read-only preview column that live-reloads Markdown and files as agents write them.
 - **One feature set, two flavours:** Shared `Alt+Shift` shortcuts, command palette (`Ctrl+Space` or `Alt+Shift+X`), themes, EN/FR translations, and `~/.config/sidetty/config.toml`.
 
-| | **sidetty** (desktop app) | **sidetty-tui** (100% terminal) |
+| | **sidetty** (desktop app) | **sidetty-tui** (Rust: borderless window or terminal) |
 | :--- | :--- | :--- |
-| **Runs** | In its own window | Inside the terminal you already use |
-| **Built with** | Python, GTK 4, libadwaita, VTE | Rust, ratatui, alacritty_terminal |
-| **Memory** | ~145 MB | **~10 MB** |
+| **Runs** | In its own window (GTK 4) | Native borderless window on desktop, or inside your terminal (SSH / `--tty`) |
+| **Built with** | Python, GTK 4, libadwaita, VTE | Rust, ratatui, alacritty_terminal, winit, softbuffer, cosmic-text |
+| **Memory** | ~145 MB | **~30 MB** (window) · **~10 MB** (`--tty`) |
 | **Platform** | Linux | Linux |
 
 <details>
@@ -62,13 +63,32 @@
 ## Getting Started
 
 ### Prerequisites
-- **Linux** and **`git`** at runtime
-- **Terminal flavour (`sidetty-tui`):** Rust **1.85+** (edition 2024) and a C linker (`cc`, e.g. `build-essential` on Ubuntu/Debian)
+- **Linux** (`x86_64` or `aarch64`) and **`git`** at runtime
+- **Rust flavour (`sidetty-tui`):** no extra runtime dependencies for prebuilt binaries (Rust **1.85+** and `cc` only if building from source)
 - **Desktop app (`sidetty`):** Python **3.11+**, GTK **4.12+**, libadwaita **1.5+**, VTE for GTK 4 (`Vte-3.91`), PyGObject, and pycairo
 
 ### Installation
 
-**Terminal flavour (`sidetty-tui`)** - download from [Releases](https://github.com/LambertMondo/sidetty/releases) or build from source ([full guide](docs/build-tui.md) · [français](docs/build-tui.fr.md)):
+**Rust flavour (`sidetty-tui`)** — prebuilt binaries for Linux `x86_64` & `aarch64` ([full build & CLI guide](docs/build-tui.md) · [français](docs/build-tui.fr.md)):
+
+```sh
+# 1-line installer (downloads latest GitHub Release & verifies SHA-256)
+curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install.sh | sh
+
+# Or run / install via npm (no Rust toolchain needed)
+npx sidetty
+# npm install -g sidetty
+
+# Or via Cargo (prebuilt with cargo-binstall, or compiled from source) / Nix
+cargo binstall sidetty-tui
+# cargo install sidetty-tui --locked
+# nix run github:LambertMondo/sidetty
+```
+
+<details>
+<summary><strong>Build from source or download from Releases</strong></summary>
+
+Download `sidetty-tui-v*-<arch>-linux.tar.gz` from [Releases](https://github.com/LambertMondo/sidetty/releases), or build from source:
 ```sh
 # If your distro's rustc is older than 1.85 (e.g. Ubuntu 24.04 ships 1.75):
 # curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env"
@@ -79,6 +99,8 @@ cargo build --release --locked
 install -Dm755 target/release/sidetty-tui ~/.local/bin/sidetty-tui
 sidetty-tui --version
 ```
+
+</details>
 
 **Desktop app (`sidetty`)** - Ubuntu 24.04+ / Debian 13+ ([Fedora & Arch guide](docs/build-gtk.md) · [français](docs/build-gtk.fr.md)):
 ```sh
@@ -92,7 +114,9 @@ cd sidetty/gtk && ./install.sh
 ```sh
 sidetty                                     # desktop app: reopen saved projects
 sidetty .                                   # desktop app: add or reopen current folder
-sidetty-tui                                 # terminal flavour: current folder becomes active project
+sidetty-tui                                 # native borderless window on desktop (closes calling shell); terminal over SSH
+sidetty-tui --keep-terminal                 # borderless window while keeping the calling terminal open
+sidetty-tui --tty                           # force classic terminal mode inside the current terminal
 sidetty-tui ~/proj-a ~/proj-b               # open multiple projects at once
 sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agents panel (or: sidetty agent)
 ```
@@ -126,6 +150,8 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 | Terminal menu (incl. *Open in editor* on paths) / paste selection | Right-click (`Shift+right-click` in mouse apps) / Middle-click |
 | Rename / reorder a tab | Double-click / Drag the tab |
 | Project menu (new terminal, open a file, search, worktrees, remove) | Right-click a project (`Space` or `Shift+F10` in the list) |
+| Borderless window (`sidetty-tui`): move / maximize / resize | Drag empty tab bar space or status bar · Double-click empty tab bar · Drag window edges |
+| Borderless window (`sidetty-tui`): fullscreen / zoom / copy · paste | `F11` · `Ctrl++` / `Ctrl+-` / `Ctrl+0` · `Ctrl+Shift+C` / `Ctrl+Shift+V` |
 
 #### Git panel (`Alt+Shift+G`, `Esc` to return to terminal)
 | Key | Action |
@@ -157,6 +183,23 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 
 </details>
 
+## Remote Development & SSH
+
+Because **`sidetty-tui` runs inside any terminal at ~10 MB of RAM**, it works natively over SSH—turning a headless Linux server or cloud VM into a full agentic workspace without installing heavy remote IDE daemons or file-syncing tunnels.
+
+* **Offload heavy compute:** Run coding agents (`claude`, `codex exec`, `agy`), compilers, and test suites on a remote server from a low-powered laptop or tablet.
+* **Zero server bloat:** No background indexing servers, Node.js runtimes, or multi-gigabyte binaries to deploy—just the single `sidetty-tui` binary.
+* **Live agent & Git visibility:** Watch the file tree, diffs, and Markdown preview column update in real time while background agents (`sidetty-tui agent`) edit files on the server.
+* **Built-in editor & previews:** Inspect files in the read-only preview column or press `e` to edit directly on the server with `nano` or Helix—no `sshfs` mounts required.
+
+```bash
+# Connect to your server inside tmux/screen so agents survive disconnects
+ssh user@your-server -t "tmux new -As sidetty"
+
+# Launch sidetty-tui in your project folder
+sidetty-tui ~/my-project
+```
+
 ## Configuration
 
 Optional settings live in `~/.config/sidetty/config.toml` (shared by both flavours), alongside `SIDETTY_NO_SETUP`:
@@ -180,7 +223,7 @@ Optional settings live in `~/.config/sidetty/config.toml` (shared by both flavou
 | `diff_side_by_side` | Both | Show diffs side by side (before \| after) when there is room (`false` = one column) | `true` |
 | `[[commands]]` | Both | Custom commands for the palette (`name`, `run`, optional `placement`: `"tab"` or `"split"`) | None |
 | `worktree_prefill` | Both | Command pre-filled without Enter in the first terminal of a newly created worktree (e.g. `"claude"`) | Unset |
-| `font` | Desktop | Monospace font (e.g. `"JetBrains Mono 12"`) | System monospace |
+| `font` | Both | Monospace font (e.g. `"JetBrains Mono 12"`; used by GTK and the borderless window) | System monospace |
 | `theme` | Desktop | Window theme: `"system"`, `"dark"`, or `"light"` | `"system"` |
 | `SIDETTY_NO_SETUP` | Both (env) | Any non-empty value skips the first-run setup assistant | Unset |
 
@@ -188,7 +231,7 @@ Optional settings live in `~/.config/sidetty/config.toml` (shared by both flavou
 <summary><strong>Example <code>~/.config/sidetty/config.toml</code></strong></summary>
 
 ```toml
-font = "JetBrains Mono 12"     # desktop app only
+font = "JetBrains Mono 12"     # desktop app and sidetty-tui borderless window
 scrollback = 10000             # both flavours
 shell = "/usr/bin/zsh"         # both flavours
 theme = "system"               # desktop app only: "system", "dark" or "light"
@@ -228,7 +271,8 @@ diff_side_by_side = true       # both flavours
 - **Markdown tab:** Markdown files are grouped by folder (the project root first). Click a folder, or use `→` and `←`, to open or close it; a green dot marks a file changed in the last minutes, even in a closed folder.
 - **Agents & docs:** Full agent launcher and file protocol specification in [docs/agents.md](docs/agents.md) ([français](docs/agents.fr.md)).
 - **Preview:** Read-only CommonMark/GFM (tables, task lists, strikethrough, YAML front matter) and syntax-coloured code (bat's engine in the terminal flavour, Pygments in the desktop app, colours from your theme; `syntax_highlight = false` turns it off). The `✎ editor (e)` button opens the file in your editor, in place of the preview: quit the editor and the preview comes back, reloaded. Files over 2 MiB and binary files are skipped.
-- **Host terminal tips:** Some terminals intercept `Shift+PgUp/PgDn` (use mouse wheel or `Alt+Shift+S` search); `Shift+Enter` inside TUI panes requires kitty keyboard protocol support (otherwise use `Alt+Enter`). In the terminal flavour, programs that turn on the kitty keyboard protocol inside a pane (Helix, for example) get it, so `Esc`, `Shift+Enter` and `Ctrl`/`Alt` keys reach them without ambiguity; keys the host terminal can only send the old way (`Ctrl+\`, `Ctrl+]`, `Ctrl+^`, `Ctrl+_`) are passed on unchanged.
+- **Native borderless window (`sidetty-tui`):** On a local Linux desktop (Wayland or X11, outside SSH), `sidetty-tui` opens by default in its own native titlebar-free window rendering the `ratatui` grid directly (pixel-exact procedural Box Drawing, Block Elements and Braille, system monospace or `font` from `config.toml`, native Wayland clipboard). When launched from a standalone interactive shell, it detaches (`setsid`) and closes that shell as soon as the window is ready (never closing `tmux`, an IDE terminal, SSH, Sidetty itself, or a shell with other jobs; pass `--keep-terminal` to leave it open, `--tty` to stay inside the current terminal, or build with `--no-default-features` for a pure terminal-only binary).
+- **Host terminal tips (`--tty`):** Some terminals intercept `Shift+PgUp/PgDn` (use mouse wheel or `Alt+Shift+S` search); `Shift+Enter` inside TUI panes requires kitty keyboard protocol support (otherwise use `Alt+Enter`). In native window mode, disambiguated keys are always enabled. In the terminal flavour, programs that turn on the kitty keyboard protocol inside a pane (Helix, for example) get it, so `Esc`, `Shift+Enter` and `Ctrl`/`Alt` keys reach them without ambiguity; keys the host terminal can only send the old way (`Ctrl+\`, `Ctrl+]`, `Ctrl+^`, `Ctrl+_`) are passed on unchanged.
 - **Git credentials:** Push and pull reuse your existing SSH agent or git credential helper — sidetty never prompts for passwords.
 
 ## Contributing
@@ -239,12 +283,15 @@ Contributions are welcome - including macOS/Windows ports for the TUI, new trans
 <summary><strong>Repository layout</strong></summary>
 
 ```text
-gtk/      desktop app (Python, GTK 4, libadwaita, VTE)
-tui/      terminal flavour (Rust, ratatui, alacritty_terminal)
-themes/   colour themes shared by both
-i18n/     translations shared by both
-tests/    shared parity test fixtures (agents, Markdown, config.toml, links, editor, fuzzy, search, worktrees, project menu)
-docs/     build guides, agents protocol, screenshots, logo
+gtk/         desktop app (Python, GTK 4, libadwaita, VTE)
+tui/         Rust flavour (native borderless window + terminal TUI: ratatui, alacritty_terminal, winit)
+npm/         npm/npx wrapper & platform binary packaging scripts
+themes/      colour themes shared by both
+i18n/        translations shared by both
+tests/       shared parity test fixtures (agents, Markdown, config.toml, links, editor, fuzzy, search, worktrees, project menu)
+docs/        build guides, agents protocol, screenshots, logo
+install.sh   1-line Linux binary installer (x86_64 & aarch64)
+flake.nix    Nix Flake for sidetty-tui
 ```
 
 </details>
@@ -259,7 +306,8 @@ sidetty stands on the shoulders of these projects. Thank you to their authors.
 | [bat](https://github.com/sharkdp/bat), through [syntect](https://github.com/trishume/syntect) and [two-face](https://github.com/CosmicHorrorDev/two-face) | Syntax colouring of the preview (terminal flavour): bat's engine, languages and `ansi` theme ([licenses of the language definitions](https://github.com/CosmicHorrorDev/two-face/blob/main/generated/acknowledgements_full.md)) | MIT / Apache-2.0 |
 | [Pygments](https://pygments.org) | Syntax colouring of the preview (desktop app) | BSD-2-Clause |
 | [ripgrep](https://github.com/BurntSushi/ripgrep) | Project search, when installed | Unlicense / MIT |
-| [ratatui](https://ratatui.rs) and [alacritty_terminal](https://github.com/alacritty/alacritty) | Interface and terminals of the terminal flavour | MIT / Apache-2.0 |
+| [ratatui](https://ratatui.rs) and [alacritty_terminal](https://github.com/alacritty/alacritty) | Interface and terminals of `sidetty-tui` | MIT / Apache-2.0 |
+| [winit](https://github.com/rust-windowing/winit), [softbuffer](https://github.com/rust-windowing/softbuffer), [cosmic-text](https://github.com/pop-os/cosmic-text) and [smithay-clipboard](https://github.com/Smithay/smithay-clipboard) | Native borderless window, text rendering and Wayland clipboard for `sidetty-tui` | MIT / Apache-2.0 |
 | [GTK](https://gtk.org), [libadwaita](https://gnome.pages.gitlab.gnome.org/libadwaita/) and [VTE](https://gitlab.gnome.org/GNOME/vte) | Interface and terminals of the desktop app | LGPL |
 | [pulldown-cmark](https://github.com/pulldown-cmark/pulldown-cmark) | Markdown preview | MIT |
 

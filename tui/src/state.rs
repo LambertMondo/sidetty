@@ -180,6 +180,12 @@ pub struct State {
     pub setup_done: bool,
     pub sidebar_collapsed: bool,
     pub collapsed_cards: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_maximized: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_scale: Option<f32>,
     #[serde(default, deserialize_with = "deserialize_sessions")]
     pub sessions: HashMap<String, Session>,
 }

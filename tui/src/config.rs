@@ -19,6 +19,7 @@ const DEFAULT_AGENTS_RETENTION_DAYS: u64 = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
+    pub font: Option<String>,
     pub scrollback: usize,
     pub shell: Option<String>,
     pub poll_interval: Duration,
@@ -86,6 +87,7 @@ fn parse_choice<T: Copy>(table: &toml::Table, key: &str, choices: &[(&str, T)], 
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            font: None,
             scrollback: DEFAULT_SCROLLBACK,
             shell: None,
             poll_interval: Duration::from_secs(DEFAULT_POLL_SECS),
@@ -187,6 +189,13 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
     let table: toml::Table = content.parse().map_err(|e: toml::de::Error| e.message().to_string())?;
     let mut settings = Settings::default();
     let mut warnings: Vec<String> = Vec::new();
+
+    if let Some(s) = table.get("font").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            settings.font = Some(trimmed.to_string());
+        }
+    }
 
     // 0 vaut « valeur par défaut », comme `int(… or 10000)` côté GTK.
     if let Some(n) = table.get("scrollback").and_then(|v| v.as_integer()) {

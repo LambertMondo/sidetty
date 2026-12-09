@@ -15,12 +15,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tui
-      - name: Build
+      - name: Build (default features)
         working-directory: tui
         run: cargo build --release --locked
+      - name: Check (terminal-only, no window feature)
+        working-directory: tui
+        run: cargo check --locked --no-default-features
       - name: Test
         working-directory: tui
         run: cargo test --locked
+      - name: Verify crate packaging
+        working-directory: tui
+        run: cargo package --locked --no-verify
 
   gtk:
     name: Desktop app (Python)
@@ -34,3 +40,16 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Themes file
         run: python3 -c "import tomllib; t = tomllib.load(open('themes/themes.toml', 'rb')); assert all(len(v['palette']) == 16 for v in t.values()); print(len(t), 'themes')"
+
+  packaging:
+    name: Installers & packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check install.sh syntax
+        run: sh -n install.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test npm wrapper & version parity
+        run: node npm/scripts/test-wrapper.mjs

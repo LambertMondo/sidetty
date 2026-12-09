@@ -2,9 +2,47 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "window")]
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::i18n;
+
+static IN_WINDOW_MODE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "window")]
+pub fn set_window_mode(enabled: bool) {
+    IN_WINDOW_MODE.store(enabled, Ordering::Relaxed);
+}
+
+pub fn is_window_mode() -> bool {
+    IN_WINDOW_MODE.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "window")]
+static WAYLAND_CLIPBOARD: Mutex<Option<smithay_clipboard::Clipboard>> = Mutex::new(None);
+
+/// Initialise le presse-papiers Wayland natif à partir du `*mut wl_display` de `winit`.
+///
+/// # Safety
+/// `display` doit être un `*mut wl_display` valide et le rester jusqu'à l'appel à
+/// `clear_wayland_clipboard()`.
+#[cfg(feature = "window")]
+pub unsafe fn init_wayland_clipboard(display: *mut std::ffi::c_void) {
+    let clipboard = unsafe { smithay_clipboard::Clipboard::new(display) };
+    if let Ok(mut guard) = WAYLAND_CLIPBOARD.lock() {
+        *guard = Some(clipboard);
+    }
+}
+
+/// Libère le presse-papiers Wayland avant la destruction de la connexion Wayland.
+#[cfg(feature = "window")]
+pub fn clear_wayland_clipboard() {
+    if let Ok(mut guard) = WAYLAND_CLIPBOARD.lock() {
+        *guard = None;
+    }
+}
 
 /// Variables héritées d'une session d'outil (Claude Code, Cursor, VS Code…) qui
 /// perturberaient les shells ouverts dans Sidetty (`claude` refuse par exemple de
@@ -91,8 +129,15 @@ pub fn relative_short(ts: i64) -> String {
     }
 }
 
-/// Copie du texte : presse-papiers du bureau (X11/XWayland), sinon OSC 52.
+/// Copie du texte : presse-papiers Wayland natif (en mode fenêtre), bureau (X11/XWayland), sinon OSC 52.
 pub fn copy_to_clipboard(text: &str, holder: &mut Option<arboard::Clipboard>) {
+    #[cfg(feature = "window")]
+    if let Ok(guard) = WAYLAND_CLIPBOARD.lock() {
+        if let Some(cb) = guard.as_ref() {
+            cb.store(text);
+            return;
+        }
+    }
     if holder.is_none() {
         *holder = arboard::Clipboard::new().ok();
     }
@@ -100,6 +145,9 @@ pub fn copy_to_clipboard(text: &str, holder: &mut Option<arboard::Clipboard>) {
         if clipboard.set_text(text.to_owned()).is_ok() {
             return;
         }
+    }
+    if is_window_mode() {
+        return;
     }
     // Repli : demande au terminal hôte de copier (OSC 52), s'il le permet.
     use std::io::Write;
@@ -109,16 +157,31 @@ pub fn copy_to_clipboard(text: &str, holder: &mut Option<arboard::Clipboard>) {
     let _ = out.flush();
 }
 
-/// Lit le texte du presse-papiers du bureau (X11/XWayland).
+/// Lit le texte du presse-papiers Wayland natif ou du bureau (X11/XWayland).
 pub fn read_clipboard(holder: &mut Option<arboard::Clipboard>) -> Option<String> {
+    #[cfg(feature = "window")]
+    if let Ok(guard) = WAYLAND_CLIPBOARD.lock() {
+        if let Some(cb) = guard.as_ref() {
+            if let Ok(text) = cb.load() {
+                return Some(text);
+            }
+        }
+    }
     if holder.is_none() {
         *holder = arboard::Clipboard::new().ok();
     }
     holder.as_mut()?.get_text().ok()
 }
 
-/// Met du texte dans la sélection primaire Linux (X11/XWayland), sans repli OSC 52.
+/// Met du texte dans la sélection primaire Linux (Wayland natif ou X11/XWayland), sans repli OSC 52.
 pub fn set_primary(text: &str, holder: &mut Option<arboard::Clipboard>) {
+    #[cfg(feature = "window")]
+    if let Ok(guard) = WAYLAND_CLIPBOARD.lock() {
+        if let Some(cb) = guard.as_ref() {
+            cb.store_primary(text);
+            return;
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         use arboard::{LinuxClipboardKind, SetExtLinux};
@@ -133,8 +196,16 @@ pub fn set_primary(text: &str, holder: &mut Option<arboard::Clipboard>) {
     let _ = (text, holder);
 }
 
-/// Lit le texte de la sélection primaire Linux (X11/XWayland).
+/// Lit le texte de la sélection primaire Linux (Wayland natif ou X11/XWayland).
 pub fn read_primary(holder: &mut Option<arboard::Clipboard>) -> Option<String> {
+    #[cfg(feature = "window")]
+    if let Ok(guard) = WAYLAND_CLIPBOARD.lock() {
+        if let Some(cb) = guard.as_ref() {
+            if let Ok(text) = cb.load_primary() {
+                return Some(text);
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         use arboard::{GetExtLinux, LinuxClipboardKind};

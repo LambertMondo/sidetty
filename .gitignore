@@ -5,3 +5,4 @@ build/
 dist/
 .venv/
 tui/target/
+npm/dist/
