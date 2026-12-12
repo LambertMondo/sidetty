@@ -5,6 +5,7 @@ import time
 from gi.repository import GLib, Gtk
 
 from ... import agents as agent_mod
+from ...git import display_ref
 from ...git import worktree as worktree_mod
 from ...i18n import tr, tr_n
 from .projects_panel import ACTIVITY_CLASSES, most_urgent_activity
@@ -85,7 +86,7 @@ class _RailProjectButton(Gtk.Button):
                 if st.detached:
                     parts.append(tr("HEAD détachée · {sha}", sha=st.oid[:7] if st.oid else ""))
                 elif st.branch:
-                    parts.append(safe_text(st.branch))
+                    parts.append(display_ref(st.branch))
                 if st.total > 0:
                     parts.append(tr_n("{n} fichier modifié", "{n} fichiers modifiés", st.total))
         if active_agents > 0:
@@ -259,7 +260,7 @@ class SidebarRail(Gtk.Box):
                 if st.detached:
                     tip_parts.append(tr("HEAD détachée · {sha}", sha=st.oid[:7] if st.oid else ""))
                 elif st.branch:
-                    tip_parts.append(safe_text(st.branch))
+                    tip_parts.append(display_ref(st.branch))
             if total > 0:
                 tip_parts.append(tr_n("{n} fichier modifié", "{n} fichiers modifiés", total))
             else:

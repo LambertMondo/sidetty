@@ -127,22 +127,24 @@ def default_folder(main_repo: str | os.PathLike[str], branch: str) -> str:
 
 
 def add_argv(branch: str, folder: str | os.PathLike[str], mode: AddMode | str) -> list[str]:
-    """Construit les arguments git pour `git worktree add` selon les trois cas."""
+    """Construit les arguments git pour `git worktree add` selon les trois cas. Dossier et branche
+    passent après `--` : une branche nommée `--orphan` (possible avec `git update-ref`) n'est pas
+    lue comme une option ; git ouvre alors un worktree détaché sur son commit."""
     mode_enum = AddMode(mode)
     folder_s = os.fspath(folder)
     if mode_enum == AddMode.NEW_BRANCH:
-        return ["worktree", "add", "-b", branch, folder_s]
+        return ["worktree", "add", "-b", branch, "--", folder_s]
     if mode_enum == AddMode.EXISTING_LOCAL:
-        return ["worktree", "add", folder_s, branch]
+        return ["worktree", "add", "--", folder_s, branch]
     if mode_enum == AddMode.REMOTE:
         local = branch.split("/", 1)[1] if "/" in branch else branch
-        return ["worktree", "add", "--track", "-b", local, folder_s, branch]
+        return ["worktree", "add", "--track", "-b", local, "--", folder_s, branch]
     raise ValueError(f"cas inconnu : {mode!r}")
 
 
 def remove_argv(folder: str | os.PathLike[str]) -> list[str]:
     """Construit les arguments git pour `git worktree remove` (sans `--force`)."""
-    return ["worktree", "remove", os.fspath(folder)]
+    return ["worktree", "remove", "--", os.fspath(folder)]
 
 
 def resolve_add_mode(branch: str, local_branches: list[str] | set[str], remote_branches: list[str] | set[str]) -> AddMode:
@@ -173,11 +175,21 @@ def insert_index(projects: list[tuple[str, str | None]], main_repo: str) -> int:
     return pos
 
 
-def project_rows(projects: list[tuple[str, str | None]], expanded: list[str]) -> list[tuple]:
+def project_rows(
+    projects: list[tuple[str, str | None]],
+    expanded: list[str],
+    branches: dict[str, list[str]] | None = None,
+    expanded_branches: list[str] | tuple[str, ...] = (),
+) -> list[tuple]:
     """Lignes de la liste des projets : chaque dépôt, suivi de ses worktrees. À partir de deux
     worktrees, ils sont regroupés sous une ligne repliable, dépliée si le dépôt est dans
     `expanded`. Un worktree dont le dépôt n'est pas ouvert reste un projet ordinaire.
-    Chaque ligne vaut `("project", indice)` ou `("worktrees", dépôt, nombre, déplié)`."""
+    Viennent ensuite les branches locales du dépôt (`branches`, dans l'ordre donné), à partir de
+    deux, sous une ligne repliable dépliée si le dépôt est dans `expanded_branches`.
+    Chaque ligne vaut `("project", indice)`, `("worktrees", dépôt, nombre, déplié)`,
+    `("branches", dépôt, nombre, déplié)` ou `("branch", dépôt, nom)`. Même calcul dans
+    tui/src/git/worktree.rs (`tests/fixtures/branches/cases.toml`)."""
+    branches = branches or {}
     open_paths = {path for path, _of in projects}
     rows: list[tuple] = []
     for i, (path, of) in enumerate(projects):
@@ -188,9 +200,16 @@ def project_rows(projects: list[tuple[str, str | None]], expanded: list[str]) ->
         if len(kids) >= 2:
             is_open = path in expanded
             rows.append(("worktrees", path, len(kids), is_open))
-            if not is_open:
-                continue
-        rows.extend(("project", j) for j in kids)
+            if is_open:
+                rows.extend(("project", j) for j in kids)
+        else:
+            rows.extend(("project", j) for j in kids)
+        names = branches.get(path) or []
+        if len(names) >= 2:
+            is_open = path in expanded_branches
+            rows.append(("branches", path, len(names), is_open))
+            if is_open:
+                rows.extend(("branch", path, name) for name in names)
     return rows
 
 
@@ -292,7 +311,11 @@ def add_worktree(
     folder: str | os.PathLike[str],
     mode: AddMode | str,
 ) -> str:
-    """Crée un worktree via `git worktree add` ; lève `gitrepo.GitError` avec le message git en cas d'échec."""
+    """Crée un worktree via `git worktree add` ; lève `gitrepo.GitError` avec le message git en cas d'échec.
+    Une « nouvelle » branche qui existe déjà (fenêtre validée avant d'avoir lu la liste des
+    branches) est ouverte telle quelle au lieu d'échouer."""
+    if AddMode(mode) == AddMode.NEW_BRANCH and local_branch_exists(repo_path, branch):
+        mode = AddMode.EXISTING_LOCAL
     proc = gitrepo.run_git(
         add_argv(branch, folder, mode),
         os.fspath(repo_path),
@@ -300,6 +323,11 @@ def add_worktree(
         check=True,
     )
     return proc.stdout.decode("utf-8", "replace")
+
+
+def local_branch_exists(repo_path: str | os.PathLike[str], branch: str) -> bool:
+    proc = gitrepo.run_git(["rev-parse", "--verify", "-q", f"refs/heads/{branch}"], os.fspath(repo_path), check=False)
+    return proc.returncode == 0
 
 
 def remove_worktree(

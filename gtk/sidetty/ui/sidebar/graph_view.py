@@ -5,6 +5,7 @@ import math
 from gi.repository import Gdk, Gio, GObject, Gtk, Pango
 import cairo
 
+from ...git import display_ref
 from ...git.graph import BOTTOM, MID, TOP, build_graph, visible_lanes
 from ...i18n import tr
 from ..logo import LogoArea
@@ -286,7 +287,7 @@ class GraphView(Gtk.Box):
         clear_box(widget.refs)
         refs = commit.refs
         for kind, name in refs[:2]:
-            badge = Gtk.Label(label=safe_text(name), ellipsize=Pango.EllipsizeMode.END, max_width_chars=16)
+            badge = Gtk.Label(label=display_ref(name), ellipsize=Pango.EllipsizeMode.END, max_width_chars=16)
             badge.add_css_class("ref-badge")
             badge.add_css_class(f"ref-{kind}")
             widget.refs.append(badge)

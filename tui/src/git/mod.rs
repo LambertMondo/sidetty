@@ -276,6 +276,54 @@ pub struct Branch {
     pub worktree_path: Option<PathBuf>,
 }
 
+/// Branche locale d'un dépôt, pour la liste des projets : `current` si c'est celle du dossier du
+/// dépôt, `worktree_path` si un autre dossier (un worktree) l'a ouverte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalBranch {
+    pub name: String,
+    pub current: bool,
+    pub worktree_path: Option<PathBuf>,
+    pub date: i64,
+}
+
+/// Format de `git for-each-ref` lu par [`parse_local_branches`].
+pub const LOCAL_BRANCHES_FORMAT: &str = "%(refname)%00%(HEAD)%00%(worktreepath)%00%(committerdate:unix)";
+
+/// Lit la sortie de `git for-each-ref --format=LOCAL_BRANCHES_FORMAT refs/heads`. Le nom vient de
+/// `refname` sans `refs/heads/` : la forme courte de git ajouterait `heads/` quand un tag porte le
+/// même nom. Le dossier du dépôt lui-même (`repo_root`) n'est pas un worktree de la branche
+/// courante. Même lecture dans `gtk/sidetty/git/__init__.py` (`tests/fixtures/branches/cases.toml`).
+pub fn parse_local_branches(output: &str, repo_root: Option<&Path>) -> Vec<LocalBranch> {
+    let root = repo_root.map(|r| r.canonicalize().unwrap_or_else(|_| r.to_path_buf()));
+    let mut result = Vec::new();
+    for line in output.split('\n') {
+        let parts: Vec<&str> = line.split('\0').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let Some(name) = parts[0].strip_prefix("refs/heads/").filter(|n| !n.is_empty()) else { continue };
+        let current = parts[1] == "*";
+        let worktree_path = Some(parts[2]).filter(|p| !p.is_empty()).map(PathBuf::from).filter(|p| {
+            let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+            !current && root.as_ref() != Some(&canon)
+        });
+        let date = parts[3].trim().parse().unwrap_or(0);
+        result.push(LocalBranch { name: name.to_string(), current, worktree_path, date });
+    }
+    result
+}
+
+/// Nom de branche affichable : caractères de contrôle et de sens de lecture (qui feraient passer
+/// un nom pour un autre à l'écran) remplacés par �. Même règle dans `gtk/sidetty/git/__init__.py`.
+pub fn display_ref(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            c => c,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefKind {
     Head,
@@ -585,7 +633,7 @@ impl Repo {
         let Some(remote) = remote else {
             return Err(i18n::tr("Aucun dépôt distant configuré (git remote add origin <url>).").into());
         };
-        self.git_t(&["push", "-u", &remote, &branch], NETWORK_TIMEOUT)
+        self.git_t(&["push", "-u", "--", &remote, &branch], NETWORK_TIMEOUT)
     }
 
     pub fn sync(&self) -> GitResult<String> {
@@ -641,8 +689,17 @@ impl Repo {
         Ok(result)
     }
 
+    /// Branches locales, les plus récentes d'abord (voir [`parse_local_branches`]).
+    pub fn local_branches(&self) -> GitResult<Vec<LocalBranch>> {
+        let fmt = format!("--format={LOCAL_BRANCHES_FORMAT}");
+        let out = self.git(&["for-each-ref", "--sort=-committerdate", &fmt, "refs/heads"])?;
+        Ok(parse_local_branches(&out, Some(&self.root)))
+    }
+
+    // Les noms de branche passent après `--` : une branche créée par `git update-ref` peut
+    // s'appeler `--orphan=x`, que git lirait sinon comme une option.
     pub fn switch(&self, name: &str) -> GitResult<String> {
-        self.git(&["switch", name])
+        self.git(&["switch", "--", name])
     }
 
     pub fn switch_remote(&self, remote_branch: &str) -> GitResult<String> {
@@ -650,7 +707,8 @@ impl Repo {
         let exists = run(&self.root, &["rev-parse", "--verify", "-q", &format!("refs/heads/{local}")], None)
             .map(|o| o.code == 0)
             .unwrap_or(false);
-        if exists { self.git(&["switch", local]) } else { self.git(&["switch", "-c", local, "--track", remote_branch]) }
+        // `-c` et `--track` prennent leur valeur telle quelle ; git refuse un nom invalide.
+        if exists { self.git(&["switch", "--", local]) } else { self.git(&["switch", "-c", local, "--track", remote_branch]) }
     }
 
     pub fn create_branch(&self, name: &str) -> GitResult<String> {
@@ -658,11 +716,11 @@ impl Repo {
     }
 
     pub fn delete_branch(&self, name: &str) -> GitResult<String> {
-        self.git(&["branch", "-d", name])
+        self.git(&["branch", "-d", "--", name])
     }
 
     pub fn merge(&self, name: &str) -> GitResult<String> {
-        self.git_t(&["merge", "--no-edit", name], Duration::from_secs(120))
+        self.git_t(&["merge", "--no-edit", "--", name], Duration::from_secs(120))
     }
 
     pub fn abort_operation(&self, op: &str) -> GitResult<String> {
@@ -851,6 +909,34 @@ pub fn claude_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_fixtures_local_branches_and_display() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/branches/cases.toml");
+        let table: toml::Table = std::fs::read_to_string(path).unwrap().parse().unwrap();
+        let cases = table["parse"].as_array().unwrap();
+        assert!(cases.len() >= 5);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let got = parse_local_branches(case["output"].as_str().unwrap(), Some(Path::new(case["repo"].as_str().unwrap())));
+            let expected: Vec<LocalBranch> = case["expected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| LocalBranch {
+                    name: e["name"].as_str().unwrap().to_string(),
+                    current: e["current"].as_bool().unwrap(),
+                    worktree_path: Some(e["worktree"].as_str().unwrap()).filter(|w| !w.is_empty()).map(PathBuf::from),
+                    date: e["date"].as_integer().unwrap(),
+                })
+                .collect();
+            assert_eq!(got, expected, "cas {name}");
+        }
+        for case in table["display"].as_array().unwrap() {
+            let raw = case["raw"].as_str().unwrap();
+            assert_eq!(display_ref(raw), case["shown"].as_str().unwrap(), "{raw:?}");
+        }
+    }
 
     #[test]
     fn parse_status_headers_and_entries() {

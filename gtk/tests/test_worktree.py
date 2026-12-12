@@ -76,18 +76,18 @@ class WorktreeTest(unittest.TestCase):
 
         self.assertEqual(
             worktree.add_argv("feat/auth", "/srv/acme-api.feat-auth", worktree.AddMode.NEW_BRANCH),
-            ["worktree", "add", "-b", "feat/auth", "/srv/acme-api.feat-auth"],
+            ["worktree", "add", "-b", "feat/auth", "--", "/srv/acme-api.feat-auth"],
         )
         self.assertEqual(
             worktree.add_argv("dev", "/srv/acme-api.dev", worktree.AddMode.EXISTING_LOCAL),
-            ["worktree", "add", "/srv/acme-api.dev", "dev"],
+            ["worktree", "add", "--", "/srv/acme-api.dev", "dev"],
         )
         self.assertEqual(
             worktree.add_argv("origin/feat/login", "/srv/acme-api.feat-login", worktree.AddMode.REMOTE),
-            ["worktree", "add", "--track", "-b", "feat/login", "/srv/acme-api.feat-login", "origin/feat/login"],
+            ["worktree", "add", "--track", "-b", "feat/login", "--", "/srv/acme-api.feat-login", "origin/feat/login"],
         )
         rem = worktree.remove_argv("/srv/acme-api.dev")
-        self.assertEqual(rem, ["worktree", "remove", "/srv/acme-api.dev"])
+        self.assertEqual(rem, ["worktree", "remove", "--", "/srv/acme-api.dev"])
         self.assertNotIn("--force", rem)
         self.assertNotIn("-f", rem)
 

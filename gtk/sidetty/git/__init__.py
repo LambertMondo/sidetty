@@ -168,6 +168,71 @@ class Branch:
 
 
 @dataclass
+class LocalBranch:
+    """Branche locale d'un dépôt, pour la liste des projets : `current` si c'est celle du dossier
+    du dépôt, `worktree_path` si un autre dossier (un worktree) l'a ouverte."""
+
+    name: str
+    current: bool
+    worktree_path: str | None
+    date: int
+
+
+def parse_local_branches(output, repo_root=None):
+    """Lit `git for-each-ref --format=%(refname)%00%(HEAD)%00%(worktreepath)%00%(committerdate:unix)
+    refs/heads` (voir `LOCAL_BRANCHES_FORMAT`). Le nom vient de `refname` sans `refs/heads/` : la
+    forme courte de git ajouterait `heads/` quand un tag porte le même nom. Le dossier du dépôt
+    lui-même (`repo_root`) n'est pas un worktree de la branche courante. Même lecture dans
+    tui/src/git/mod.rs (`tests/fixtures/branches/cases.toml`)."""
+    if isinstance(output, bytes):
+        output = output.decode("utf-8", "surrogateescape")
+    root = os.path.realpath(repo_root) if repo_root else None
+    result = []
+    for line in output.split("\n"):
+        parts = line.split("\0")
+        if len(parts) < 4 or not parts[0].startswith("refs/heads/"):
+            continue
+        name = parts[0][len("refs/heads/") :]
+        if not name:
+            continue
+        current = parts[1] == "*"
+        wt_path = parts[2] or None
+        if wt_path is not None and (current or (root is not None and os.path.realpath(wt_path) == root)):
+            wt_path = None
+        try:
+            date = int(parts[3] or 0)
+        except ValueError:
+            date = 0
+        result.append(LocalBranch(name=name, current=current, worktree_path=wt_path, date=date))
+    return result
+
+
+LOCAL_BRANCHES_FORMAT = "%(refname)%00%(HEAD)%00%(worktreepath)%00%(committerdate:unix)"
+
+# Caractères qui changent le sens de lecture ou contrôlent le terminal : un nom de branche qui en
+# contient pourrait se faire passer pour un autre à l'écran.
+_UNSAFE_DISPLAY = frozenset(
+    [chr(c) for c in range(0x20)]
+    + [chr(c) for c in range(0x7F, 0xA0)]
+    + ["\u061c", "\u200e", "\u200f"]
+    + [chr(c) for c in range(0x202A, 0x202F)]
+    + [chr(c) for c in range(0x2066, 0x206A)]
+)
+
+
+def display_ref(name):
+    """Nom de branche affichable : caractères de contrôle et de sens de lecture remplacés par �.
+    Même règle dans tui/src/git/mod.rs (`tests/fixtures/branches/cases.toml`)."""
+    if isinstance(name, bytes):
+        name = name.decode("utf-8", "replace")
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        name = name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    return "".join("\ufffd" if ch in _UNSAFE_DISPLAY else ch for ch in name)
+
+
+@dataclass
 class Commit:
     sha: str
     parents: list
@@ -438,7 +503,7 @@ class Repo:
         remote = self.default_remote()
         if not remote:
             raise GitError(tr("Aucun dépôt distant configuré (git remote add origin <url>)."))
-        return self.git("push", "-u", remote, st.branch, timeout=NETWORK_TIMEOUT)
+        return self.git("push", "-u", "--", remote, st.branch, timeout=NETWORK_TIMEOUT)
 
     def sync(self):
         st = self.status()
@@ -487,25 +552,37 @@ class Repo:
             )
         return result
 
+    def local_branches(self):
+        """Branches locales, les plus récentes d'abord (voir `parse_local_branches`)."""
+        out = run_git(
+            ["for-each-ref", "--sort=-committerdate", f"--format={LOCAL_BRANCHES_FORMAT}", "refs/heads"],
+            self.root,
+            check=True,
+        )
+        return parse_local_branches(out.stdout, self.root)
+
+    # Les noms de branche passent après `--` : une branche créée par `git update-ref` peut
+    # s'appeler `--orphan=x`, que git lirait sinon comme une option.
     def switch(self, name):
-        self.git("switch", name)
+        self.git("switch", "--", name)
 
     def switch_remote(self, remote_branch):
         local = remote_branch.split("/", 1)[1] if "/" in remote_branch else remote_branch
         exists = run_git(["rev-parse", "--verify", "-q", f"refs/heads/{local}"], self.root, check=False).returncode == 0
         if exists:
-            self.git("switch", local)
+            self.git("switch", "--", local)
         else:
+            # `-c` et `--track` prennent leur valeur telle quelle ; git refuse un nom invalide.
             self.git("switch", "-c", local, "--track", remote_branch)
 
     def create_branch(self, name):
         self.git("switch", "-c", name)
 
     def delete_branch(self, name):
-        self.git("branch", "-d", name)
+        self.git("branch", "-d", "--", name)
 
     def merge(self, name):
-        return self.git("merge", "--no-edit", name, timeout=120)
+        return self.git("merge", "--no-edit", "--", name, timeout=120)
 
     def abort_operation(self, operation):
         self.git(operation, "--abort")

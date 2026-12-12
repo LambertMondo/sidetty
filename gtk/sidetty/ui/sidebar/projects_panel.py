@@ -2,9 +2,10 @@
 
 from gi.repository import Gdk, Gtk, Pango
 
+from ...git import display_ref
 from ...git import worktree as worktree_mod
 from ...i18n import N_, tr, tr_n
-from ...util import safe_text, shorten_home
+from ...util import relative_time, safe_text, shorten_home
 
 ACTIVITY_CLASSES = {
     "running": ("activity-running", N_("Un terminal produit de la sortie")),
@@ -93,7 +94,7 @@ class ProjectRow(Gtk.ListBoxRow):
             extra = ""
             if st.ahead or st.behind:
                 extra = f"  ↓{st.behind} ↑{st.ahead}"
-            self.sub.set_label(f"{safe_text(st.branch)}{extra}")
+            self.sub.set_label(f"{display_ref(st.branch)}{extra}")
         total = st.total if st else 0
         self.count.set_visible(total > 0)
         self.count.set_label(str(total))
@@ -162,6 +163,102 @@ class WorktreeGroupRow(Gtk.ListBoxRow):
             self.dot.add_css_class(shown[0])
 
 
+class BranchGroupRow(Gtk.ListBoxRow):
+    """Ligne « branches (n) » sous un dépôt qui a au moins deux branches locales : un clic les
+    déroule."""
+
+    __gtype_name__ = "SidettyBranchGroupRow"
+
+    def __init__(self, main, panel):
+        super().__init__()
+        self.main = main
+        self.panel = panel
+        self.add_css_class("project-row")
+        self.add_css_class("worktree-group-row")
+        box = Gtk.Box(spacing=6, margin_start=22, margin_end=8, margin_top=2, margin_bottom=2)
+        self.chevron = Gtk.Label(label="▸")
+        self.chevron.add_css_class("card-chevron")
+        self.label = Gtk.Label(xalign=0, hexpand=True)
+        self.label.add_css_class("dim-label")
+        box.append(self.chevron)
+        box.append(self.label)
+        self.set_child(box)
+
+    def refresh(self, count, expanded):
+        self.chevron.set_label("▾" if expanded else "▸")
+        self.label.set_label(tr("branches ({n})", n=count))
+        self.set_tooltip_text(tr("Replier les branches") if expanded else tr("Afficher les branches"))
+
+
+class BranchItemRow(Gtk.ListBoxRow):
+    """Une branche locale sous son dépôt : ✓ celle du dossier du dépôt, ⎇ celle qu'un worktree a
+    ouverte. Un clic l'ouvre (dépôt, worktree, ou nouveau worktree), sans jamais basculer le
+    dossier ; le clic droit propose aussi la bascule."""
+
+    __gtype_name__ = "SidettyBranchItemRow"
+
+    def __init__(self, main, branch, panel):
+        super().__init__()
+        self.main = main
+        self.branch = branch
+        self.panel = panel
+        self.add_css_class("project-row")
+        self.add_css_class("branch-item-row")
+        self.box = Gtk.Box(spacing=6, margin_start=34, margin_end=8, margin_top=1, margin_bottom=1)
+        self.check = Gtk.Image(icon_name="object-select-symbolic")
+        self.name = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        self.extra = Gtk.Label(valign=Gtk.Align.CENTER, ellipsize=Pango.EllipsizeMode.END, max_width_chars=14)
+        for widget in (self.check, self.name, self.extra):
+            self.box.append(widget)
+        self.set_child(self.box)
+
+        right_click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        right_click.connect("pressed", self._on_right_click)
+        self.add_controller(right_click)
+        keys = Gtk.ShortcutController()
+        keys.add_shortcut(
+            Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string("<Shift>F10|Menu"),
+                Gtk.CallbackAction.new(lambda *_: self._open_menu(self.get_width() // 2, self.get_height() // 2) or True),
+            )
+        )
+        self.add_controller(keys)
+        self.refresh(branch)
+
+    def _on_right_click(self, gesture, _n_press, x, y):
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self._open_menu(x, y)
+
+    def _open_menu(self, x, y):
+        self.panel.window.show_branch_menu(self.main, self.branch.name, self, x, y)
+
+    def refresh(self, branch):
+        self.branch = branch
+        shown = display_ref(branch.name)
+        self.check.set_opacity(1 if branch.current else 0)
+        self.name.set_label(shown)
+        for css in ("heading", "dim-label"):
+            self.name.remove_css_class(css)
+            self.extra.remove_css_class(css)
+        self.extra.remove_css_class("count-badge")
+        self.extra.remove_css_class("caption")
+        if branch.current:
+            self.name.add_css_class("heading")
+            self.extra.set_label("")
+            tip = tr("{name} : branche du dossier du dépôt", name=shown)
+        elif branch.worktree_path:
+            wt_name = safe_text(branch.worktree_path.rstrip("/").rsplit("/", 1)[-1] or branch.worktree_path)
+            self.extra.set_label(f"⎇ {wt_name}")
+            self.extra.add_css_class("count-badge")
+            tip = tr("{name} : ouverte dans le worktree {path}", name=shown, path=safe_text(shorten_home(branch.worktree_path)))
+        else:
+            self.extra.set_label(relative_time(branch.date, short=True) if branch.date else "")
+            self.extra.add_css_class("dim-label")
+            self.extra.add_css_class("caption")
+            tip = tr("{name} : un clic l'ouvre dans un nouveau worktree", name=shown)
+        self.set_tooltip_text(tip)
+
+
 class ProjectsPanel(Gtk.Box):
     __gtype_name__ = "SidettyProjectsPanel"
 
@@ -170,6 +267,8 @@ class ProjectsPanel(Gtk.Box):
         self.window = window
         self.rows = {}
         self.groups = {}  # dépôt -> WorktreeGroupRow
+        self.branch_groups = {}  # dépôt -> BranchGroupRow
+        self.branch_rows = {}  # (dépôt, branche) -> BranchItemRow
         self._collapsed = False
 
         header = Gtk.Box(spacing=4)
@@ -211,6 +310,10 @@ class ProjectsPanel(Gtk.Box):
     def _on_row_activated(self, _list, row):
         if isinstance(row, WorktreeGroupRow):
             self.window.toggle_worktree_group(row.main)
+        elif isinstance(row, BranchGroupRow):
+            self.window.toggle_branch_group(row.main)
+        elif isinstance(row, BranchItemRow):
+            self.window.run_branch_action(row.main, row.branch.name)
         else:
             self.window.activate_project(row.project)
 
@@ -218,12 +321,41 @@ class ProjectsPanel(Gtk.Box):
         """Range les lignes : chaque dépôt, sa ligne « worktrees (n) » s'il en a au moins deux,
         puis ses worktrees, masqués quand le groupe est replié."""
         projects = [p for p in self.window.projects if p.path in self.rows]
-        rows = worktree_mod.project_rows([(p.path, p.worktree_of) for p in projects], self.window.expanded_worktrees())
+        branches = self.window.project_branches()
+        rows = worktree_mod.project_rows(
+            [(p.path, p.worktree_of) for p in projects],
+            self.window.expanded_worktrees(),
+            {main: [b.name for b in items] for main, items in branches.items()},
+            self.window.expanded_branches(),
+        )
         order = []
         mains = set()
+        branch_mains = set()
+        branch_keys = set()
         for row in rows:
             if row[0] == "project":
                 order.append(self.rows[projects[row[1]].path])
+                continue
+            if row[0] == "branches":
+                _kind, main, count, expanded = row
+                branch_mains.add(main)
+                group = self.branch_groups.get(main)
+                if group is None:
+                    group = self.branch_groups[main] = BranchGroupRow(main, self)
+                group.refresh(count, expanded)
+                order.append(group)
+                continue
+            if row[0] == "branch":
+                _kind, main, name = row
+                branch = next(b for b in branches[main] if b.name == name)
+                key = (main, name)
+                branch_keys.add(key)
+                item = self.branch_rows.get(key)
+                if item is None:
+                    item = self.branch_rows[key] = BranchItemRow(main, branch, self)
+                else:
+                    item.refresh(branch)
+                order.append(item)
                 continue
             _kind, main, count, expanded = row
             mains.add(main)
@@ -236,6 +368,14 @@ class ProjectsPanel(Gtk.Box):
             group = self.groups.pop(main)
             if group.get_parent() is not None:
                 self.list.remove(group)
+        for main in [m for m in self.branch_groups if m not in branch_mains]:
+            group = self.branch_groups.pop(main)
+            if group.get_parent() is not None:
+                self.list.remove(group)
+        for key in [k for k in self.branch_rows if k not in branch_keys]:
+            item = self.branch_rows.pop(key)
+            if item.get_parent() is not None:
+                self.list.remove(item)
         visible = set(map(id, order))
         hidden = [r for p in projects if id(r := self.rows[p.path]) not in visible]
         for widget in order:

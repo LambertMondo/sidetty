@@ -2,6 +2,7 @@
 //! `git worktree list --porcelain`, dossier par défaut, construction des commandes
 //! et exécution hors de l'interface via `git::run_t`.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -135,11 +136,13 @@ pub fn default_folder(main_repo: &Path, branch: &str) -> PathBuf {
 }
 
 /// Construit les arguments git pour `git worktree add` selon les trois cas de la spécification.
+/// Dossier et branche passent après `--` : une branche nommée `--orphan` (possible avec
+/// `git update-ref`) n'est pas lue comme une option ; git ouvre alors un worktree détaché.
 pub fn add_argv(branch: &str, folder: &Path, mode: AddMode) -> Vec<String> {
     let folder_s = folder.to_string_lossy().into_owned();
     match mode {
-        AddMode::NewBranch => vec!["worktree".into(), "add".into(), "-b".into(), branch.into(), folder_s],
-        AddMode::ExistingLocal => vec!["worktree".into(), "add".into(), folder_s, branch.into()],
+        AddMode::NewBranch => vec!["worktree".into(), "add".into(), "-b".into(), branch.into(), "--".into(), folder_s],
+        AddMode::ExistingLocal => vec!["worktree".into(), "add".into(), "--".into(), folder_s, branch.into()],
         AddMode::Remote => {
             let local = branch.split_once('/').map(|(_, x)| x).unwrap_or(branch);
             vec![
@@ -148,6 +151,7 @@ pub fn add_argv(branch: &str, folder: &Path, mode: AddMode) -> Vec<String> {
                 "--track".into(),
                 "-b".into(),
                 local.into(),
+                "--".into(),
                 folder_s,
                 branch.into(),
             ]
@@ -157,7 +161,7 @@ pub fn add_argv(branch: &str, folder: &Path, mode: AddMode) -> Vec<String> {
 
 /// Construit les arguments git pour `git worktree remove` (sans `--force`).
 pub fn remove_argv(folder: &Path) -> Vec<String> {
-    vec!["worktree".into(), "remove".into(), folder.to_string_lossy().into_owned()]
+    vec!["worktree".into(), "remove".into(), "--".into(), folder.to_string_lossy().into_owned()]
 }
 
 /// Détermine le mode d'ajout (`NewBranch`, `ExistingLocal` ou `Remote`) selon les branches connues.
@@ -199,12 +203,24 @@ pub enum ProjectRow {
     Project(usize),
     /// Ligne « worktrees (n) » sous un dépôt qui en a au moins deux : un clic les déroule.
     Worktrees { main: PathBuf, count: usize, expanded: bool },
+    /// Ligne « branches (n) » sous un dépôt qui a au moins deux branches locales.
+    Branches { main: PathBuf, count: usize, expanded: bool },
+    /// Une branche locale du dépôt `main`, quand ses branches sont dépliées.
+    Branch { main: PathBuf, name: String },
 }
 
 /// Lignes de la liste des projets : chaque dépôt, suivi de ses worktrees. À partir de deux
 /// worktrees, ils sont regroupés sous une ligne repliable, dépliée si le dépôt est dans
-/// `expanded`. Un worktree dont le dépôt n'est pas ouvert reste un projet ordinaire.
-pub fn project_rows(projects: &[(PathBuf, Option<PathBuf>)], expanded: &[PathBuf]) -> Vec<ProjectRow> {
+/// `expanded`. Un worktree dont le dépôt n'est pas ouvert reste un projet ordinaire. Viennent
+/// ensuite les branches locales du dépôt (`branches`, dans l'ordre donné), à partir de deux, sous
+/// une ligne repliable dépliée si le dépôt est dans `expanded_branches`. Même calcul dans
+/// `gtk/sidetty/git/worktree.py` (`tests/fixtures/branches/cases.toml`).
+pub fn project_rows(
+    projects: &[(PathBuf, Option<PathBuf>)],
+    expanded: &[PathBuf],
+    branches: &HashMap<PathBuf, Vec<String>>,
+    expanded_branches: &[PathBuf],
+) -> Vec<ProjectRow> {
     let is_open = |main: &Path| projects.iter().any(|(path, _)| path == main);
     let children = |main: &Path| -> Vec<usize> {
         projects.iter().enumerate().filter(|(_, (_, of))| of.as_deref() == Some(main)).map(|(j, _)| j).collect()
@@ -219,11 +235,20 @@ pub fn project_rows(projects: &[(PathBuf, Option<PathBuf>)], expanded: &[PathBuf
         if kids.len() >= 2 {
             let open = expanded.contains(path);
             rows.push(ProjectRow::Worktrees { main: path.clone(), count: kids.len(), expanded: open });
-            if !open {
-                continue;
+            if open {
+                rows.extend(kids.into_iter().map(ProjectRow::Project));
+            }
+        } else {
+            rows.extend(kids.into_iter().map(ProjectRow::Project));
+        }
+        let names = branches.get(path).map(Vec::as_slice).unwrap_or_default();
+        if names.len() >= 2 {
+            let open = expanded_branches.contains(path);
+            rows.push(ProjectRow::Branches { main: path.clone(), count: names.len(), expanded: open });
+            if open {
+                rows.extend(names.iter().map(|name| ProjectRow::Branch { main: path.clone(), name: name.clone() }));
             }
         }
-        rows.extend(kids.into_iter().map(ProjectRow::Project));
     }
     rows
 }
@@ -339,8 +364,14 @@ pub fn sync_worktrees(
     (add, gone)
 }
 
-/// Crée un worktree via `git worktree add` et renvoie la sortie d'erreur git en cas d'échec.
+/// Crée un worktree via `git worktree add` et renvoie la sortie d'erreur git en cas d'échec. Une
+/// « nouvelle » branche qui existe déjà (fenêtre validée avant d'avoir lu la liste des branches)
+/// est ouverte telle quelle au lieu d'échouer.
 pub fn add_worktree(repo_path: &Path, branch: &str, folder: &Path, mode: AddMode) -> GitResult<String> {
+    let exists = || {
+        git::run(repo_path, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")], None).is_ok_and(|o| o.code == 0)
+    };
+    let mode = if mode == AddMode::NewBranch && exists() { AddMode::ExistingLocal } else { mode };
     let argv = add_argv(branch, folder, mode);
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let out = git::run_t(repo_path, &refs, None, Duration::from_secs(30))?;
@@ -561,19 +592,150 @@ mod tests {
         );
         assert_eq!(
             add_argv("feat/auth", Path::new("/srv/acme-api.feat-auth"), AddMode::NewBranch),
-            vec!["worktree", "add", "-b", "feat/auth", "/srv/acme-api.feat-auth"]
+            vec!["worktree", "add", "-b", "feat/auth", "--", "/srv/acme-api.feat-auth"]
         );
         assert_eq!(
             add_argv("dev", Path::new("/srv/acme-api.dev"), AddMode::ExistingLocal),
-            vec!["worktree", "add", "/srv/acme-api.dev", "dev"]
+            vec!["worktree", "add", "--", "/srv/acme-api.dev", "dev"]
         );
         assert_eq!(
             add_argv("origin/feat/login", Path::new("/srv/acme-api.feat-login"), AddMode::Remote),
-            vec!["worktree", "add", "--track", "-b", "feat/login", "/srv/acme-api.feat-login", "origin/feat/login"]
+            vec!["worktree", "add", "--track", "-b", "feat/login", "--", "/srv/acme-api.feat-login", "origin/feat/login"]
         );
         let rem = remove_argv(Path::new("/srv/acme-api.dev"));
-        assert_eq!(rem, vec!["worktree", "remove", "/srv/acme-api.dev"]);
+        assert_eq!(rem, vec!["worktree", "remove", "--", "/srv/acme-api.dev"]);
         assert!(!rem.iter().any(|a| a == "--force" || a == "-f"));
+    }
+
+    #[test]
+    fn shared_fixtures_branch_rows() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/branches/cases.toml");
+        let table: toml::Table = fs::read_to_string(path).unwrap().parse().unwrap();
+        let paths = |v: &toml::Value| -> Vec<PathBuf> {
+            v.as_array().unwrap().iter().map(|p| PathBuf::from(p.as_str().unwrap())).collect()
+        };
+        let cases = table["rows"].as_array().unwrap();
+        assert!(cases.len() >= 4);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let projects: Vec<(PathBuf, Option<PathBuf>)> = case["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pair| {
+                    let pair = pair.as_array().unwrap();
+                    let of = pair[1].as_str().unwrap();
+                    (PathBuf::from(pair[0].as_str().unwrap()), (!of.is_empty()).then(|| PathBuf::from(of)))
+                })
+                .collect();
+            let branches: HashMap<PathBuf, Vec<String>> = case["branches"]
+                .as_table()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (PathBuf::from(k), v.as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect()))
+                .collect();
+            let got: Vec<String> = project_rows(&projects, &paths(&case["expanded"]), &branches, &paths(&case["expanded_branches"]))
+                .into_iter()
+                .map(|row| match row {
+                    ProjectRow::Project(i) => format!("project|{i}"),
+                    ProjectRow::Worktrees { main, count, expanded } => format!("worktrees|{}|{count}|{expanded}", main.display()),
+                    ProjectRow::Branches { main, count, expanded } => format!("branches|{}|{count}|{expanded}", main.display()),
+                    ProjectRow::Branch { main, name } => format!("branch|{}|{name}", main.display()),
+                })
+                .collect();
+            let expected: Vec<String> = case["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let r = r.as_array().unwrap();
+                    match r[0].as_str().unwrap() {
+                        "project" => format!("project|{}", r[1].as_integer().unwrap()),
+                        "branch" => format!("branch|{}|{}", r[1].as_str().unwrap(), r[2].as_str().unwrap()),
+                        kind => format!("{kind}|{}|{}|{}", r[1].as_str().unwrap(), r[2].as_integer().unwrap(), r[3].as_bool().unwrap()),
+                    }
+                })
+                .collect();
+            assert_eq!(got, expected, "cas {name}");
+        }
+    }
+
+    /// Vrai dépôt : branches dont le nom ressemble à une option ou à du shell (pas d'espace dans un
+    /// nom de branche ; un shell remplacerait `${IFS}` par un espace).
+    #[test]
+    fn hostile_branch_names_are_never_options_nor_shell() {
+        let tmp = TempDir::new("hostile");
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("acme-api");
+        fs::create_dir_all(&root).unwrap();
+        run_git_ok(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join("README.md"), "# demo\n").unwrap();
+        run_git_ok(&root, &["add", "."]);
+        run_git_ok(&root, &["commit", "-q", "-m", "init"]);
+        let names = ["--orphan=evil", "-x", "x`touch${IFS}PWNED`", "a|touch${IFS}PWNED2", "y$(touch${IFS}PWNED3)", "feat/login"];
+        for name in names {
+            run_git_ok(&root, &["update-ref", &format!("refs/heads/{name}"), "HEAD"]);
+        }
+        let repo = git::Repo::discover(&root).unwrap();
+        let current = || {
+            let out = Command::new("git").args(["branch", "--show-current"]).current_dir(&root).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let local_names = || -> Vec<String> {
+            let out = Command::new("git").args(["branch", "--format=%(refname:short)"]).current_dir(&root).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
+        };
+
+        // Liste : tous les noms tels quels, la branche du dossier marquée, celle d'un worktree aussi.
+        run_git_ok(&root, &["worktree", "add", "-q", &base.join("acme-api.feat-login").to_string_lossy(), "feat/login"]);
+        let listed = repo.local_branches().unwrap();
+        assert_eq!(listed.len(), names.len() + 1);
+        assert!(listed.iter().any(|b| b.name == "main" && b.current && b.worktree_path.is_none()));
+        let login = listed.iter().find(|b| b.name == "feat/login").unwrap();
+        assert_eq!(login.worktree_path.as_ref().map(|p| p.canonicalize().unwrap()), Some(base.join("acme-api.feat-login")));
+        run_git_ok(&root, &["worktree", "remove", &base.join("acme-api.feat-login").to_string_lossy()]);
+
+        // Bascule : le nom est une branche, jamais une option ; aucune commande shell n'est lancée.
+        repo.switch("--orphan=evil").unwrap();
+        assert_eq!(current(), "--orphan=evil");
+        assert!(root.join("README.md").exists(), "pas de branche orpheline vidée");
+        assert!(!local_names().iter().any(|n| n == "evil"));
+        repo.switch("-x").unwrap();
+        assert_eq!(current(), "-x");
+        repo.switch("y$(touch${IFS}PWNED3)").unwrap();
+        assert_eq!(current(), "y$(touch${IFS}PWNED3)");
+        repo.switch("main").unwrap();
+        repo.delete_branch("-x").unwrap();
+        assert!(!local_names().iter().any(|n| n == "-x"));
+        repo.merge("a|touch${IFS}PWNED2").unwrap();
+
+        // Worktree d'une branche en tiret : détaché sur son commit, sans branche « evil ».
+        let folder = base.join("acme-api.--orphan=evil");
+        add_worktree(&root, "--orphan=evil", &folder, AddMode::ExistingLocal).unwrap();
+        assert!(folder.join("README.md").exists());
+        assert!(!local_names().iter().any(|n| n == "evil"));
+        remove_worktree(&root, &folder).unwrap();
+        assert!(!folder.exists());
+
+        // « Nouvelle » branche qui existe déjà (fenêtre validée avant la liste) : ouverte telle quelle.
+        let folder = base.join("acme-api.feat-login");
+        add_worktree(&root, "feat/login", &folder, AddMode::NewBranch).unwrap();
+        let out = Command::new("git").args(["branch", "--show-current"]).current_dir(&folder).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "feat/login");
+
+        let pwned: Vec<_> = walk_names(&base).into_iter().filter(|n| n.starts_with("PWNED")).collect();
+        assert!(pwned.is_empty(), "commande shell lancée : {pwned:?}");
+    }
+
+    fn walk_names(dir: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                names.extend(walk_names(&entry.path()));
+            }
+        }
+        names
     }
 
     #[test]
@@ -678,7 +840,7 @@ mod tests {
         let group = |expanded| ProjectRow::Worktrees { main: p("acme-api"), count: 2, expanded };
         // Replié : la ligne de groupe remplace les deux worktrees ; un seul worktree reste affiché.
         assert_eq!(
-            project_rows(&projects, &[]),
+            project_rows(&projects, &[], &HashMap::new(), &[]),
             vec![
                 ProjectRow::Project(0),
                 group(false),
@@ -689,7 +851,7 @@ mod tests {
         );
         // Déplié : les worktrees suivent la ligne de groupe.
         assert_eq!(
-            project_rows(&projects, &[p("acme-api")]),
+            project_rows(&projects, &[p("acme-api")], &HashMap::new(), &[]),
             vec![
                 ProjectRow::Project(0),
                 group(true),

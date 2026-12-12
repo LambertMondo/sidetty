@@ -1,5 +1,6 @@
 //! Dessin de l'interface : barre latérale (projets, git, graphe), onglets, terminaux, fenêtres.
 
+pub mod branch_menu;
 pub mod diff_view;
 pub mod logo;
 pub mod project_menu;
@@ -19,14 +20,14 @@ use crate::agents::{self, AgentState, EntryKind, LogEntry};
 use crate::app::{
     filter_branches, filter_entries, host_cursor_style, Action, Activity, App, Card, ContextEntry, Focus, GitTab, HelixButton,
     HelixDownload, HitMap, Modal,
-    PaletteKind, PaneModeKind, RailHit, Section, Tab, TextInput, TreeRowKind, UpdateButton, WorktreeField,
+    PaletteKind, PaneModeKind, RailHit, Section, SwitchChoice, Tab, TextInput, TreeRowKind, UpdateButton, WorktreeField,
 };
 use crate::config::PathLinks;
 use crate::config::setup::{self, EditorChoiceKind, SetupAction, SetupState, Step};
 use crate::files::{self, PreviewData};
 use crate::files::editor;
 use crate::files::search;
-use crate::git::{Group, RefKind};
+use crate::git::{self, Group, RefKind};
 use crate::git::graph;
 use crate::git::worktree::{self, ProjectRow};
 use crate::i18n;
@@ -1800,6 +1801,38 @@ impl App {
                     self.hit.worktree_groups.push((main.clone(), rect));
                     continue;
                 }
+                ProjectRow::Branches { main, count, expanded } => {
+                    let chevron = if *expanded { "▾ " } else { "▸ " };
+                    let label = i18n::trf("branches ({n})", &[("n", &count.to_string())]);
+                    let left = vec![Span::raw("  "), Span::styled(chevron, Style::new().fg(ACCENT)), Span::styled(label, dim())];
+                    lines.push(list_line(left, Vec::new(), width, selected));
+                    self.hit.branch_groups.push((main.clone(), rect));
+                    continue;
+                }
+                ProjectRow::Branch { main, name } => {
+                    // ✓ branche du dossier du dépôt, ⎇ ouverte dans un worktree, sinon sa date.
+                    let branch = self
+                        .projects
+                        .iter()
+                        .find(|p| p.path == *main)
+                        .and_then(|p| p.branches.as_ref())
+                        .and_then(|bs| bs.iter().find(|b| b.name == *name));
+                    let current = branch.is_some_and(|b| b.current);
+                    let right = match branch {
+                        Some(b) if !b.current && b.worktree_path.is_some() => {
+                            let folder = b.worktree_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+                            vec![Span::styled(fit(&format!("⎇ {}", git::display_ref(&folder.unwrap_or_default())), 18), dim())]
+                        }
+                        Some(b) if !b.current && b.date > 0 => vec![Span::styled(util::relative_short(b.date), dim())],
+                        _ => Vec::new(),
+                    };
+                    let mark = if current { Span::styled("✓ ", Style::new().fg(ACCENT)) } else { Span::raw("  ") };
+                    let style = if current { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
+                    let left = vec![Span::raw("    "), mark, Span::styled(git::display_ref(name), style)];
+                    lines.push(list_line(left, right, width, selected));
+                    self.hit.branches.push((main.clone(), name.clone(), rect));
+                    continue;
+                }
             };
             let p = &self.projects[i];
             let is_active = Some(i) == self.active;
@@ -1821,7 +1854,7 @@ impl App {
                 (false, _, _) => right.push(Span::styled("…", dim())),
                 (true, None, _) => right.push(Span::styled(i18n::tr("sans git"), dim())),
                 (_, _, Some(st)) => {
-                    let branch = st.branch.clone().unwrap_or_else(|| i18n::tr("détachée").into());
+                    let branch = st.branch.as_deref().map(git::display_ref).unwrap_or_else(|| i18n::tr("détachée").into());
                     right.push(Span::styled(fit(&branch, 14), dim()));
                     let total = st.total();
                     if total > 0 {
@@ -1855,7 +1888,7 @@ impl App {
             let right_w: usize = right.iter().map(|s| s.content.width()).sum();
             let left = match self.active.and_then(|i| self.projects[i].status.as_ref()) {
                 Some(st) => {
-                    let branch = st.branch.clone().unwrap_or_else(|| i18n::tr("détachée").into());
+                    let branch = st.branch.as_deref().map(git::display_ref).unwrap_or_else(|| i18n::tr("détachée").into());
                     let total = st.total();
                     let count_str = if total > 0 { format!(" {total}") } else { String::new() };
                     // Garde toujours « ▸ Git ·  » et le compteur visibles en tronquant la branche si besoin.
@@ -1890,7 +1923,7 @@ impl App {
         // Titre du cadre (« ▾ Git · ⎇ branche… »), inchangé quel que soit l'onglet.
         let status_opt = self.projects[index].status.clone();
         if let Some(st) = &status_opt {
-            let branch = st.branch.clone().unwrap_or_else(|| {
+            let branch = st.branch.as_deref().map(git::display_ref).unwrap_or_else(|| {
                 let sha: String = st.oid.as_deref().unwrap_or("").chars().take(7).collect();
                 i18n::trf("détachée {sha}", &[("sha", &sha)])
             });
@@ -2271,7 +2304,7 @@ impl App {
                     RefKind::Remote => Style::new().fg(Color::Magenta),
                     RefKind::Tag => Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
                 };
-                spans.push(Span::styled(format!("{} ", fit(name, 16)), style));
+                spans.push(Span::styled(format!("{} ", fit(&git::display_ref(name), 16)), style));
             }
             spans.push(Span::raw(row.commit.subject.clone()));
             let right = vec![Span::styled(format!(" {}", util::relative_short(row.commit.date)), dim())];
@@ -2406,7 +2439,7 @@ impl App {
                 f.render_widget(b, rect);
                 let [info, text_area, help] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(2)]).areas(inner);
                 let st = self.project().and_then(|p| p.status.as_ref());
-                let branch = st.and_then(|s| s.branch.clone()).unwrap_or_else(|| "HEAD".into());
+                let branch = st.and_then(|s| s.branch.as_deref()).map(git::display_ref).unwrap_or_else(|| "HEAD".into());
                 let info_text = match st {
                     Some(s) if !s.staged.is_empty() => {
                         i18n::tr_n(
@@ -2486,10 +2519,10 @@ impl App {
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| wt_path.display().to_string());
-                            right.push(Span::styled(format!("⎇ {}", fit(&fname, 20)), dim()));
+                            right.push(Span::styled(format!("⎇ {}", fit(&git::display_ref(&fname), 20)), dim()));
                         }
                         lines.push(list_line(
-                            vec![Span::raw("  "), Span::styled(br.name.clone(), name_style)],
+                            vec![Span::raw("  "), Span::styled(git::display_ref(&br.name), name_style)],
                             right,
                             width,
                             branch_active && i == selected,
@@ -2518,7 +2551,7 @@ impl App {
                 } else {
                     for (i, wt) in list.iter().enumerate().skip(offset).take(height) {
                         let label = if let Some(b) = &wt.branch {
-                            b.clone()
+                            git::display_ref(b)
                         } else if wt.detached {
                             let sha: String = wt.head.as_deref().unwrap_or("").chars().take(7).collect();
                             i18n::trf("HEAD détachée · {sha}", &[("sha", &sha)])
@@ -2615,7 +2648,7 @@ impl App {
                     }
                     right.push(Span::styled(util::relative_short(branch.date), dim()));
                     lines.push(list_line(
-                        vec![mark, Span::styled(branch.name.clone(), name_style), Span::raw("  "), Span::styled(branch.subject.clone(), dim())],
+                        vec![mark, Span::styled(git::display_ref(&branch.name), name_style), Span::raw("  "), Span::styled(branch.subject.clone(), dim())],
                         right,
                         width,
                         i == selected,
@@ -2673,6 +2706,41 @@ impl App {
                 if inner.height > 7 {
                     let hint = i18n::tr("Modifiable ensuite dans config.toml : nested_launch");
                     f.buffer_mut().set_stringn(inner.x + 1, inner.y + 7, hint, (inner.width - 2) as usize, dim());
+                }
+            }
+            Modal::SwitchGuard { title, body, selected, .. } => {
+                let rect = centered(area, 76, 12);
+                self.hit.modal_rect = Some(rect);
+                f.render_widget(Clear, rect);
+                let b = block(title, true).title_bottom(
+                    Line::from(Span::styled(format!(" {} ", i18n::tr("←/→ choisir · Entrée valider · Échap annuler")), dim())).right_aligned(),
+                );
+                let inner = b.inner(rect);
+                f.render_widget(b, rect);
+                if inner.width < 20 || inner.height < 4 {
+                    return;
+                }
+                let text_area = Rect::new(inner.x + 1, inner.y, inner.width - 2, inner.height.saturating_sub(2));
+                f.render_widget(Paragraph::new(body.clone()).wrap(Wrap { trim: false }), text_area);
+                let (y, mut x) = (inner.bottom() - 1, inner.x + 1);
+                for (choice, key, label) in [
+                    (SwitchChoice::Worktree, "w", i18n::tr("Ouvrir dans un worktree")),
+                    (SwitchChoice::Switch, i18n::tr("b"), i18n::tr("Basculer quand même")),
+                    (SwitchChoice::Cancel, i18n::tr("Échap"), i18n::tr("Annuler")),
+                ] {
+                    let label = format!(" {key} · {label} ");
+                    let w = label.width() as u16;
+                    if x + w > inner.right() {
+                        break;
+                    }
+                    let style = match (choice == *selected, choice) {
+                        (true, SwitchChoice::Switch) => Style::new().fg(Color::Black).bg(Color::Red).add_modifier(Modifier::BOLD),
+                        (true, _) => Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD),
+                        (false, _) => Style::new().fg(Color::Black).bg(Color::Gray),
+                    };
+                    f.buffer_mut().set_string(x, y, &label, style);
+                    self.hit.switch_buttons.push((choice, Rect::new(x, y, w, 1)));
+                    x += w + 2;
                 }
             }
             Modal::Confirm { title, body, .. } => {

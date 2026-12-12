@@ -11,7 +11,7 @@ from .files import editor as editor_mod
 from . import files as files_mod
 from .text import links as links_mod
 from .launch import nested
-from .ui.dialogs import project_menu
+from .ui.dialogs import branch_menu, project_menu
 from .launch import update as update_mod
 from .git import worktree as worktree_mod
 from .ui.sidebar.agents_panel import AgentsPanel
@@ -19,8 +19,8 @@ from .terminal.command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, b
 from .config import CONFIG_DIR, safe_float, safe_int
 from .config.edit import set_config_values
 from .ui.sidebar.git_panel import GitPanel
-from .git import GitError, Repo
-from .i18n import tr
+from .git import GitError, Repo, display_ref
+from .i18n import tr, tr_n
 from .ui.dialogs.helix_dialog import HelixDownload
 from .ui.tabs.md_view import PreviewPanel
 from .ui.tabs.project_view import ProjectView
@@ -60,6 +60,8 @@ class Project:
         self.name = os.path.basename(path.rstrip(os.sep)) or path
         self.repo = Repo(path)
         self.worktree_of = None
+        # Branches locales (`LocalBranch`) d'un dépôt ouvert à sa racine, ou None.
+        self.branches = None
         self.status = None
         self.activity = None  # None | running | done | bell
         self.last_output = 0.0
@@ -220,9 +222,14 @@ class GitController:
                 # Dossier supprimé, dépôt cassé… : on réévalue la découverte dans le thread.
                 repo.discover()
                 raise
-            # Dépôt principal ouvert à sa racine : ses worktrees, même créés hors de sidetty.
+            # Dépôt principal ouvert à sa racine : ses worktrees, même créés hors de sidetty, et
+            # ses branches locales.
             if repo.worktree_of is None and os.path.realpath(project.path) == os.path.realpath(repo.root):
                 found["worktrees"] = worktree_mod.linked_worktrees(repo.root, repo.git_dir)
+                try:
+                    found["branches"] = repo.local_branches()
+                except GitError:
+                    found["branches"] = None
             return status
 
         started = time.monotonic()
@@ -239,7 +246,9 @@ class GitController:
             if project._git_status_sig != new_sig:
                 project.project_files = None
                 project._git_status_sig = new_sig
-            if project.worktree_of != prev_wt:
+            branches = found.get("branches") if status is not None else None
+            if project.worktree_of != prev_wt or branches != project.branches:
+                project.branches = branches
                 self.window.projects_panel.refresh_all()
             self.window.on_status(project)
             if found.get("worktrees") is not None:
@@ -618,6 +627,138 @@ class SidettyWindow(Adw.ApplicationWindow):
             if row is not None and row.get_visible():
                 self.projects_panel.list.select_row(row)
         self.save_state()
+
+    def expanded_branches(self):
+        """Dépôts dont la ligne « branches (n) » est dépliée dans la liste des projets."""
+        raw = self.state.get("expanded_branches")
+        return [p for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
+
+    def toggle_branch_group(self, main):
+        expanded = self.expanded_branches()
+        if main in expanded:
+            expanded.remove(main)
+        else:
+            expanded.append(main)
+        self.state.set("expanded_branches", expanded)
+        self.projects_panel.refresh_all()
+        group = self.projects_panel.branch_groups.get(main)
+        if group is not None:
+            self.projects_panel.list.select_row(group)
+        self.save_state()
+
+    def project_branches(self):
+        """Branches à afficher sous chaque dépôt : `{chemin du dépôt: [LocalBranch, …]}`."""
+        return {p.path: p.branches for p in self.projects if p.branches is not None and p.worktree_of is None}
+
+    def _branch_target(self, main, name):
+        """Le projet du dépôt `main` et sa branche locale `name`, s'ils existent encore."""
+        project = next((p for p in self.projects if p.path == main), None)
+        if project is None or not project.branches:
+            return None, None
+        return project, next((b for b in project.branches if b.name == name), None)
+
+    def run_branch_action(self, main, name, action=None):
+        """Action d'une ligne de branche ; sans `action`, celle d'un clic (la première du menu) :
+        ouvrir le dépôt, ouvrir le worktree de la branche, ou en créer un. Jamais une bascule."""
+        project, branch = self._branch_target(main, name)
+        if branch is None:
+            return
+        ids = branch_menu.entry_ids(branch.current, branch.worktree_path is not None)
+        action = action or ids[0]
+        if action not in ids:
+            return
+        if action == "open-project":
+            self.activate_project(project)
+        elif action == "open-worktree":
+            self.open_or_activate_worktree(branch.worktree_path)
+        elif action == "new-worktree":
+            self.activate_project(project)
+            self.show_new_worktree(initial_branch=branch.name)
+        elif action == "switch":
+            self.switch_project_branch(project, branch.name)
+
+    def show_branch_menu(self, main, name, widget, x, y):
+        """Menu d'une ligne de branche (clic droit, Maj+F10 ou touche Menu)."""
+        _project, branch = self._branch_target(main, name)
+        if branch is None:
+            return
+        menu = Gio.Menu()
+        group = Gio.SimpleActionGroup()
+        for entry in branch_menu.entry_ids(branch.current, branch.worktree_path is not None):
+            action = Gio.SimpleAction.new(entry, None)
+            action.connect("activate", lambda _a, _p, e=entry: self.run_branch_action(main, name, e))
+            group.add_action(action)
+            label = branch_menu.LABELS[entry]  # marqué par N_
+            menu.append(tr(label), f"branch.{entry}")
+        widget.insert_action_group("branch", group)
+        if self._project_popover is not None:
+            self._project_popover.unparent()
+        popover = Gtk.PopoverMenu.new_from_model(menu)
+        popover.set_has_arrow(False)
+        popover.set_parent(widget)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(rect)
+
+        def on_closed(pop):
+            def drop():
+                if self._project_popover is pop:
+                    pop.unparent()
+                    self._project_popover = None
+                return False
+
+            GLib.idle_add(drop)
+
+        popover.connect("closed", on_closed)
+        self._project_popover = popover
+        popover.popup()
+
+    def switch_project_branch(self, project, name, remote=False):
+        """Bascule le dossier de `project` sur la branche `name` (distante si `remote`). Si un
+        programme tourne dans un de ses terminaux ou qu'un agent y travaille, demande d'abord : ses
+        fichiers changeraient sous lui et ses prochains commits iraient sur l'autre branche ; un
+        worktree ouvre la branche dans un autre dossier sans rien déranger."""
+        view = self.views.get(project.path)
+        running = sorted(set(view.running_processes())) if view else []
+        agents = getattr(project, "active_agents", 0)
+        repo = project.repo
+
+        def switch():
+            func = (lambda: repo.switch_remote(name)) if remote else (lambda: repo.switch(name))
+            self.git_panel.run_git(tr("Basculer sur {name}", name=name), func, project=project)
+
+        if not running and not agents:
+            switch()
+            return
+        what = [safe_text(n) for n in running]
+        if agents:
+            what.append(tr_n("{n} agent en cours", "{n} agents en cours", agents))
+        dialog = Adw.AlertDialog(
+            heading=tr("Basculer {folder} sur {branch} ?", folder=safe_text(project.name), branch=display_ref(name)),
+            body=tr(
+                "Ce dossier est en cours d'utilisation : {what}. Changer de branche remplace ses fichiers "
+                "pendant que ces programmes travaillent, et leurs prochains commits iraient sur cette "
+                "branche. Un worktree ouvre la branche dans un autre dossier sans rien déranger.",
+                what=", ".join(what),
+            ),
+        )
+        dialog.add_response("cancel", tr("Annuler"))
+        dialog.add_response("worktree", tr("Ouvrir dans un worktree"))
+        dialog.add_response("switch", tr("Basculer quand même"))
+        dialog.set_response_appearance("worktree", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_response_appearance("switch", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("worktree")
+        dialog.set_close_response("cancel")
+
+        def on_response(_dialog, response):
+            if response == "switch":
+                switch()
+            elif response == "worktree" and project in self.projects:
+                self.activate_project(project)
+                self.show_new_worktree(initial_branch=name)
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
 
     def _hidden_worktrees(self):
         """Worktrees retirés de la liste par l'utilisateur : plus ajoutés automatiquement."""
@@ -1313,7 +1454,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         safe_name = safe_text(project.name)
         subtitle = safe_text(shorten_home(project.path))
         if st is not None and st.branch:
-            subtitle += f"  ·  {safe_text(st.branch)}"
+            subtitle += f"  ·  {display_ref(st.branch)}"
         self.title_widget.set_title(safe_name)
         self.title_widget.set_subtitle(subtitle)
         self.set_title(f"{safe_name} — Sidetty")
@@ -2104,7 +2245,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 row = Gtk.ListBoxRow()
                 row.branch_name = br.name
                 row_box = Gtk.Box(spacing=8, margin_start=6, margin_end=6, margin_top=3, margin_bottom=3)
-                lbl = Gtk.Label(label=safe_text(br.name), xalign=0, hexpand=True)
+                lbl = Gtk.Label(label=display_ref(br.name), xalign=0, hexpand=True)
                 row_box.append(lbl)
                 if br.worktree_path:
                     wt_name = os.path.basename(br.worktree_path.rstrip(os.sep)) or br.worktree_path

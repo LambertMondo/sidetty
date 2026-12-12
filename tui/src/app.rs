@@ -32,13 +32,14 @@ use crate::files::{self, DirEntryItem, DirListing, FileStamp, MdFile, MdRow, Pre
 use crate::files::editor;
 use crate::files::fuzzy;
 use crate::files::search::{self, Engine as SearchEngine, Match as SearchMatch, SearchResult};
-use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
+use crate::git::{self, Branch, Change, Commit, Group, LocalBranch, Repo, Status};
 use crate::git::graph::{self, GraphRow};
 use crate::git::worktree::{self, AddMode, ProjectRow, Worktree};
 use crate::i18n;
 use crate::launch::nested;
 use crate::launch::update::{self, Release};
 use crate::terminal::keys;
+use crate::ui::branch_menu;
 use crate::terminal::layout::{Dir, Node, Sep};
 use crate::terminal::pane::{Pane, PaneId, Size};
 use crate::text::links::{self, Link, LinkKind};
@@ -241,12 +242,14 @@ pub enum AgentsMsg {
 }
 
 pub enum GitMsg {
-    /// `worktrees` : worktrees liés trouvés, pour un dépôt principal ouvert à sa racine.
+    /// `worktrees` et `branches` : worktrees liés et branches locales, pour un dépôt principal
+    /// ouvert à sa racine.
     Status {
         project: PathBuf,
         repo: Option<Repo>,
         status: Option<Result<Status, String>>,
         worktrees: Option<Vec<PathBuf>>,
+        branches: Option<Vec<LocalBranch>>,
         cost: Duration,
     },
     Log { project: PathBuf, key: GraphKey, rows: Vec<GraphRow>, lanes: usize, count: usize },
@@ -316,6 +319,8 @@ pub struct Project {
     pub name: String,
     pub repo: Option<Repo>,
     pub worktree_of: Option<PathBuf>,
+    /// Branches locales d'un dépôt ouvert à sa racine (lignes sous le dépôt), ou None.
+    pub branches: Option<Vec<LocalBranch>>,
     pub discovered: bool,
     pub status: Option<Status>,
     pub tabs: Vec<Tab>,
@@ -379,6 +384,7 @@ impl Project {
         Project {
             repo: None,
             worktree_of: None,
+            branches: None,
             discovered: false,
             path,
             name,
@@ -633,6 +639,14 @@ pub enum Pending {
     RemoveWorktree { path: PathBuf, main_repo: PathBuf, check_running: bool },
 }
 
+/// Choix de la fenêtre « basculer ce dossier ? », quand un programme ou un agent y travaille.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SwitchChoice {
+    Worktree,
+    Switch,
+    Cancel,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ContextAction {
     Copy,
@@ -653,6 +667,11 @@ pub enum ContextAction {
     ProjectNewWorktree,
     ProjectRemoveWorktree,
     ProjectRemove,
+    // Menu d'une branche de la liste des projets (la branche visée est dans `branch_menu_target`).
+    BranchOpenProject,
+    BranchOpenWorktree,
+    BranchNewWorktree,
+    BranchSwitch,
     // Menu de la fenêtre borderless (clic droit sur un espace vide, quand le bureau n'a pas le sien).
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     WindowMinimize,
@@ -707,6 +726,8 @@ pub enum Modal {
     },
     OpenWorktree { list: Vec<Worktree>, selected: usize, loading: bool, main_repo: PathBuf },
     Confirm { title: String, body: String, action: Pending },
+    /// Basculer le dossier du projet actif sur `branch` alors qu'un programme ou un agent y travaille.
+    SwitchGuard { branch: String, remote: bool, title: String, body: String, selected: SwitchChoice },
     Error { title: String, body: String, scroll: u16 },
     Help { scroll: u16 },
     Instructions { targets: Vec<InstructionTarget>, selected: usize },
@@ -980,6 +1001,11 @@ pub struct HitMap {
     pub projects: Vec<(usize, Rect)>,
     /// Lignes « worktrees (n) » de la liste des projets (dépôt principal).
     pub worktree_groups: Vec<(PathBuf, Rect)>,
+    /// Lignes « branches (n) » (dépôt principal) et lignes de branche (dépôt, branche).
+    pub branch_groups: Vec<(PathBuf, Rect)>,
+    pub branches: Vec<(PathBuf, String, Rect)>,
+    /// Boutons de la fenêtre « basculer ce dossier ? ».
+    pub switch_buttons: Vec<(SwitchChoice, Rect)>,
     pub add_project: Option<Rect>,
     pub collapse_sidebar: Option<Rect>,
     pub rail_items: Vec<(RailHit, Rect)>,
@@ -1066,6 +1092,8 @@ pub struct App {
     pub ai_busy: bool,
     pub ai_available: bool,
     pub hit: HitMap,
+    /// Branche (dépôt, nom) visée par le menu ouvert sur une ligne de branche.
+    branch_menu_target: Option<(PathBuf, String)>,
     pub focused_window: bool,
     pub theme: Option<Theme>,
     pub graph_height: Option<u16>,
@@ -1166,6 +1194,7 @@ impl App {
             ai_busy: false,
             ai_available,
             hit: HitMap::default(),
+            branch_menu_target: None,
             focused_window: true,
             theme: state.theme.as_deref().and_then(themes::find),
             graph_height: state.graph_height,
@@ -1467,11 +1496,148 @@ impl App {
         }
     }
 
-    /// Lignes de la liste des projets (worktrees regroupés sous leur dépôt).
+    /// Lignes de la liste des projets (worktrees et branches regroupés sous leur dépôt).
     pub fn project_rows(&self) -> Vec<ProjectRow> {
         let pairs: Vec<(PathBuf, Option<PathBuf>)> =
             self.projects.iter().map(|p| (p.path.clone(), p.worktree_of.clone())).collect();
-        worktree::project_rows(&pairs, &self.state.expanded_worktrees)
+        let branches: HashMap<PathBuf, Vec<String>> = self
+            .projects
+            .iter()
+            .filter(|p| p.worktree_of.is_none())
+            .filter_map(|p| p.branches.as_ref().map(|bs| (p.path.clone(), bs.iter().map(|b| b.name.clone()).collect())))
+            .collect();
+        worktree::project_rows(&pairs, &self.state.expanded_worktrees, &branches, &self.state.expanded_branches)
+    }
+
+    /// Branche locale `name` du dépôt ouvert `main`, si elle existe encore.
+    fn local_branch(&self, main: &Path, name: &str) -> Option<(usize, LocalBranch)> {
+        let index = self.project_index(main)?;
+        let branch = self.projects[index].branches.as_ref()?.iter().find(|b| b.name == name)?.clone();
+        Some((index, branch))
+    }
+
+    /// Déplie ou replie les branches de `main` dans la liste des projets.
+    fn toggle_branch_group(&mut self, main: &Path) {
+        let selected = self.selected_project_row();
+        if let Some(pos) = self.state.expanded_branches.iter().position(|p| p == main) {
+            self.state.expanded_branches.remove(pos);
+        } else {
+            self.state.expanded_branches.push(main.to_path_buf());
+        }
+        // La ligne de groupe garde la sélection ; une branche masquée la lui cède.
+        let selected = match selected {
+            Some(ProjectRow::Branch { main: m, .. }) if m == main => {
+                Some(ProjectRow::Branches { main: main.to_path_buf(), count: 0, expanded: false })
+            }
+            other => other,
+        };
+        self.restore_project_row(selected);
+        self.save_state();
+        self.dirty = true;
+    }
+
+    /// Action d'une ligne de branche ; sans `action`, celle d'un clic (la première du menu) :
+    /// ouvrir le dépôt, ouvrir le worktree de la branche, ou en créer un. Jamais une bascule.
+    fn run_branch_action(&mut self, main: &Path, name: &str, action: Option<&str>) {
+        let Some((index, branch)) = self.local_branch(main, name) else { return };
+        let ids = branch_menu::entry_ids(branch.current, branch.worktree_path.is_some());
+        let action = action.unwrap_or(ids[0]);
+        if !ids.contains(&action) {
+            return;
+        }
+        if self.active != Some(index) {
+            self.activate(index);
+        }
+        match action {
+            "open-project" => self.focus = Focus::Main,
+            "open-worktree" => {
+                if let Some(path) = branch.worktree_path {
+                    self.open_or_activate_worktree(&path);
+                }
+            }
+            "new-worktree" => self.open_new_worktree(Some(&branch.name), None),
+            "switch" => self.request_switch(branch.name, false),
+            _ => {}
+        }
+    }
+
+    /// Menu d'une ligne de branche (clic droit, `Espace` ou `F10`) : active son dépôt, comme le menu
+    /// d'un projet, puis propose les actions de la branche.
+    pub fn open_branch_menu(&mut self, main: PathBuf, name: String, x: u16, y: u16) {
+        let Some((index, branch)) = self.local_branch(&main, &name) else { return };
+        if self.active != Some(index) {
+            self.activate(index);
+        }
+        self.section = Section::Projects;
+        let items: Vec<ContextEntry> = branch_menu::entry_ids(branch.current, branch.worktree_path.is_some())
+            .into_iter()
+            .map(|id| {
+                let action = match id {
+                    "open-project" => ContextAction::BranchOpenProject,
+                    "open-worktree" => ContextAction::BranchOpenWorktree,
+                    "new-worktree" => ContextAction::BranchNewWorktree,
+                    _ => ContextAction::BranchSwitch,
+                };
+                ContextEntry::Item { label: branch_menu::label(id), shortcut: "", action, enabled: true }
+            })
+            .collect();
+        self.branch_menu_target = Some((main, name));
+        self.clear_hover_link();
+        self.set_modal(Modal::ContextMenu { pane: None, x, y, link: None, items, selected: 0 });
+        self.dirty = true;
+    }
+
+    /// Bascule le dossier du projet actif sur `name` (distante si `remote`). Si un programme tourne
+    /// dans un de ses terminaux ou qu'un agent y travaille, demande d'abord : ses fichiers
+    /// changeraient sous lui et ses prochains commits iraient sur l'autre branche ; un worktree
+    /// ouvre la branche dans un autre dossier sans rien déranger.
+    fn request_switch(&mut self, name: String, remote: bool) {
+        let Some(project) = self.project() else { return };
+        let path = project.path.clone();
+        let folder = project.name.clone();
+        let agents = project.active_agents_count();
+        let mut running: Vec<String> = self
+            .pane_project
+            .iter()
+            .filter(|(_, pp)| **pp == path)
+            .filter_map(|(id, _)| self.panes.get(id).and_then(|pane| pane.foreground_process()))
+            .map(|name| git::display_ref(&name))
+            .collect();
+        running.sort();
+        running.dedup();
+        if running.is_empty() && agents == 0 {
+            return self.switch_now(name, remote);
+        }
+        if agents > 0 {
+            running.push(i18n::tr_n("{n} agent en cours", "{n} agents en cours", agents as u64, &[]));
+        }
+        let title = i18n::trf("Basculer {folder} sur {branch} ?", &[("folder", &git::display_ref(&folder)), ("branch", &git::display_ref(&name))]);
+        let body = i18n::trf(
+            "Ce dossier est en cours d'utilisation : {what}. Changer de branche remplace ses fichiers pendant que ces programmes travaillent, et leurs prochains commits iraient sur cette branche. Un worktree ouvre la branche dans un autre dossier sans rien déranger.",
+            &[("what", &running.join(", "))],
+        );
+        self.set_modal(Modal::SwitchGuard { branch: name, remote, title, body, selected: SwitchChoice::Worktree });
+        self.dirty = true;
+    }
+
+    fn switch_now(&mut self, name: String, remote: bool) {
+        let shown = git::display_ref(&name);
+        let desc = i18n::trf("Basculer sur {name}", &[("name", &shown)]);
+        let success = Some(i18n::trf("Sur {name}", &[("name", &shown)]));
+        if remote {
+            self.git_op(&desc, success, false, move |r| r.switch_remote(&name));
+        } else {
+            self.git_op(&desc, success, false, move |r| r.switch(&name));
+        }
+    }
+
+    fn confirm_switch(&mut self, branch: String, remote: bool, choice: SwitchChoice) {
+        match choice {
+            SwitchChoice::Switch => self.switch_now(branch, remote),
+            SwitchChoice::Worktree => self.open_new_worktree(Some(&branch), None),
+            SwitchChoice::Cancel => {}
+        }
+        self.dirty = true;
     }
 
     /// Déplie le groupe de worktrees qui cache le projet actif, s'il y en a un.
@@ -1495,8 +1661,10 @@ impl App {
     fn restore_project_row(&mut self, row: Option<ProjectRow>) {
         let rows = self.project_rows();
         let key = |r: &ProjectRow| match r {
-            ProjectRow::Project(i) => (0, *i, None),
-            ProjectRow::Worktrees { main, .. } => (1, 0, Some(main.clone())),
+            ProjectRow::Project(i) => (0, *i, None, None),
+            ProjectRow::Worktrees { main, .. } => (1, 0, Some(main.clone()), None),
+            ProjectRow::Branches { main, .. } => (2, 0, Some(main.clone()), None),
+            ProjectRow::Branch { main, name } => (3, 0, Some(main.clone()), Some(name.clone())),
         };
         let found = row
             .and_then(|row| rows.iter().position(|r| key(r) == key(&row)))
@@ -3359,6 +3527,19 @@ impl App {
         if self.run_project_menu_action(action) {
             return;
         }
+        let branch_action = match action {
+            ContextAction::BranchOpenProject => Some("open-project"),
+            ContextAction::BranchOpenWorktree => Some("open-worktree"),
+            ContextAction::BranchNewWorktree => Some("new-worktree"),
+            ContextAction::BranchSwitch => Some("switch"),
+            _ => None,
+        };
+        if let Some(id) = branch_action {
+            if let Some((main, name)) = self.branch_menu_target.take() {
+                self.run_branch_action(&main, &name, Some(id));
+            }
+            return;
+        }
         match action {
             ContextAction::WindowMinimize => return self.request_window(WindowRequest::Minimize),
             ContextAction::WindowMaximize => return self.request_window(WindowRequest::ToggleMaximize),
@@ -3492,10 +3673,10 @@ impl App {
             let start = Instant::now();
             let repo = repo.or_else(|| Repo::discover(&path));
             let status = repo.as_ref().map(|r| r.status());
-            let worktrees = repo.as_ref().filter(|r| r.worktree_of.is_none() && is_repo_root(&path, r)).and_then(|r| {
-                worktree::linked_worktrees(&r.root, &r.git_dir)
-            });
-            let _ = tx.send(AppEvent::Git(GitMsg::Status { project: path, repo, status, worktrees, cost: start.elapsed() }));
+            let main_root = repo.as_ref().filter(|r| r.worktree_of.is_none() && is_repo_root(&path, r));
+            let worktrees = main_root.and_then(|r| worktree::linked_worktrees(&r.root, &r.git_dir));
+            let branches = main_root.and_then(|r| r.local_branches().ok());
+            let _ = tx.send(AppEvent::Git(GitMsg::Status { project: path, repo, status, worktrees, branches, cost: start.elapsed() }));
         });
     }
 
@@ -4755,8 +4936,13 @@ impl App {
     fn handle_git(&mut self, msg: GitMsg) {
         self.dirty = true;
         match msg {
-            GitMsg::Status { project, repo, status, worktrees, cost } => {
+            GitMsg::Status { project, repo, status, worktrees, branches, cost } => {
                 let Some(index) = self.project_index(&project) else { return };
+                if self.projects[index].branches != branches {
+                    let selected = self.selected_project_row();
+                    self.projects[index].branches = branches;
+                    self.restore_project_row(selected);
+                }
                 let worktree_of = repo.as_ref().and_then(|r| r.worktree_of.clone());
                 if self.projects[index].worktree_of != worktree_of {
                     // Le projet rejoint (ou quitte) le groupe de son dépôt : la liste change de
@@ -6186,6 +6372,32 @@ impl App {
                         self.toggle_worktree_group(&main);
                     }
                 }
+                // Ligne « branches (n) » : comme « worktrees (n) ».
+                (Some(ProjectRow::Branches { main, expanded, .. }), code) => {
+                    let wanted = match code {
+                        KeyCode::Enter | KeyCode::Char(' ') => Some(!expanded),
+                        KeyCode::Right => Some(true),
+                        KeyCode::Left => Some(false),
+                        _ => None,
+                    };
+                    if wanted.is_some_and(|w| w != expanded) {
+                        self.toggle_branch_group(&main);
+                    }
+                }
+                // Une branche : Entrée l'ouvre (jamais une bascule), Espace ou F10 ouvre son menu,
+                // ← replie les branches du dépôt.
+                (Some(ProjectRow::Branch { main, name }), KeyCode::Enter) => self.run_branch_action(&main, &name, None),
+                (Some(ProjectRow::Branch { main, name }), KeyCode::Char(' ') | KeyCode::F(10)) => {
+                    let (x, y) = self
+                        .hit
+                        .branches
+                        .iter()
+                        .find(|(m, n, _)| *m == main && *n == name)
+                        .map(|(_, _, r)| (r.x + 4, r.y + 1))
+                        .unwrap_or((2, 2));
+                    self.open_branch_menu(main, name, x, y);
+                }
+                (Some(ProjectRow::Branch { main, .. }), KeyCode::Left) => self.toggle_branch_group(&main),
                 (Some(ProjectRow::Project(i)), KeyCode::Enter) => {
                     self.activate(i);
                     self.focus = Focus::Main;
@@ -6354,6 +6566,20 @@ impl App {
                     _ => {}
                 }
             }
+            Modal::SwitchGuard { branch, remote, title, body, mut selected } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q') => {}
+                KeyCode::Enter => self.confirm_switch(branch, remote, selected),
+                KeyCode::Char('w' | 'W') => self.confirm_switch(branch, remote, SwitchChoice::Worktree),
+                KeyCode::Char('b' | 'B' | 's' | 'S') => self.confirm_switch(branch, remote, SwitchChoice::Switch),
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l') => {
+                    let order = [SwitchChoice::Worktree, SwitchChoice::Switch, SwitchChoice::Cancel];
+                    let at = order.iter().position(|c| *c == selected).unwrap_or(0);
+                    let back = matches!(key.code, KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h'));
+                    selected = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
+                    self.modal = Modal::SwitchGuard { branch, remote, title, body, selected };
+                }
+                _ => self.modal = Modal::SwitchGuard { branch, remote, title, body, selected },
+            },
             Modal::NestedLaunch { dirs, stream, mut remember, mut selected } => match key.code {
                 KeyCode::Esc => nested::reply(stream, nested::Choice::Cancel),
                 KeyCode::Enter => self.confirm_nested(stream, remember, selected),
@@ -7033,15 +7259,9 @@ impl App {
         }
     }
 
+    /// Branche choisie dans la liste des branches : même protection que la liste des projets.
     fn switch_branch(&mut self, branch: Branch) {
-        let name = branch.name.clone();
-        let desc = i18n::trf("Basculer sur {name}", &[("name", &name)]);
-        let success = Some(i18n::trf("Sur {name}", &[("name", &name)]));
-        if branch.remote {
-            self.git_op(&desc, success, false, move |r| r.switch_remote(&name));
-        } else {
-            self.git_op(&desc, success, false, move |r| r.switch(&name));
-        }
+        self.request_switch(branch.name, branch.remote);
     }
 
     fn create_branch(&mut self, name: String) {
@@ -7241,6 +7461,16 @@ impl App {
                 if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                     if let Some(button) = self.hit.helix_buttons.iter().find(|(_, r)| inside(r)).map(|(b, _)| *b) {
                         self.helix_button(button);
+                    }
+                }
+                return;
+            }
+            if matches!(self.modal, Modal::SwitchGuard { .. }) {
+                if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                    if let Some(choice) = self.hit.switch_buttons.iter().find(|(_, r)| inside(r)).map(|(c, _)| *c) {
+                        if let Modal::SwitchGuard { branch, remote, .. } = std::mem::replace(&mut self.modal, Modal::None) {
+                            self.confirm_switch(branch, remote, choice);
+                        }
                     }
                 }
                 return;
@@ -7599,6 +7829,16 @@ impl App {
                     self.toggle_worktree_group(&main);
                     return;
                 }
+                if let Some((main, _)) = self.hit.branch_groups.iter().find(|(_, r)| inside(r)).cloned() {
+                    self.section = Section::Projects;
+                    self.toggle_branch_group(&main);
+                    return;
+                }
+                if let Some((main, name, _)) = self.hit.branches.iter().find(|(_, _, r)| inside(r)).cloned() {
+                    self.section = Section::Projects;
+                    self.run_branch_action(&main, &name, None);
+                    return;
+                }
                 if let Some((i, _)) = self.hit.agents.iter().find(|(_, r)| inside(r)) {
                     let i = *i;
                     self.focus = Focus::Sidebar;
@@ -7725,6 +7965,10 @@ impl App {
             MouseEventKind::Down(MouseButton::Right) => {
                 if let Some((i, _)) = self.hit.projects.iter().find(|(_, r)| inside(r)).copied() {
                     self.open_project_menu(i, x, y);
+                    return;
+                }
+                if let Some((main, name, _)) = self.hit.branches.iter().find(|(_, _, r)| inside(r)).cloned() {
+                    self.open_branch_menu(main, name, x, y);
                     return;
                 }
                 if let Some((id, rect)) = pane_at {
@@ -8221,6 +8465,7 @@ pub(crate) mod tests {
             ai_busy: false,
             ai_available: false,
             hit: HitMap::default(),
+            branch_menu_target: None,
             focused_window: true,
             theme: themes::find("nord"),
             graph_height: None,
@@ -8446,6 +8691,7 @@ pub(crate) mod tests {
             }),
             status: None,
             worktrees: None,
+            branches: None,
             cost: Duration::from_millis(1),
         };
         let setup = |active: usize| {
@@ -8500,6 +8746,7 @@ pub(crate) mod tests {
             repo: None,
             status: None,
             worktrees: Some(found),
+            branches: None,
             cost: Duration::from_millis(1),
         };
         let paths = |app: &App| app.projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>();
@@ -8670,6 +8917,7 @@ pub(crate) mod tests {
             ai_busy: false,
             ai_available: false,
             hit: HitMap::default(),
+            branch_menu_target: None,
             focused_window: true,
             theme: None,
             graph_height: None,
@@ -9560,6 +9808,7 @@ pub(crate) mod tests {
             repo: None,
             status: Some(Ok(st1.clone())),
             worktrees: None,
+            branches: None,
             cost: Duration::from_millis(5),
         });
         assert!(app.projects[0].project_files.is_some(), "cache préservé si état git identique");
@@ -9571,6 +9820,7 @@ pub(crate) mod tests {
             repo: None,
             status: Some(Ok(st2)),
             worktrees: None,
+            branches: None,
             cost: Duration::from_millis(5),
         });
         assert!(app.projects[0].project_files.is_none(), "cache invalidé quand l'état git change");

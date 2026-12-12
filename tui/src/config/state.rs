@@ -194,6 +194,9 @@ pub struct State {
     /// Dépôts dont la ligne « worktrees (n) » est dépliée dans la liste des projets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expanded_worktrees: Vec<PathBuf>,
+    /// Dépôts dont la ligne « branches (n) » est dépliée dans la liste des projets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expanded_branches: Vec<PathBuf>,
 }
 
 fn path() -> PathBuf {

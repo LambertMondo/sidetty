@@ -10,7 +10,7 @@ from gi.repository import Adw, Gdk, Gio, Gtk, Pango
 
 from ...config import safe_int
 from .files_panel import FilesTreeView, MarkdownListView
-from ...git import GitError
+from ...git import GitError, display_ref
 from .graph_view import GraphView
 from ...i18n import N_, commit_prompt, tr, tr_n
 from ..logo import LogoArea
@@ -136,7 +136,7 @@ class BranchRow(Gtk.ListBoxRow):
         check = Gtk.Image(icon_name="object-select-symbolic")
         check.set_opacity(1 if branch.current else 0)
         texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True)
-        name = Gtk.Label(label=safe_text(branch.name), xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
+        name = Gtk.Label(label=display_ref(branch.name), xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
         if branch.current:
             name.add_css_class("heading")
         details = [relative_time(branch.date)] if branch.date else []
@@ -172,7 +172,7 @@ class BranchRow(Gtk.ListBoxRow):
                 actions.append(_mini_button("user-trash-symbolic", tr("Supprimer la branche"), lambda: popover.delete(branch)))
             box.append(actions)
         self.set_child(box)
-        self.set_tooltip_text(f"{safe_text(branch.name)}" + (f" → {branch.upstream}" if branch.upstream else ""))
+        self.set_tooltip_text(display_ref(branch.name) + (f" → {display_ref(branch.upstream)}" if branch.upstream else ""))
 
 
 class BranchPopover(Gtk.Popover):
@@ -312,12 +312,9 @@ class BranchPopover(Gtk.Popover):
         project = self.panel.project
         if project is None:
             return
-        repo = project.repo
-        desc = tr("Basculer sur {name}", name=branch.name)
-        if branch.remote:
-            self.panel.run_git(desc, lambda: repo.switch_remote(branch.name), project=project)
-        else:
-            self.panel.run_git(desc, lambda: repo.switch(branch.name), project=project)
+        # Même protection que la liste des projets : si un programme travaille dans ce dossier,
+        # sidetty demande d'abord et propose un worktree.
+        self.panel.window.switch_project_branch(project, branch.name, remote=branch.remote)
 
     def new_worktree(self, branch):
         self.popdown()
@@ -636,7 +633,7 @@ class GitPanel(Gtk.Box):
         project = self.project
         st = project.status if project else None
         if project is not None and project.repo.is_repo and st is not None:
-            branch = tr("détachée") if st.detached else safe_text(st.branch)
+            branch = tr("détachée") if st.detached else display_ref(st.branch)
             self.title_label.set_label(f"Git · {branch}")
             total = st.total
             self.collapsed_count.set_visible(total > 0)
@@ -819,7 +816,7 @@ class GitPanel(Gtk.Box):
         if st.detached:
             self.branch_label.set_label(tr("HEAD détachée ({sha})", sha=st.oid[:7] if st.oid else "?"))
         else:
-            self.branch_label.set_label(safe_text(st.branch))
+            self.branch_label.set_label(display_ref(st.branch))
 
         if not st.remotes or st.detached:
             self.sync_button.set_visible(False)
@@ -898,7 +895,7 @@ class GitPanel(Gtk.Box):
         self.placeholder.set_visible(empty)
         st = self.project.status if self.project else None
         branch = st.branch if st and st.branch else "HEAD"
-        self.placeholder.set_label(tr("Message (Ctrl+Entrée : commit sur « {branch} »)", branch=safe_text(branch)))
+        self.placeholder.set_label(tr("Message (Ctrl+Entrée : commit sur « {branch} »)", branch=display_ref(branch)))
 
     def _on_message_key(self, _controller, keyval, _keycode, state):
         if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state & Gdk.ModifierType.CONTROL_MASK:
