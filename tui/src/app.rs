@@ -1446,6 +1446,9 @@ impl App {
         let should_restore = self.should_restore_session(index);
         self.projects[index].session_initialized = true;
         self.projects[index].activity = Activity::None;
+        if self.focused_window {
+            util::withdraw_desktop_notification(&self.projects[index].path);
+        }
         if self.projects[index].tabs.is_empty() {
             let restored = should_restore && self.restore_project_session(index);
             if !restored {
@@ -2845,7 +2848,7 @@ impl App {
         let tx = self.tx.clone();
         let action = i18n::tr("Ouvrir");
         thread::spawn(move || {
-            if util::desktop_notify(&title, &body, action) {
+            if util::desktop_notify(&path, &title, &body, action) {
                 let _ = tx.send(AppEvent::NotificationClicked(path));
             }
         });
@@ -3080,6 +3083,7 @@ impl App {
         for pane in self.panes.values() {
             pane.shutdown();
         }
+        util::withdraw_desktop_notifications();
     }
 
     pub fn path_links(&self) -> PathLinks {
@@ -5431,6 +5435,7 @@ impl App {
                 self.focused_window = true;
                 self.clear_active_tab_done();
                 if let Some(i) = self.active {
+                    util::withdraw_desktop_notification(&self.projects[i].path);
                     self.request_refresh(i, Duration::ZERO, false);
                 }
             }
