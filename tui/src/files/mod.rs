@@ -272,7 +272,7 @@ impl MdRow {
 /// Fichiers Markdown groupés par dossier : racine du projet d'abord, puis les dossiers par ordre
 /// alphabétique (sans tenir compte des majuscules) ; dans un dossier ouvert, les fichiers par
 /// nom. Un dossier est ouvert s'il est dans `expanded`, ou s'il est le seul. Même calcul dans
-/// `gtk/sidetty/files.py` (`tests/fixtures/md_groups/cases.toml`).
+/// `gtk/sidetty/files/__init__.py` (`tests/fixtures/md_groups/cases.toml`).
 pub fn md_rows(files: &[MdFile], expanded: &HashSet<String>) -> Vec<MdRow> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (i, md) in files.iter().enumerate() {

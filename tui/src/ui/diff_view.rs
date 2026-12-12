@@ -1,7 +1,7 @@
 //! Affichage d'un diff dans un onglet de la version terminal : en une colonne, ou côte à côte
 //! (avant | après) quand la place le permet, avec le code coloré (moteur de bat) et les parties
 //! modifiées surlignées dans les lignes. Le modèle vient de `diff.rs` ; même rendu dans
-//! `gtk/sidetty/diff_view.py`.
+//! `gtk/sidetty/ui/tabs/diff_view.py`.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};

@@ -5,7 +5,7 @@
 //! l'aperçu suit le thème choisi. Seule retouche : les commentaires sont en texte atténué au lieu
 //! du vert, pour qu'on ne les confonde pas avec les chaînes (le gris de la palette, indice 8, se
 //! confond avec le fond dans certains thèmes). La version de bureau reprend les mêmes couleurs
-//! (`gtk/sidetty/highlight.py`), et le thème Helix de sidetty aussi (`themes/helix.toml`).
+//! (`gtk/sidetty/text/highlight.py`), et le thème Helix de sidetty aussi (`themes/helix.toml`).
 
 use std::sync::OnceLock;
 

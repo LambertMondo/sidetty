@@ -1,6 +1,6 @@
 //! Menu d'un projet (clic droit sur la liste des projets, ou `Espace` au clavier).
 //!
-//! Mêmes entrées, même ordre que la version de bureau (`gtk/sidetty/project_menu.py`), vérifiés
+//! Mêmes entrées, même ordre que la version de bureau (`gtk/sidetty/ui/dialogs/project_menu.py`), vérifiés
 //! sur `tests/fixtures/project_menu/cases.toml`.
 
 use crate::i18n;

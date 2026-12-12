@@ -18,11 +18,11 @@ FRENCH_ACCENTS_RE = re.compile(r"[àâäæçéèêëîïôöœùûüÿÀÂÄÆÇ
 
 
 def _extract_python_keys():
-    """Extrait les clés utilisées dans gtk/sidetty/*.py via ast."""
+    """Extrait les clés utilisées dans gtk/sidetty (sous-paquets compris) via ast."""
     keys = set()
     invalid = []
 
-    for path in sorted(GTK_SRC_DIR.glob("*.py")):
+    for path in sorted(GTK_SRC_DIR.rglob("*.py")):
         if path.name == "i18n.py":
             continue
         source = path.read_text(encoding="utf-8")

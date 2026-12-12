@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sidetty import sidebar_logic as sl
+from sidetty.ui.sidebar import sidebar_logic as sl
 
 
 class RailLogicTest(unittest.TestCase):

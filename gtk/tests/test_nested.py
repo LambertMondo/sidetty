@@ -6,7 +6,7 @@ import socket
 import tempfile
 import unittest
 
-from sidetty import nested
+from sidetty.launch import nested
 
 
 def _ask(path, dirs, timeout=2):

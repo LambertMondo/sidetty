@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sidetty import update
+from sidetty.launch import update
 
 
 class VersionTest(unittest.TestCase):

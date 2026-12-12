@@ -3,7 +3,7 @@
 //! sidetty ne lance pas l'éditeur lui-même : il tape la commande dans un shell neuf du projet,
 //! qui garde ainsi l'environnement de l'utilisateur. Ce module ne fait que des calculs purs
 //! (choix de l'éditeur, arguments, citation, réutilisation) ; même logique dans
-//! `gtk/sidetty/editor.py`, vérifiée par `tests/fixtures/editor/cases.toml`.
+//! `gtk/sidetty/files/editor.py`, vérifiée par `tests/fixtures/editor/cases.toml`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

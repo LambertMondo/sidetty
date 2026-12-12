@@ -4,9 +4,11 @@ import os
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-from . import first_run, i18n, nested
+from .config import first_run
+from . import i18n
+from .launch import nested
 from .config import APP_ID, DATA_DIR, State, load_settings
-from .setup_window import SetupWindow
+from .ui.dialogs.setup_window import SetupWindow
 from .window import SidettyWindow
 
 # Mêmes lettres que la version terminal : Alt+Maj partout, Ctrl+Maj en plus ici

@@ -41,7 +41,8 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "agent":
         # Traité avant _scrub_environment() et avant tout import de gi :
         # l'environnement de la commande enveloppée reste intact et aucune dépendance GTK n'est requise.
-        from . import agent_cli, i18n
+        from .agents import cli as agent_cli
+        from . import i18n
 
         i18n.init()
         return agent_cli.run(sys.argv[2:])

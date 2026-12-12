@@ -1,6 +1,6 @@
 //! Vérification des nouvelles versions : au plus une requête par jour vers l'API des releases
 //! GitHub (`curl`, ou `wget`, hors du fil de l'interface), résultat gardé dans
-//! `update-check.json` (partagé avec la version GTK, voir `gtk/sidetty/update.py`).
+//! `update-check.json` (partagé avec la version GTK, voir `gtk/sidetty/launch/update.py`).
 //! Désactivable avec `check_updates = false`.
 
 use std::path::{Path, PathBuf};

@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from sidetty import markdown
+from sidetty.text import markdown
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "markdown"
 

@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
-from sidetty import gitrepo, worktree
+from sidetty import git as gitrepo
+from sidetty.git import worktree
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures" / "worktrees"

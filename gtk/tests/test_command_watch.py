@@ -3,7 +3,7 @@
 import unittest
 
 from sidetty import i18n
-from sidetty.command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, CommandWatch, busy_burst_ended, format_duration
+from sidetty.terminal.command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, CommandWatch, busy_burst_ended, format_duration
 
 
 class CommandWatchTest(unittest.TestCase):

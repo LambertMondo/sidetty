@@ -2,8 +2,8 @@
 
 import unittest
 
-from sidetty.gitrepo import Commit
-from sidetty.graph import build_graph, visible_lanes
+from sidetty.git import Commit
+from sidetty.git.graph import build_graph, visible_lanes
 
 
 def _commit(sha, parents):

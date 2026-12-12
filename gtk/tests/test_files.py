@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
-from sidetty import files, gitrepo
+from sidetty import files, git as gitrepo
 
 
 def _write(path, content=""):

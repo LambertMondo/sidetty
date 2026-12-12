@@ -7,7 +7,7 @@
 //! une ligne `{"choice":"here"}` (dans ce terminal), `{"choice":"window"}` ou
 //! `{"choice":"cancel"}`. Sans réponse lisible (hôte fermé, ancienne version), le lanceur
 //! continue comme d'habitude.
-//! Le même protocole est implémenté côté GTK (`gtk/sidetty/nested.py`).
+//! Le même protocole est implémenté côté GTK (`gtk/sidetty/launch/nested.py`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};

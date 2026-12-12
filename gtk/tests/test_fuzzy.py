@@ -4,7 +4,7 @@ from pathlib import Path
 import tomllib
 import unittest
 
-from sidetty import fuzzy
+from sidetty.files import fuzzy
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CASES_PATH = REPO_ROOT / "tests" / "fixtures" / "fuzzy" / "cases.toml"

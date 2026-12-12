@@ -7,32 +7,32 @@ import time
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from . import agents as agent_mod
-from . import editor as editor_mod
+from .files import editor as editor_mod
 from . import files as files_mod
-from . import links as links_mod
-from . import nested
-from . import project_menu
-from . import update as update_mod
-from . import worktree as worktree_mod
-from .agents_panel import AgentsPanel
-from .command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, busy_burst_ended, format_duration
+from .text import links as links_mod
+from .launch import nested
+from .ui.dialogs import project_menu
+from .launch import update as update_mod
+from .git import worktree as worktree_mod
+from .ui.sidebar.agents_panel import AgentsPanel
+from .terminal.command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, busy_burst_ended, format_duration
 from .config import CONFIG_DIR, safe_float, safe_int
-from .config_edit import set_config_values
-from .git_panel import GitPanel
-from .gitrepo import GitError, Repo
+from .config.edit import set_config_values
+from .ui.sidebar.git_panel import GitPanel
+from .git import GitError, Repo
 from .i18n import tr
-from .helix_dialog import HelixDownload
-from .md_view import PreviewPanel
-from .project_view import ProjectView
-from . import themes as theme_store
-from .logo import LogoArea
-from .palette import CommandPalette
-from .projects_panel import ProjectsPanel
-from .quick_open import QuickOpenDialog
-from .search_dialog import ProjectSearchDialog
-from .sidebar_logic import normalize_collapsed_cards, serialize_collapsed_cards
-from .sidebar_rail import SidebarRail
-from .terminal import Terminal, TerminalTab
+from .ui.dialogs.helix_dialog import HelixDownload
+from .ui.tabs.md_view import PreviewPanel
+from .ui.tabs.project_view import ProjectView
+from .config import themes as theme_store
+from .ui.logo import LogoArea
+from .ui.dialogs.palette import CommandPalette
+from .ui.sidebar.projects_panel import ProjectsPanel
+from .ui.dialogs.quick_open import QuickOpenDialog
+from .ui.dialogs.search_dialog import ProjectSearchDialog
+from .ui.sidebar.sidebar_logic import normalize_collapsed_cards, serialize_collapsed_cards
+from .ui.sidebar.sidebar_rail import SidebarRail
+from .ui.tabs.terminal import Terminal, TerminalTab
 from .util import format_date, run_async, safe_text, shorten_home
 
 ZOOM_STEPS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0]
@@ -1722,7 +1722,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.sidebar_rail.refresh()
 
     def show_setup_assistant(self):
-        from .setup_window import SetupWindow
+        from .ui.dialogs.setup_window import SetupWindow
 
         def on_done(*, skipped, outcome, lang_changed, errors):
             if skipped:

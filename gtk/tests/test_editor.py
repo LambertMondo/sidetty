@@ -4,7 +4,7 @@ from pathlib import Path
 import tomllib
 import unittest
 
-from sidetty import editor
+from sidetty.files import editor
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CASES_PATH = REPO_ROOT / "tests" / "fixtures" / "editor" / "cases.toml"

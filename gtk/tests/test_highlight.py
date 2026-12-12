@@ -2,7 +2,7 @@
 
 import unittest
 
-from sidetty import highlight
+from sidetty.text import highlight
 
 
 @unittest.skipUnless(highlight.AVAILABLE, "Pygments absent")

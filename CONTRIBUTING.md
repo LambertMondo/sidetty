@@ -51,7 +51,7 @@ To add a new language `<code>`:
 1. Create `i18n/<code>.toml` translating every key from `i18n/en.toml` (keeping the
    exact same `{placeholders}`), and add `i18n/commit_prompt.<code>.txt`.
 2. Register `<code>` in both flavours (`tui/src/i18n.rs`, `tui/src/config/mod.rs`,
-   `gtk/sidetty/i18n.py`, `gtk/sidetty/config.py`) and add relative symlinks in
+   `gtk/sidetty/i18n.py`, `gtk/sidetty/config/__init__.py`) and add relative symlinks in
    `gtk/sidetty/data/i18n/` so wheels include the new files.
 3. Run the tests on both sides (`cargo test` in `tui/` and
    `python3 -m unittest discover -s tests -v` in `gtk/`): they check catalog
@@ -142,7 +142,7 @@ Pour ajouter une langue `<code>` :
 1. Crée `i18n/<code>.toml` avec toutes les clés de `i18n/en.toml` (en gardant
    exactement les mêmes `{placeholders}`), ainsi que `i18n/commit_prompt.<code>.txt`.
 2. Enregistre `<code>` dans les deux versions (`tui/src/i18n.rs`, `tui/src/config/mod.rs`,
-   `gtk/sidetty/i18n.py`, `gtk/sidetty/config.py`) et ajoute les liens symboliques
+   `gtk/sidetty/i18n.py`, `gtk/sidetty/config/__init__.py`) et ajoute les liens symboliques
    relatifs dans `gtk/sidetty/data/i18n/` pour l'empaquetage en wheel.
 3. Lance les tests des deux côtés (`cargo test` dans `tui/` et
    `python3 -m unittest discover -s tests -v` dans `gtk/`) : ils vérifient la

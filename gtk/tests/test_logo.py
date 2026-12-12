@@ -9,8 +9,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _python_logo():
-    """`BIG` et `BIG_SPLIT` de gtk/sidetty/logo.py, lus sans importer GTK."""
-    tree = ast.parse((REPO_ROOT / "gtk" / "sidetty" / "logo.py").read_text(encoding="utf-8"))
+    """`BIG` et `BIG_SPLIT` de gtk/sidetty/ui/logo.py, lus sans importer GTK."""
+    tree = ast.parse((REPO_ROOT / "gtk" / "sidetty" / "ui" / "logo.py").read_text(encoding="utf-8"))
     found = {}
     for node in tree.body:
         if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("BIG", "BIG_SPLIT"):

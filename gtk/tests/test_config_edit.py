@@ -7,7 +7,7 @@ import tempfile
 import tomllib
 import unittest
 
-from sidetty import config_edit
+from sidetty.config import edit as config_edit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_FIXTURES = REPO_ROOT / "tests" / "fixtures" / "config"

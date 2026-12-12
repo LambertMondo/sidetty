@@ -1,5 +1,5 @@
 # Onglet Markdown : fichiers groupés par dossier, vérifié des deux côtés (tui/src/files/mod.rs et
-# gtk/sidetty/files.py). Racine du projet ("") d'abord, puis les dossiers par ordre alphabétique
+# gtk/sidetty/files/__init__.py). Racine du projet ("") d'abord, puis les dossiers par ordre alphabétique
 # (sans tenir compte des majuscules) ; dans un dossier ouvert, les fichiers par nom.
 # Un dossier est ouvert s'il est dans `expanded`, ou s'il est le seul.
 # Lignes attendues : ["dir", dossier, nombre de fichiers, ouvert] ou ["file", chemin].

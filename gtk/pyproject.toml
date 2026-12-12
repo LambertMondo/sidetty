@@ -16,8 +16,8 @@ sidetty = "sidetty.__main__:main"
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["sidetty"]
+[tool.setuptools.packages.find]
+include = ["sidetty", "sidetty.*"]
 
 [tool.setuptools.package-data]
 sidetty = ["data/*.css", "data/themes.toml", "data/helix.toml", "data/i18n/*", "data/icons/hicolor/scalable/*/*.svg"]

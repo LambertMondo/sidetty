@@ -1,7 +1,7 @@
 //! Modèle d'un diff unifié (`git diff`, `git show`) pour l'affichage : lignes typées avec leurs
 //! numéros, parties modifiées à l'intérieur des lignes, lignes appariées pour l'affichage côte à
 //! côte, débuts des blocs modifiés. Calculs purs ; même logique dans
-//! `gtk/sidetty/diff_model.py`, vérifiée par `tests/fixtures/diff/cases.toml`.
+//! `gtk/sidetty/git/diff.py`, vérifiée par `tests/fixtures/diff/cases.toml`.
 
 /// Au-delà, le reste du diff n'est pas affiché.
 pub const MAX_LINES: usize = 40_000;
