@@ -4,9 +4,11 @@ import os
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
-from . import first_run, i18n
+from .config import first_run
+from . import i18n
+from .launch import nested
 from .config import APP_ID, DATA_DIR, State, load_settings
-from .setup_window import SetupWindow
+from .ui.dialogs.setup_window import SetupWindow
 from .window import SidettyWindow
 
 # Mêmes lettres que la version terminal : Alt+Maj partout, Ctrl+Maj en plus ici
@@ -59,6 +61,7 @@ class SidettyApp(Adw.Application):
         self._main_window = None
         self._setup_window = None
         self._pending_open_paths = []
+        self._nested_server = None
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -83,6 +86,24 @@ class SidettyApp(Adw.Application):
 
         for action, accels in ACCELS.items():
             self.set_accels_for_action(action, accels)
+
+        # sidetty-tui lancé depuis un de nos terminaux : il nous demande s'il doit y tourner
+        # ou ouvrir sa propre fenêtre.
+        self._nested_server = nested.Server(lambda dirs, conn: GLib.idle_add(self._on_nested_request, dirs, conn))
+        nested.HOST_SOCKET = self._nested_server.path
+
+    def do_shutdown(self):
+        if self._nested_server is not None:
+            self._nested_server.close()
+        Adw.Application.do_shutdown(self)
+
+    def _on_nested_request(self, dirs, conn):
+        if self._main_window is None:
+            # Pas de fenêtre principale (assistant ouvert) : le lanceur fait comme d'habitude.
+            nested.reply(conn, "window")
+            return False
+        self._main_window.handle_nested_request(dirs, conn)
+        return False
 
     def do_activate(self):
         if self._main_window is not None:

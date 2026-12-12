@@ -44,9 +44,23 @@ jobs:
           name: tui-${{ matrix.arch }}-linux
           path: release-dist/
 
+  build-gtk:
+    name: Package the desktop app (sidetty-gtk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Pure Python, one archive for every architecture. Fails if the tag is not the app's version.
+      - name: Package archive
+        run: python3 gtk/package.py --tag "$GITHUB_REF_NAME" --out-dir release-dist
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtk
+          path: release-dist/
+
   publish-release:
     name: GitHub Release
-    needs: build-tui
+    needs: [build-tui, build-gtk]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -58,11 +72,16 @@ jobs:
           pattern: tui-*-linux
           path: artifacts
           merge-multiple: true
+      - name: Download the desktop app archive
+        uses: actions/download-artifact@v4
+        with:
+          name: gtk
+          path: artifacts
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          files=$(ls artifacts/sidetty-tui-*-linux.tar.gz*)
+          files=$(ls artifacts/sidetty-tui-*-linux.tar.gz* artifacts/sidetty-gtk-*.tar.gz*)
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" $files --clobber
           else

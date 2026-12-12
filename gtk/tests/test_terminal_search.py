@@ -2,7 +2,7 @@
 
 import unittest
 
-from sidetty import terminal_logic as tl
+from sidetty.terminal import history as tl
 
 
 class TerminalSearchLogicTest(unittest.TestCase):

@@ -1,5 +1,5 @@
 # Entrées du menu d'un projet (clic droit sur la liste des projets, ou `Espace` dans la version terminal).
-# Vérifiées à l'identique par tui/src/project_menu.rs et gtk/tests/test_project_menu.py.
+# Vérifiées à l'identique par tui/src/ui/project_menu.rs et gtk/tests/test_project_menu.py.
 # `git` : le dossier est un dépôt Git ; `linked` : c'est un worktree lié. "-" = séparateur.
 
 [[case]]

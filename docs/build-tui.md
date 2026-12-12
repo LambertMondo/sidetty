@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install.s
 
 # Or run / install via npm (optionalDependencies, no postinstall script)
 npx sidetty
-# npm install -g sidetty
+# npm install -g sidetty   # adds the sidetty-tui command
 
 # Or via Cargo (prebuilt with cargo-binstall) / Nix
 cargo binstall sidetty-tui
@@ -124,7 +124,7 @@ In borderless window mode:
   themes need 24-bit colour (truecolor), which all modern terminals support.
 - **Shortcuts**: sidetty-tui uses **Alt+Shift+letter** and **Ctrl+Space**. If
   your terminal binds one of those, change it there, or use the command palette
-  and the clickable buttons (◫ right, ⊟ below, ☰ commands).
+  and the clickable buttons (⌕ search, ☰ commands).
 - **Mouse**: sidetty-tui captures the mouse (clicks, wheel, resizing by dragging,
   selection). Hold **Shift** to use your terminal's own selection instead.
 - **Copying**: selected text goes to the desktop clipboard through X11/XWayland.
@@ -136,27 +136,24 @@ In borderless window mode:
 ```
 tui/
   Cargo.toml
+  assets/        icon, themes and translations built into the binary (links to the shared files)
   src/
     main.rs      entry point, borderless window / terminal dispatch and TTY loop
-    launch.rs    CLI parsing, desktop/SSH detection, detach (`setsid`) and calling-shell handoff
-    window/      native borderless window (`winit`, `softbuffer`, `cosmic-text`, procedural glyphs, input)
     app.rs       state, keyboard, mouse, palette, background git operations
-    ui.rs        drawing: sidebar, tabs, terminals, dialogs, diffs
-    pane.rs      embedded terminal (PTY + Alacritty emulator), selection
-    keys.rs      keys and mouse → sequences sent to programs
-    layout.rs    split tree (n resizable panes per level)
-    links.rs     URL, file path and commit id detection, hint labels
-    git.rs       calls to git and parsing of their output
-    agents.rs    agent discovery, log parsing and conversation rendering
-    agent_cli.rs `sidetty-tui agent` launcher for background CLIs
-    files.rs     directory listing, git-ignored paths, Markdown discovery, preview reader
-    markdown.rs  Markdown parser (pulldown-cmark) and ratatui renderer
-    graph.rs     commit graph drawn with box characters
-    config.rs    reads and updates ~/.config/sidetty/config.toml
-    setup.rs     first-run setup assistant state and logic
-    state.rs     persistent UI state (~/.config/sidetty/tui-state.json)
-    themes.rs    reads assets/themes.toml (symlink to ../themes/themes.toml, built into the binary)
-    i18n.rs      reads assets/i18n/ (symlinks to ../i18n/, built into the binary)
+    launch/      CLI parsing, desktop/SSH detection, detach (`setsid`) and calling-shell handoff,
+                 sidetty-tui started from a sidetty terminal, new versions
+    window/      native borderless window (`winit`, `softbuffer`, `cosmic-text`, procedural glyphs,
+                 input, taskbar icon)
+    terminal/    embedded terminal (PTY + Alacritty emulator), selection, keys, split tree
+    ui/          drawing: sidebar, tabs, terminals, dialogs, diffs, project menu, logo
+    git/         calls to git and parsing of their output, worktrees, commit graph, diff model
+    agents/      agent discovery, log parsing, conversation rendering, `sidetty-tui agent` launcher
+    files/       file listing, Markdown discovery, preview reader, quick open, project search, editor
+    text/        Markdown parser (pulldown-cmark) and renderer, links, syntax highlighting
+    config/      config.toml, persistent UI state (tui-state.json), themes, first-run assistant
+    i18n.rs      reads assets/i18n/ (built into the binary)
     util.rs      paths, relative dates, environment scrubbing, clipboard
-    logo.rs      the logo drawn in empty spaces
 ```
+
+See [CONTRIBUTING.md](../CONTRIBUTING.md#code-layout) for the folders shared with
+the desktop app.

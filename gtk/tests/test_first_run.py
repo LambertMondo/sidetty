@@ -5,7 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from sidetty import agents, first_run, i18n, themes
+from sidetty import agents, i18n
+from sidetty.config import first_run, themes
 
 
 class SetupStateTest(unittest.TestCase):

@@ -5,7 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from sidetty import config, session
+from sidetty import config
+from sidetty.config import session
 
 
 class ConfigRestoreSessionTest(unittest.TestCase):

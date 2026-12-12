@@ -1,4 +1,4 @@
-"""Tests des worktrees Git (cas partagés avec tui/src/worktree.rs et bout en bout, sans gi)."""
+"""Tests des worktrees Git (cas partagés avec tui/src/git/worktree.rs et bout en bout, sans gi)."""
 
 import json
 import os
@@ -7,7 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
-from sidetty import gitrepo, worktree
+from sidetty import git as gitrepo
+from sidetty.git import worktree
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures" / "worktrees"
@@ -75,18 +76,18 @@ class WorktreeTest(unittest.TestCase):
 
         self.assertEqual(
             worktree.add_argv("feat/auth", "/srv/acme-api.feat-auth", worktree.AddMode.NEW_BRANCH),
-            ["worktree", "add", "-b", "feat/auth", "/srv/acme-api.feat-auth"],
+            ["worktree", "add", "-b", "feat/auth", "--", "/srv/acme-api.feat-auth"],
         )
         self.assertEqual(
             worktree.add_argv("dev", "/srv/acme-api.dev", worktree.AddMode.EXISTING_LOCAL),
-            ["worktree", "add", "/srv/acme-api.dev", "dev"],
+            ["worktree", "add", "--", "/srv/acme-api.dev", "dev"],
         )
         self.assertEqual(
             worktree.add_argv("origin/feat/login", "/srv/acme-api.feat-login", worktree.AddMode.REMOTE),
-            ["worktree", "add", "--track", "-b", "feat/login", "/srv/acme-api.feat-login", "origin/feat/login"],
+            ["worktree", "add", "--track", "-b", "feat/login", "--", "/srv/acme-api.feat-login", "origin/feat/login"],
         )
         rem = worktree.remove_argv("/srv/acme-api.dev")
-        self.assertEqual(rem, ["worktree", "remove", "/srv/acme-api.dev"])
+        self.assertEqual(rem, ["worktree", "remove", "--", "/srv/acme-api.dev"])
         self.assertNotIn("--force", rem)
         self.assertNotIn("-f", rem)
 
@@ -155,6 +156,12 @@ class WorktreeTest(unittest.TestCase):
             self.assertFalse(branch_map["feat/new-ui"].current)
             self.assertEqual(os.path.realpath(branch_map["feat/new-ui"].worktree_path), os.path.realpath(wt_new))
 
+            # Découverte des worktrees liés (ceux créés hors de sidetty, par exemple par un agent).
+            git_dir = str(main_repo / ".git")
+            linked = worktree.linked_worktrees(str(main_repo), git_dir)
+            self.assertEqual(sorted(linked), sorted(os.path.realpath(p) for p in (wt_new, wt_local, wt_remote)))
+            self.assertNotIn(main_real, linked)
+
             # Refus de suppression quand le worktree contient des modifications.
             (wt_new / "README.md").write_text("# modifié\n", encoding="utf-8")
             with self.assertRaises(gitrepo.GitError) as ctx:
@@ -176,6 +183,58 @@ class WorktreeTest(unittest.TestCase):
             after = worktree.list_worktrees(main_repo)
             self.assertEqual(len(after), 1)
             self.assertEqual(after[0].branch, "main")
+            self.assertEqual(worktree.linked_worktrees(str(main_repo), git_dir), [])
+
+    def test_project_rows_group_two_or_more_worktrees(self):
+        projects = [
+            ("/tmp/acme-api", None),
+            ("/tmp/acme-api-a", "/tmp/acme-api"),
+            ("/tmp/acme-api-b", "/tmp/acme-api"),
+            ("/tmp/billing-worker", None),
+            ("/tmp/billing-worker-x", "/tmp/billing-worker"),
+            ("/tmp/orphan-wt", "/tmp/closed-repo"),
+        ]
+        # Replié : la ligne de groupe remplace les deux worktrees ; un seul worktree reste affiché.
+        self.assertEqual(
+            worktree.project_rows(projects, []),
+            [("project", 0), ("worktrees", "/tmp/acme-api", 2, False), ("project", 3), ("project", 4), ("project", 5)],
+        )
+        # Déplié : les worktrees suivent la ligne de groupe.
+        self.assertEqual(
+            worktree.project_rows(projects, ["/tmp/acme-api"]),
+            [
+                ("project", 0),
+                ("worktrees", "/tmp/acme-api", 2, True),
+                ("project", 1),
+                ("project", 2),
+                ("project", 3),
+                ("project", 4),
+                ("project", 5),
+            ],
+        )
+        # Rail : une ligne par dépôt, worktrees compris (déplié ou non) ; l'orphelin garde la sienne.
+        self.assertEqual(worktree.rail_groups(projects), [[0, 1, 2], [3, 4], [5]])
+
+    def test_sync_worktrees_adds_new_and_reports_vanished(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = os.path.realpath(tmp)
+            main = os.path.join(base, "acme-api")
+            kept = os.path.join(base, "acme-api-kept")
+            fresh = os.path.join(base, "acme-api-agent")
+            dismissed = os.path.join(base, "acme-api-dismissed")
+            vanished = os.path.join(base, "acme-api-vanished")
+            other = os.path.join(base, "billing-worker-wt")
+            for d in (main, kept, fresh, dismissed):
+                os.mkdir(d)
+            projects = [
+                (main, None),
+                (kept, main),
+                (vanished, main),
+                (other, os.path.join(base, "billing-worker")),
+            ]
+            add, gone = worktree.sync_worktrees(main, [kept, fresh, dismissed], projects, [dismissed])
+            self.assertEqual(add, [fresh])
+            self.assertEqual(gone, [vanished])
 
     def test_insert_index_mode_and_filter_helpers(self):
         main = "/srv/acme-api"

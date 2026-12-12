@@ -24,7 +24,7 @@
           ];
           sidetty-tui = pkgs.rustPlatform.buildRustPackage {
             pname = "sidetty-tui";
-            version = "0.5.0";
+            version = "0.6.0";
             src = ./.;
 
             cargoRoot = "tui";

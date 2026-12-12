@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sidetty.gitrepo import Repo, parse_decorations, parse_status, run_git
+from sidetty.git import Repo, parse_decorations, parse_status, run_git
 
 
 class ParseStatusTest(unittest.TestCase):

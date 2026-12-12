@@ -12,7 +12,8 @@ import tempfile
 import time
 import unittest
 
-from sidetty import agent_cli, agents, i18n
+from sidetty.agents import cli as agent_cli
+from sidetty import agents, i18n
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_ROOT = REPO_ROOT / "tests" / "fixtures" / "agents"

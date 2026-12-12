@@ -1,0 +1,161 @@
+# Branches locales sous chaque dépôt, dans la liste des projets. Vérifié des deux côtés :
+# tui/src/git/mod.rs, tui/src/git/worktree.rs, tui/src/ui/branch_menu.rs et gtk/tests/test_branches.py.
+
+# Lecture de `git for-each-ref --sort=-committerdate --format=<LOCAL_BRANCHES_FORMAT> refs/heads`,
+# lancé dans le dossier du dépôt (`repo`) : champs séparés par NUL (refname, HEAD, worktreepath,
+# date), une branche par ligne. `worktree` vide : la branche n'est ouverte dans aucun autre
+# dossier (le dossier du dépôt n'est pas un worktree de sa propre branche).
+
+[[parse]]
+name = "branche du dossier, branche d'un worktree, branche libre"
+repo = "/srv/acme-api"
+output = "refs/heads/main\u0000*\u0000/srv/acme-api\u00001700000300\nrefs/heads/feat/login\u0000 \u0000/srv/acme-api.feat-login\u00001700000200\nrefs/heads/old\u0000 \u0000\u00001600000000\n"
+expected = [
+    { name = "main", current = true, worktree = "", date = 1700000300 },
+    { name = "feat/login", current = false, worktree = "/srv/acme-api.feat-login", date = 1700000200 },
+    { name = "old", current = false, worktree = "", date = 1600000000 },
+]
+
+[[parse]]
+name = "nom tiré de refname : un tag homonyme ne change rien"
+repo = "/srv/acme-api"
+output = "refs/heads/v1\u0000 \u0000\u00001700000000\nrefs/heads/main\u0000*\u0000/srv/acme-api\u00001600000000\n"
+expected = [
+    { name = "v1", current = false, worktree = "", date = 1700000000 },
+    { name = "main", current = true, worktree = "", date = 1600000000 },
+]
+
+[[parse]]
+name = "HEAD détachée : aucune branche courante"
+repo = "/srv/acme-api"
+output = "refs/heads/main\u0000 \u0000\u00001700000000\nrefs/heads/dev\u0000 \u0000\u00001600000000\n"
+expected = [
+    { name = "main", current = false, worktree = "", date = 1700000000 },
+    { name = "dev", current = false, worktree = "", date = 1600000000 },
+]
+
+# Noms acceptés par `git update-ref` : gardés tels quels. Ils ne passent jamais par un shell, et les
+# commandes git les reçoivent après `--`, pour qu'un nom en tiret ne soit pas lu comme une option.
+[[parse]]
+name = "noms piégés gardés tels quels"
+repo = "/srv/acme-api"
+output = "refs/heads/--orphan=evil\u0000 \u0000\u00001700000005\nrefs/heads/-x\u0000 \u0000\u00001700000004\nrefs/heads/x`id`\u0000 \u0000\u00001700000003\nrefs/heads/a|b&c>d\u0000 \u0000\u00001700000002\nrefs/heads/rtl/‮gnp.exe\u0000 \u0000\u00001700000001\n"
+expected = [
+    { name = "--orphan=evil", current = false, worktree = "", date = 1700000005 },
+    { name = "-x", current = false, worktree = "", date = 1700000004 },
+    { name = "x`id`", current = false, worktree = "", date = 1700000003 },
+    { name = "a|b&c>d", current = false, worktree = "", date = 1700000002 },
+    { name = "rtl/‮gnp.exe", current = false, worktree = "", date = 1700000001 },
+]
+
+[[parse]]
+name = "lignes ignorées : autre espace de noms, champs manquants, nom vide ; date illisible = 0"
+repo = "/srv/acme-api"
+output = "refs/remotes/origin/main\u0000 \u0000\u00001700000000\nrefs/heads/short\u0000 \nrefs/heads/\u0000 \u0000\u00001700000000\nrefs/heads/ok\u0000 \u0000\u0000abc\n\n"
+expected = [
+    { name = "ok", current = false, worktree = "", date = 0 },
+]
+
+# Lignes de la liste des projets. `projects` : [chemin, dépôt dont il est un worktree ("" : aucun)].
+# `branches` : branches locales de chaque dépôt ouvert à sa racine, dans l'ordre affiché.
+# Lignes attendues : ["project", indice], ["worktrees", dépôt, nombre, déplié],
+# ["branches", dépôt, nombre, déplié] ou ["branch", dépôt, nom].
+
+[[rows]]
+name = "branches repliées après les worktrees ; une seule branche : pas de ligne"
+projects = [["/srv/acme-api", ""], ["/srv/acme-api.a", "/srv/acme-api"], ["/srv/acme-api.b", "/srv/acme-api"], ["/srv/notes", ""]]
+expanded = []
+expanded_branches = []
+branches = { "/srv/acme-api" = ["main", "feat/login", "old"], "/srv/notes" = ["main"] }
+rows = [
+    ["project", 0],
+    ["worktrees", "/srv/acme-api", 2, false],
+    ["branches", "/srv/acme-api", 3, false],
+    ["project", 3],
+]
+
+[[rows]]
+name = "worktrees et branches dépliés"
+projects = [["/srv/acme-api", ""], ["/srv/acme-api.a", "/srv/acme-api"], ["/srv/acme-api.b", "/srv/acme-api"], ["/srv/notes", ""]]
+expanded = ["/srv/acme-api"]
+expanded_branches = ["/srv/acme-api"]
+branches = { "/srv/acme-api" = ["main", "feat/login", "old"] }
+rows = [
+    ["project", 0],
+    ["worktrees", "/srv/acme-api", 2, true],
+    ["project", 1],
+    ["project", 2],
+    ["branches", "/srv/acme-api", 3, true],
+    ["branch", "/srv/acme-api", "main"],
+    ["branch", "/srv/acme-api", "feat/login"],
+    ["branch", "/srv/acme-api", "old"],
+    ["project", 3],
+]
+
+[[rows]]
+name = "un seul worktree (sans ligne de groupe), puis les branches dépliées"
+projects = [["/srv/acme-api", ""], ["/srv/acme-api.a", "/srv/acme-api"]]
+expanded = []
+expanded_branches = ["/srv/acme-api"]
+branches = { "/srv/acme-api" = ["main", "-x"] }
+rows = [
+    ["project", 0],
+    ["project", 1],
+    ["branches", "/srv/acme-api", 2, true],
+    ["branch", "/srv/acme-api", "main"],
+    ["branch", "/srv/acme-api", "-x"],
+]
+
+[[rows]]
+name = "branches d'un dossier absent de la liste, ou d'un worktree : ignorées"
+projects = [["/srv/acme-api.a", "/srv/acme-api"], ["/srv/notes", ""]]
+expanded = []
+expanded_branches = ["/srv/gone"]
+branches = { "/srv/gone" = ["main", "dev"] }
+rows = [
+    ["project", 0],
+    ["project", 1],
+]
+
+# Menu d'une branche ; sa première entrée est l'action d'un clic ou d'Entrée sur la ligne.
+# `state` : "current" (branche du dossier du dépôt), "worktree" (ouverte dans un worktree) ou
+# "free" (ouverte nulle part).
+
+[[menu]]
+state = "current"
+expected = ["open-project"]
+
+[[menu]]
+state = "worktree"
+expected = ["open-worktree"]
+
+[[menu]]
+state = "free"
+expected = ["new-worktree", "switch"]
+
+# Nom affiché : caractères de contrôle (C0, DEL, C1) et de sens de lecture remplacés par U+FFFD,
+# pour qu'aucun nom ne se fasse passer pour un autre ni ne pilote le terminal.
+
+[[display]]
+raw = "feat/login"
+shown = "feat/login"
+
+[[display]]
+raw = "rtl/‮gnp.exe"
+shown = "rtl/�gnp.exe"
+
+[[display]]
+raw = "a⁦b⁩c‏d؜e"
+shown = "a�b�c�d�e"
+
+[[display]]
+raw = "csi\u009b31m\u007fbell\u0007"
+shown = "csi�31m�bell�"
+
+[[display]]
+raw = "x`id`|a&b>c"
+shown = "x`id`|a&b>c"
+
+[[display]]
+raw = "café/ünï"
+shown = "café/ünï"

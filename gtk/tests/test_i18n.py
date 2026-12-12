@@ -18,11 +18,11 @@ FRENCH_ACCENTS_RE = re.compile(r"[àâäæçéèêëîïôöœùûüÿÀÂÄÆÇ
 
 
 def _extract_python_keys():
-    """Extrait les clés utilisées dans gtk/sidetty/*.py via ast."""
+    """Extrait les clés utilisées dans gtk/sidetty (sous-paquets compris) via ast."""
     keys = set()
     invalid = []
 
-    for path in sorted(GTK_SRC_DIR.glob("*.py")):
+    for path in sorted(GTK_SRC_DIR.rglob("*.py")):
         if path.name == "i18n.py":
             continue
         source = path.read_text(encoding="utf-8")
@@ -199,13 +199,13 @@ def _skip_rust_non_code(src, pos):
 
 
 def _extract_rust_keys():
-    """Extrait les clés utilisées dans tui/src/*.rs."""
+    """Extrait les clés utilisées dans tui/src (dossiers compris)."""
     keys = set()
     invalid = []
     call_re = re.compile(r"(tr_n|trf|tr|n_)\s*\(")
     ident_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-    for path in sorted(TUI_SRC_DIR.glob("*.rs")):
+    for path in sorted(TUI_SRC_DIR.rglob("*.rs")):
         if path.name == "i18n.rs":
             continue
         src = path.read_text(encoding="utf-8")

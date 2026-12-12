@@ -1,4 +1,4 @@
-"""Tests de l'écriture ciblée de config.toml (mêmes cas que tui/src/config.rs, sans gi)."""
+"""Tests de l'écriture ciblée de config.toml (mêmes cas que tui/src/config/mod.rs, sans gi)."""
 
 import os
 from pathlib import Path
@@ -7,7 +7,7 @@ import tempfile
 import tomllib
 import unittest
 
-from sidetty import config_edit
+from sidetty.config import edit as config_edit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_FIXTURES = REPO_ROOT / "tests" / "fixtures" / "config"

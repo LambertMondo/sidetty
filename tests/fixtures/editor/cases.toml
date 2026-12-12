@@ -1,5 +1,5 @@
 # Cas partagés de l'ouverture dans l'éditeur.
-# Vérifiés à l'identique par tui/src/editor.rs et gtk/tests/test_editor.py.
+# Vérifiés à l'identique par tui/src/files/editor.rs et gtk/tests/test_editor.py.
 
 # --- Choix de l'éditeur -----------------------------------------------------
 # `config` : valeur de `editor` dans config.toml (déjà découpée) ; `visual` et `env_editor` :

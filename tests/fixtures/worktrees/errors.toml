@@ -1,6 +1,6 @@
 # Erreurs de `git worktree add` / `git worktree remove`, reconnues pour être expliquées en clair.
 # Messages réels de git 2.53 (en anglais avec LC_ALL=C, en français avec une locale fr_FR), chemins
-# remplacés par des chemins fictifs. Vérifiés à l'identique par tui/src/worktree.rs et
+# remplacés par des chemins fictifs. Vérifiés à l'identique par tui/src/git/worktree.rs et
 # gtk/tests/test_worktree.py. `kind` absent = message inconnu (affiché tel quel) ; `value` = chemin
 # ou nom extrait du message.
 

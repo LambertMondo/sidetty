@@ -1,11 +1,11 @@
-"""Tests de sidetty.files (mêmes scénarios que tui/src/files.rs, sans gi)."""
+"""Tests de sidetty.files (mêmes scénarios que tui/src/files/mod.rs, sans gi)."""
 
 import os
 import subprocess
 import tempfile
 import unittest
 
-from sidetty import files, gitrepo
+from sidetty import files, git as gitrepo
 
 
 def _write(path, content=""):
@@ -114,7 +114,12 @@ class FilesTest(unittest.TestCase):
             _write(os.path.join(root, "deleted.md"), "# del")
             _write(os.path.join(root, "ignored.md"), "# ign")
             _write(os.path.join(root, "notes.txt"), "txt")
-            _git(root, "add", ".gitignore", "old.md", "deleted.md")
+            # Dossiers cachés (skills d'outils d'IA, .github) : absents de l'onglet, suivis ou non.
+            os.makedirs(os.path.join(root, ".agents", "skills", "review"))
+            _write(os.path.join(root, ".agents", "skills", "review", "SKILL.md"), "# skill")
+            os.makedirs(os.path.join(root, ".github"))
+            _write(os.path.join(root, ".github", "release-notes.md"), "# notes")
+            _git(root, "add", ".gitignore", "old.md", "deleted.md", ".github/release-notes.md")
             _git(root, "commit", "-q", "-m", "init")
             os.remove(os.path.join(root, "deleted.md"))
 
@@ -131,6 +136,9 @@ class FilesTest(unittest.TestCase):
             _write(os.path.join(ng, "node_modules", "pkg", "readme.md"), "skip")
             _write(os.path.join(ng, "target", "out.md"), "skip")
             _write(os.path.join(ng, "docs", "guide.markdown"), "ok")
+            os.makedirs(os.path.join(ng, ".claude", "agents"))
+            _write(os.path.join(ng, ".claude", "agents", "reviewer.md"), "skip")
+            _write(os.path.join(ng, "docs", ".draft.md"), "skip")
 
             md_nogit = files.list_markdown_files(ng, False)
             self.assertEqual([m.rel_path for m in md_nogit], ["docs/guide.markdown"])

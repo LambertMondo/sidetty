@@ -66,6 +66,12 @@ try {
     assert.ok(fs.existsSync(path.join(outDir, name, "LICENSE")));
   }
 
+  // The package installs only `sidetty-tui`: the `sidetty` command belongs to the desktop app
+  // (install-gtk.sh), and a second one would shadow it depending on PATH order. With a single bin
+  // entry, `npx sidetty` still runs it.
+  const mainBin = JSON.parse(fs.readFileSync(path.join(outDir, "sidetty", "package.json"), "utf8")).bin;
+  assert.deepEqual(Object.keys(mainBin), ["sidetty-tui"], "npm package must only install sidetty-tui");
+
   // Wire up node_modules layout like npm does and execute wrapper
   const nm = path.join(outDir, "sidetty", "node_modules");
   fs.mkdirSync(nm, { recursive: true });

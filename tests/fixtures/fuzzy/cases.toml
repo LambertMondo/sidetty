@@ -1,5 +1,5 @@
 # Cas partagés de correspondance approximative (fuzzy) pour l'ouverture rapide.
-# Vérifiés à l'identique par tui/src/fuzzy.rs et gtk/tests/test_fuzzy.py.
+# Vérifiés à l'identique par tui/src/files/fuzzy.rs et gtk/tests/test_fuzzy.py.
 
 [[case]]
 name = "saisie vide trie par longueur puis ordre alphabétique"

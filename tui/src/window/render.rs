@@ -18,7 +18,7 @@ use ratatui::layout::Position;
 use ratatui::style::{Color, Modifier};
 use unicode_width::UnicodeWidthStr;
 
-use crate::themes::Theme;
+use crate::config::themes::Theme;
 
 use super::backend::WindowBackend;
 use super::glyphs::{draw_procedural, Canvas};
@@ -507,7 +507,50 @@ impl Renderer {
         }
     }
 
+    /// Rasterise `symbol` pour une case de `cell_w` px de large. Un glyphe plus grand que la case
+    /// (souvent un symbole pris dans une police de secours, comme `●` ou `❯`) est réduit puis
+    /// centré, au lieu d'être coupé au bord de la case.
     fn rasterize_symbol(&mut self, symbol: &str, bold: bool, italic: bool, cell_w: usize) -> Vec<RasterPiece> {
+        let w = cell_w as i32;
+        let h = self.cell_h as i32;
+        let mut pieces = self.rasterize_symbol_scaled(symbol, bold, italic, cell_w, 1.0);
+        let Some((x0, y0, x1, y1)) = pieces_bbox(&pieces) else { return pieces };
+        if x0 >= 0 && x1 <= w && y0 >= 0 && y1 <= h {
+            return pieces;
+        }
+        // Un débord d'un pixel ou deux (italique, gras synthétique) est seulement décalé.
+        let tol = (w / 8).max(1);
+        let center_y = (y0 + y1) as f32 / 2.0;
+        let mut bbox = (x0, y0, x1, y1);
+        if x1 - x0 > w + tol || y1 - y0 > h {
+            let mut scale = (w as f32 / (x1 - x0) as f32).min(h as f32 / (y1 - y0) as f32);
+            for _ in 0..3 {
+                let scaled = self.rasterize_symbol_scaled(symbol, bold, italic, cell_w, scale);
+                let Some(b) = pieces_bbox(&scaled) else { break };
+                pieces = scaled;
+                bbox = b;
+                if b.2 - b.0 <= w && b.3 - b.1 <= h {
+                    break;
+                }
+                scale *= 0.92;
+            }
+        }
+        let (x0, y0, x1, y1) = bbox;
+        let dx = if x0 >= 0 && x1 <= w { 0 } else { (w - (x1 - x0)) / 2 - x0 };
+        let mut dy = (center_y - (y0 + y1) as f32 / 2.0).round() as i32;
+        if y0 + dy < 0 {
+            dy = -y0;
+        } else if y1 + dy > h {
+            dy = (h - y1).max(-y0);
+        }
+        for piece in &mut pieces {
+            piece.x += dx;
+            piece.y += dy;
+        }
+        pieces
+    }
+
+    fn rasterize_symbol_scaled(&mut self, symbol: &str, bold: bool, italic: bool, cell_w: usize, scale: f32) -> Vec<RasterPiece> {
         let use_bold_face = bold && self.has_bold_face;
         let synthetic_bold = bold && !self.has_bold_face;
         let use_italic_face = italic && self.has_italic_face;
@@ -522,7 +565,7 @@ impl Renderer {
         for run in buf.layout_runs() {
             let baseline = run.line_y.round() as i32;
             for glyph in run.glyphs {
-                let physical = glyph.physical((0.0, 0.0), 1.0);
+                let physical = glyph.physical((0.0, 0.0), scale);
                 let Some(img) = self.swash_cache.get_image(&mut self.font_system, physical.cache_key).as_ref() else {
                     continue;
                 };
@@ -687,6 +730,17 @@ impl Renderer {
             self.pixels[y * w + (w - 1)] = packed;
         }
     }
+}
+
+/// Rectangle `(x0, y0, x1, y1)` couvert par les morceaux d'un glyphe, relatif à la case.
+fn pieces_bbox(pieces: &[RasterPiece]) -> Option<(i32, i32, i32, i32)> {
+    pieces.iter().fold(None, |acc, p| {
+        let b = (p.x, p.y, p.x + p.width as i32, p.y + p.height as i32);
+        Some(match acc {
+            None => b,
+            Some((x0, y0, x1, y1)) => (x0.min(b.0), y0.min(b.1), x1.max(b.2), y1.max(b.3)),
+        })
+    })
 }
 
 fn is_skip_cell(cell: &Cell) -> bool {
@@ -891,4 +945,24 @@ fn embolden_mask(src: &[u8], w: usize, h: usize) -> (usize, Vec<u8>) {
         }
     }
     (new_w, dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Les symboles souvent absents de la police monospace (pris dans une police de secours plus
+    /// large) doivent tenir entiers dans leur case au lieu d'être coupés.
+    #[test]
+    fn fallback_symbols_fit_in_their_cell() {
+        let mut r = Renderer::new(None, 1.0, 1.0);
+        let (w, h) = (r.cell_w as i32, r.cell_h as i32);
+        let tol = (w / 8).max(1);
+        for symbol in ["●", "◐", "✳", "❯", "⏺", "M", "g"] {
+            let pieces = r.rasterize_symbol(symbol, false, false, r.cell_w);
+            let Some((x0, y0, x1, y1)) = pieces_bbox(&pieces) else { continue };
+            assert!(x0 >= 0 && x1 <= w + tol, "{symbol} déborde en largeur : {x0}..{x1} pour {w} px");
+            assert!(y0 >= 0 && y1 <= h, "{symbol} déborde en hauteur : {y0}..{y1} pour {h} px");
+        }
+    }
 }

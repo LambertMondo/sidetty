@@ -1,6 +1,6 @@
 [project]
 name = "sidetty"
-version = "0.5.0"
+version = "0.6.0"
 description = "sidetty desktop app: a lightweight terminal with your projects and their git tree on the side (GTK 4 + VTE)"
 readme = "README.md"
 license = "MIT"
@@ -16,8 +16,8 @@ sidetty = "sidetty.__main__:main"
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["sidetty"]
+[tool.setuptools.packages.find]
+include = ["sidetty", "sidetty.*"]
 
 [tool.setuptools.package-data]
 sidetty = ["data/*.css", "data/themes.toml", "data/helix.toml", "data/i18n/*", "data/icons/hicolor/scalable/*/*.svg"]

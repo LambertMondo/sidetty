@@ -8,6 +8,7 @@
 //! - plein écran (`F11`), zoom police (`Ctrl++`/`-`/`0`), IME/accents et HiDPI fractionnaire.
 
 mod backend;
+pub mod desktop;
 mod glyphs;
 mod input;
 mod render;
@@ -29,14 +30,12 @@ use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-use winit::window::{CursorIcon, Fullscreen, Icon, UserAttentionType, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowAttributes, WindowId};
 
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
-#[cfg(target_os = "linux")]
-use winit::platform::x11::WindowAttributesExtX11;
 
-use crate::app::{App, AppEvent};
+use crate::app::{App, AppEvent, WindowRequest};
 use crate::config::Settings;
 use crate::util;
 
@@ -119,6 +118,8 @@ struct WindowState {
     last_cursor_icon: CursorIcon,
     last_logical_size: (u32, u32),
     maximized: bool,
+    /// Session Wayland : le compositeur fournit le menu de la fenêtre (`show_window_menu`).
+    wayland: bool,
 }
 
 struct WindowApp {
@@ -174,22 +175,26 @@ impl WindowApp {
             .with_min_inner_size(LogicalSize::new(MIN_WINDOW_W, MIN_WINDOW_H))
             .with_maximized(init_max);
 
-        if let Some(icon) = build_window_icon() {
+        if let Some(icon) = desktop::window_icon() {
             attrs = attrs.with_window_icon(Some(icon));
         }
 
+        // app_id Wayland, et `WM_CLASS` X11 (classe `APP_ID`, instance `sidetty-tui`) : le bureau
+        // y retrouve l'entrée `.desktop` installée par `desktop::install` et son icône. Un seul
+        // appel : Wayland et X11 partagent ce réglage, un second appel remplacerait le premier.
         #[cfg(target_os = "linux")]
         {
-            attrs = WindowAttributesExtWayland::with_name(attrs, "io.github.LambertMondo.Sidetty", "sidetty-tui");
-            attrs = WindowAttributesExtX11::with_name(attrs, "sidetty-tui", "Sidetty");
+            attrs = WindowAttributesExtWayland::with_name(attrs, desktop::APP_ID, "sidetty-tui");
         }
 
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
         window.set_ime_allowed(true);
 
         // Active le presse-papiers Wayland natif (`wl_data_device`) si on est sur Wayland.
+        let mut wayland = false;
         if let Ok(handle) = window.display_handle() {
             if let RawDisplayHandle::Wayland(wl) = handle.as_raw() {
+                wayland = true;
                 unsafe { util::init_wayland_clipboard(wl.display.as_ptr()) };
             }
         }
@@ -225,7 +230,9 @@ impl WindowApp {
             last_cursor_icon: CursorIcon::Default,
             last_logical_size: (init_w, init_h),
             maximized: init_max,
+            wayland,
         });
+        self.app.window_maximized = init_max;
 
         self.app.dirty = true;
         self.draw_frame();
@@ -255,6 +262,7 @@ impl WindowApp {
         let maximized = st.window.is_maximized();
         let fullscreen = st.window.fullscreen().is_some();
         st.maximized = maximized;
+        self.app.window_maximized = maximized;
         if !maximized && !fullscreen {
             let logical = phys.to_logical::<u32>(st.window.scale_factor());
             if logical.width >= 400 && logical.height >= 260 {
@@ -297,6 +305,16 @@ impl WindowApp {
 
     fn draw_frame(&mut self) {
         let Some(st) = self.state.as_mut() else { return };
+        match self.app.take_window_request() {
+            Some(WindowRequest::Minimize) => st.window.set_minimized(true),
+            Some(WindowRequest::ToggleMaximize) => st.window.set_maximized(!st.window.is_maximized()),
+            Some(WindowRequest::Focus) => st.window.focus_window(),
+            Some(WindowRequest::ToggleFullscreen) => {
+                let next = if st.window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) };
+                st.window.set_fullscreen(next);
+            }
+            None => {}
+        }
         let _ = st.terminal.draw(|f| self.app.render(f));
 
         let title = self.app.window_title();
@@ -569,6 +587,19 @@ impl ApplicationHandler<AppEvent> for WindowApp {
                         return;
                     }
                 }
+                // Clic droit sur un espace vide : menu de la fenêtre du bureau (Wayland), sinon le
+                // petit menu de sidetty (X11, où winit ne sait pas demander celui du bureau).
+                if state == ElementState::Pressed
+                    && cbtn == MouseButton::Right
+                    && self.app.is_window_drag_cell(col, row, total_rows)
+                {
+                    if st.wayland {
+                        st.window.show_window_menu(self.cursor_px);
+                    } else {
+                        self.app.open_window_menu(col, row);
+                    }
+                    return;
+                }
 
                 let kind = match state {
                     ElementState::Pressed => {
@@ -684,63 +715,6 @@ fn notify_ready(ready_fd: &mut Option<i32>, status: Result<(), &str>) {
     };
     let _ = file.write_all(msg.as_bytes());
     let _ = file.flush();
-}
-
-/// Petite icône RGBA 32×32 (style Sidetty : fond sombre, sidebar violette, terminal cyan/orange)
-/// utilisée pour X11 et les compositeurs qui n'associent pas encore l'icône via `.desktop`.
-fn build_window_icon() -> Option<Icon> {
-    const N: usize = 32;
-    let mut rgba = vec![0u8; N * N * 4];
-    let set = |buf: &mut [u8], x: usize, y: usize, c: [u8; 4]| {
-        let i = (y * N + x) * 4;
-        buf[i..i + 4].copy_from_slice(&c);
-    };
-    for y in 0..N {
-        for x in 0..N {
-            // Coins légèrement arrondis (rayon 5 px).
-            let dx = if x < 5 { 5 - x } else if x >= N - 5 { x - (N - 6) } else { 0 };
-            let dy = if y < 5 { 5 - y } else if y >= N - 5 { y - (N - 6) } else { 0 };
-            if dx * dx + dy * dy > 26 {
-                continue;
-            }
-            let bg = if x == 0 || y == 0 || x == N - 1 || y == N - 1 {
-                [0x48, 0x45, 0x56, 0xff]
-            } else if x < 10 {
-                [0x28, 0x24, 0x38, 0xff]
-            } else {
-                [0x1d, 0x1d, 0x20, 0xff]
-            };
-            set(&mut rgba, x, y, bg);
-        }
-    }
-    // Séparateur sidebar | terminal
-    for y in 2..(N - 2) {
-        set(&mut rgba, 10, y, [0x4b, 0x46, 0x5c, 0xff]);
-    }
-    // Pastilles git dans la sidebar
-    for &(y, c) in &[
-        (8usize, [0x8b, 0x5c, 0xf6, 0xff]),
-        (14, [0x2e, 0xc2, 0x7e, 0xff]),
-        (20, [0xf5, 0xc2, 0x11, 0xff]),
-    ] {
-        for dy in 0..3 {
-            for dx in 0..4 {
-                set(&mut rgba, 3 + dx, y + dy, c);
-            }
-        }
-    }
-    // Invite « >_ » dans le terminal (cyan + orange)
-    for i in 0..5 {
-        set(&mut rgba, 14 + i, 10 + i, [0x33, 0xc7, 0xde, 0xff]);
-        set(&mut rgba, 14 + i, 18 - i, [0x33, 0xc7, 0xde, 0xff]);
-        set(&mut rgba, 15 + i, 10 + i, [0x33, 0xc7, 0xde, 0xff]);
-        set(&mut rgba, 15 + i, 18 - i, [0x33, 0xc7, 0xde, 0xff]);
-    }
-    for x in 22..28 {
-        set(&mut rgba, x, 18, [0xf9, 0x73, 0x16, 0xff]);
-        set(&mut rgba, x, 19, [0xf9, 0x73, 0x16, 0xff]);
-    }
-    Icon::from_rgba(rgba, N as u32, N as u32).ok()
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 [package]
 name = "sidetty-tui"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "The terminal in the middle. Git on the side — a lightweight Linux workspace for coding agents and shell-first workflows."
 license = "MIT"

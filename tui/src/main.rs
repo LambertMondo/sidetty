@@ -4,36 +4,19 @@
 //! graphique native sans barre de titre ; en SSH, en console Linux ou avec `--tty`,
 //! tourne directement dans le terminal courant.
 
-mod agent_cli;
 mod agents;
 mod app;
 mod config;
-mod diff;
-mod diff_view;
-mod editor;
 mod files;
-mod fuzzy;
 mod git;
-mod graph;
-mod highlight;
 mod i18n;
-mod keys;
 mod launch;
-mod layout;
-mod links;
-mod logo;
-mod markdown;
-mod pane;
-mod project_menu;
-mod search;
-mod setup;
-mod state;
-mod themes;
+mod terminal;
+mod text;
 mod ui;
 mod util;
 #[cfg(feature = "window")]
 mod window;
-mod worktree;
 
 use std::io::stdout;
 use std::path::PathBuf;
@@ -83,7 +66,7 @@ fn main() -> std::io::Result<()> {
     if args.first().map(String::as_str) == Some("agent") {
         // Traité avant `-h/--help`, avant `scrub_environment()` et sans initialiser le terminal :
         // l'environnement de la commande enveloppée reste intact.
-        std::process::exit(agent_cli::run(&args[1..]));
+        std::process::exit(agents::cli::run(&args[1..]));
     }
 
     let opts = match launch::parse_args(&args) {
@@ -107,6 +90,27 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
 
+    // Lancé depuis un terminal de sidetty, sans `--window`/`--tty`, là où il ouvrirait sa propre
+    // fenêtre : l'instance hôte demande s'il faut plutôt le lancer dans ce terminal.
+    #[cfg(feature = "window")]
+    let mut opts = opts;
+    #[cfg(feature = "window")]
+    if opts.mode == RunMode::Auto && !opts.foreground && opts.ready_fd.is_none() && launch::has_local_display() {
+        if let Some(socket) = std::env::var_os(launch::nested::ENV_VAR).filter(|v| !v.is_empty()) {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| util::home_dir());
+            let dirs = launch::nested::requested_dirs(&opts.dirs, &cwd);
+            let wait = || eprintln!("{}", i18n::tr("sidetty : choisis dans sidetty où le lancer…"));
+            match launch::nested::ask(std::path::Path::new(&socket), &dirs, wait) {
+                Some(launch::nested::Choice::Here) => opts.mode = RunMode::Tty,
+                Some(launch::nested::Choice::Cancel) => {
+                    eprintln!("{}", i18n::tr("sidetty : annulé."));
+                    return Ok(());
+                }
+                Some(launch::nested::Choice::Window) | None => {}
+            }
+        }
+    }
+
     // Détecté AVANT `scrub_environment()` pour savoir si on tourne dans un shell autonome,
     // dans un IDE, tmux ou Sidetty lui-même.
     #[cfg(feature = "window")]
@@ -120,6 +124,9 @@ fn main() -> std::io::Result<()> {
             RunMode::Auto => launch::has_local_display(),
         };
         if want_window {
+            // Avant d'ouvrir la fenêtre : le bureau doit déjà connaître son entrée `.desktop`
+            // pour lui donner l'icône de sidetty.
+            window::desktop::install();
             if !opts.foreground && caller.is_tty {
                 match launch::spawn_detached_window(&opts.dirs, caller, opts.close_terminal) {
                     DetachOutcome::Launched { close_parent } => {

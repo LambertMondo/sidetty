@@ -1,8 +1,8 @@
-"""Tests de la coloration de l'aperçu (mêmes couleurs que tui/src/highlight.rs, sans gi)."""
+"""Tests de la coloration de l'aperçu (mêmes couleurs que tui/src/text/highlight.rs, sans gi)."""
 
 import unittest
 
-from sidetty import highlight
+from sidetty.text import highlight
 
 
 @unittest.skipUnless(highlight.AVAILABLE, "Pygments absent")

@@ -1,4 +1,4 @@
-# Modèle d'un diff unifié, vérifié des deux côtés : tui/src/diff.rs et gtk/sidetty/diff_model.py.
+# Modèle d'un diff unifié, vérifié des deux côtés : tui/src/git/diff.rs et gtk/sidetty/git/diff.py.
 # Lignes attendues : [type, ancien numéro, nouveau numéro, texte] ; 0 = pas de numéro. Pour les
 # lignes de code, le texte est sans le signe, tabulations remplacées par 4 espaces.
 # Parties modifiées : positions en caractères [début, fin[ ; `old`/`new` absents = aucune.

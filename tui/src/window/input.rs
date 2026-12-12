@@ -12,7 +12,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, ResizeDirection};
 
 use crate::app::{App, Modal};
-use crate::layout::Dir;
+use crate::terminal::layout::Dir;
 
 /// Action gérée directement par la fenêtre hôte (comme le ferait un émulateur de terminal).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
