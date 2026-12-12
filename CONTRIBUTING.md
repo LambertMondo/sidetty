@@ -83,6 +83,10 @@ For scripts or automated tests that drive the UI with a fresh temporary
 configuration directory, export `SIDETTY_NO_SETUP=1` so the first-run setup
 assistant does not intercept input.
 
+Users get the desktop app from the release archive that `python3 gtk/package.py`
+builds (the CI builds it on every push): it holds the files of `gtk/sidetty/`
+tracked by git, so a new data file ships as soon as git tracks it.
+
 Please keep pull requests focused, describe how you tested them, and include a
 screenshot for visual changes.
 
@@ -197,6 +201,11 @@ cargo test
 Pour les scripts ou tests automatisés qui pilotent l'interface avec un dossier
 de configuration temporaire neuf, exporte `SIDETTY_NO_SETUP=1` afin que
 l'assistant de premier lancement n'intercepte pas les entrées.
+
+Les utilisateurs reçoivent l'application de bureau dans l'archive de release que
+construit `python3 gtk/package.py` (la CI la construit à chaque push) : elle
+contient les fichiers de `gtk/sidetty/` suivis par git, donc un nouveau fichier de
+données y entre dès que git le suit.
 
 Merci de garder des pull requests ciblées, de décrire comment tu les as testées et
 de joindre une capture pour les changements visuels.

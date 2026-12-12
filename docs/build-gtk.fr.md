@@ -44,6 +44,28 @@ Vérifier que tout est trouvé :
 /usr/bin/python3 -c 'import gi; gi.require_version("Gtk","4.0"); gi.require_version("Adw","1"); gi.require_version("Vte","3.91"); print("ok")'
 ```
 
+## Installer une release (recommandé)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh
+```
+
+L'installeur vérifie les dépendances ci-dessus, puis télécharge seulement
+l'application de bureau depuis la dernière release : `sidetty-gtk-vX.Y.Z.tar.gz`
+(environ 220 Ko, la même pour toutes les architectures) et son empreinte SHA-256.
+Il range l'application dans `~/.local/share/sidetty/desktop/vX.Y.Z` et ajoute la
+commande `sidetty` dans `~/.local/bin`, l'entrée du menu des applications et
+l'icône. Aucun droit root requis.
+
+- **Mettre à jour :** relance la même commande. Le bouton `Installer` de l'avis
+  de nouvelle version la tape pour toi. La version précédente reste jusqu'à la
+  mise à jour suivante, car elle tourne peut-être encore.
+- **Une version précise :** `SIDETTY_VERSION=v0.6.0` avant `sh`.
+- **Une archive déjà téléchargée :** `sh install-gtk.sh --archive sidetty-gtk-v0.6.0.tar.gz`
+  (vérifiée avec le fichier `.sha256` posé à côté).
+- **Désinstaller :** ajoute `-s -- --uninstall` après `sh`. Tes réglages restent
+  dans `~/.config/sidetty`.
+
 ## Lancer depuis les sources
 
 ```sh
@@ -55,7 +77,7 @@ cd sidetty/gtk
 `bin/sidetty` utilise toujours le Python du système (`/usr/bin/python3`), où
 PyGObject est installé, même si un virtualenv est actif dans ton shell.
 
-## Installer pour ton utilisateur
+## Installer depuis les sources
 
 ```sh
 ./install.sh
@@ -63,8 +85,14 @@ PyGObject est installé, même si un virtualenv est actif dans ton shell.
 
 Le script crée la commande `sidetty` dans `~/.local/bin`. C'est un lien vers les
 sources : un `git pull` suffit pour mettre à jour. Il ajoute aussi sidetty au
-menu des applications. Pour le retirer : `./install.sh --uninstall`. Tes réglages
-restent dans `~/.config/sidetty`.
+menu des applications. Il prend la place d'une release installée avec
+`install-gtk.sh`, et inversement. Pour le retirer : `./install.sh --uninstall`.
+Tes réglages restent dans `~/.config/sidetty`.
+
+`python3 gtk/package.py` construit l'archive de release et son empreinte dans
+`dist/`, à partir des fichiers suivis par git, thèmes et traductions partagés
+copiés dedans. Le workflow de release la lance pour chaque tag `v*` et refuse un
+tag qui n'est pas la version de l'application.
 
 ## En cas de problème
 
@@ -81,25 +109,26 @@ restent dans `~/.config/sidetty`.
 ```
 gtk/
   bin/sidetty        lanceur (Python du système)
-  install.sh         installation utilisateur : commande, entrée de menu, icône
+  install.sh         installation utilisateur : commande, entrée de menu, icône (aussi dans l'archive de release)
+  package.py         construit l'archive de release sidetty-gtk-vX.Y.Z.tar.gz
   data/              modèle d'entrée de menu
   sidetty/           le paquet Python
+    __main__.py      point d'entrée (`python3 -m sidetty`, `sidetty agent`)
     app.py           application GTK, raccourcis, aiguillage au premier lancement
     window.py        fenêtre, projets, rafraîchissement git, palette, thèmes
-    first_run.py     logique de l'assistant de premier lancement (sans gi)
-    config_edit.py   écriture ciblée de config.toml (sans gi)
-    setup_window.py  fenêtre GTK de l'assistant de premier lancement (6 étapes, aperçus en direct)
-    project_view.py  onglets d'un projet (terminaux, diffs)
-    terminal.py      terminal VTE, divisions, plein écran d'un panneau
-    git_panel.py     contrôle de source : branche, synchro, commit, modifications, onglets
-    files_panel.py   arborescence des fichiers et liste des documents Markdown
-    files.py         listage de dossiers, ignorés git, documents Markdown, lecture d'aperçu
-    markdown.py      analyseur Markdown (bibliothèque standard) vers le modèle commun
-    md_view.py       colonne d'aperçu (rendu Markdown et texte brut)
-    graph_view.py    graphe des commits
-    gitrepo.py       appels à git et analyse de leurs sorties
-    palette.py       palette de commandes
-    themes.py        lit ../../themes/themes.toml
-    i18n.py          lit ../../i18n/ (traductions et consignes de commit)
-    logo.py          le logo dessiné dans les espaces vides
+    launch/          sidetty-tui lancé depuis un terminal de sidetty, nouvelles versions
+    config/          config.toml, état et sessions sauvegardés, thèmes, logique du premier lancement
+    git/             appels à git et analyse de leurs sorties, worktrees, couloirs du graphe, modèle de diff
+    agents/          découverte des agents et lanceur `sidetty agent`
+    files/           listage des fichiers, documents Markdown, ouverture rapide, recherche, éditeur
+    text/            analyseur Markdown vers le modèle commun, liens, coloration syntaxique
+    terminal/        historique des terminaux et suivi des commandes longues
+    ui/              widgets GTK : sidebar/, tabs/ (terminaux, agents, diffs, aperçu), dialogs/
+    i18n.py          lit data/i18n/ (traductions et consignes de commit)
+    util.py          tâches en arrière-plan et petits utilitaires GTK
+    data/            feuille de style, icônes, et liens vers les thèmes et traductions partagés
 ```
+
+Hors de `ui/`, seuls `app.py`, `window.py` et `util.py` importent GTK : les tests
+tournent sans. Voir [CONTRIBUTING.md](../CONTRIBUTING.md#organisation-du-code)
+pour les dossiers communs avec la version terminal.

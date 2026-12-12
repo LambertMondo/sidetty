@@ -67,6 +67,8 @@
 
 ### Installation
 
+Les deux versions s'installent séparément : chaque release publie `sidetty-tui` (un binaire par architecture) et l'application de bureau (`sidetty-gtk-v*.tar.gz`) dans des fichiers distincts, tu ne télécharges que celle que tu utilises.
+
 **Version Rust (`sidetty-tui`)** — binaires précompilés pour Linux `x86_64` et `aarch64` ([guide complet](docs/build-tui.fr.md) · [english](docs/build-tui.md)) :
 
 ```sh
@@ -100,12 +102,26 @@ sidetty-tui --version
 
 </details>
 
-**Application de bureau (`sidetty`)** - Ubuntu 24.04+ / Debian 13+ ([guide Fedora & Arch](docs/build-gtk.fr.md) · [english](docs/build-gtk.md)) :
+**Application de bureau (`sidetty`)** — une petite archive pour toutes les architectures ; GTK 4, libadwaita et VTE viennent de ta distribution ([guide complet, Fedora & Arch](docs/build-gtk.fr.md) · [english](docs/build-gtk.md)) :
+
 ```sh
+# Dépendances sur Ubuntu 24.04+ / Debian 13+
 sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91 python3-pygments
-git clone https://github.com/LambertMondo/sidetty.git
-cd sidetty/gtk && ./install.sh
+
+# Installation en 1 ligne (télécharge seulement l'application de bureau depuis la dernière release GitHub et vérifie l'empreinte SHA-256)
+curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh
+# Désinstaller : curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh -s -- --uninstall
 ```
+
+<details>
+<summary><strong>Lancer l'application de bureau depuis un clone (contributeurs)</strong></summary>
+
+```sh
+git clone https://github.com/LambertMondo/sidetty.git
+cd sidetty/gtk && ./install.sh   # la commande `sidetty` lance le clone : `git pull` la met à jour
+```
+
+</details>
 
 ## Utilisation et raccourcis
 
@@ -272,7 +288,7 @@ nested_launch = "ask"          # les deux versions : "ask", "here" ou "window"
 - **Recherche dans le projet (`rg`) :** la recherche dans le contenu (`Alt+Maj+M`) utilise [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) s'il est dans le `PATH`, sinon `git grep` dans les dépôts Git. Hors d'un dépôt Git, installe `rg` pour chercher dans les fichiers.
 - **Worktrees :** un worktree est une deuxième copie du projet sur une autre branche, pour travailler (ou lancer un agent) sans toucher à tes fichiers en cours. Chaque worktree Git s'ouvre comme un projet sidetty, indenté avec `⎇` sous son dépôt principal s'il est ouvert. Crée, ouvre ou supprime un worktree par un clic droit sur le projet, depuis la palette (`Projet : nouveau / ouvrir / supprimer le worktree…`) ou avec `Ctrl+W` dans la fenêtre des branches (`Entrée` sur une branche active ailleurs ouvre son worktree). Le dossier par défaut suit `<dépôt>.<branche>`, la suppression passe par `git worktree remove` sans `--force` et conserve la branche. Les worktrees créés hors de sidetty (par un agent ou en ligne de commande) apparaissent d'eux-mêmes sous leur dépôt, et ceux qui ont disparu sont retirés ; à partir de deux, ils se replient sous une ligne `worktrees (n)` (clic, `Entrée`, `→`/`←`). Un worktree retiré de la liste à la main reste masqué jusqu'à ce que tu le rouvres.
 - **Onglet Markdown :** les fichiers Markdown sont groupés par dossier (la racine du projet d'abord). Clique sur un dossier, ou utilise `→` et `←`, pour l'ouvrir ou le fermer ; une pastille verte signale un fichier modifié ces dernières minutes, même dans un dossier fermé. Les dossiers et fichiers cachés (dont le nom commence par un point, comme `.github/` ou les skills et agents des outils d'IA dans `.agents/` et `.claude/`) n'y figurent pas, pour ne pas noyer les documents du projet ; ouvre-les depuis l'onglet Fichiers ou l'ouverture rapide.
-- **Nouvelles versions :** une fois par jour au plus, sidetty demande à GitHub la dernière version publiée (une requête, hors du fil de l'interface ; le résultat est gardé dans `~/.config/sidetty/update-check.json`). Quand une version plus récente existe, une petite bulle en bas à droite propose `Installer`, `Nouveautés` et `Ignorer cette version` ; `×` la cache jusqu'au prochain lancement, et les mêmes actions restent dans la palette (`Mise à jour : …`). `Installer` ouvre un onglet de terminal avec la bonne commande déjà tapée, sans Entrée : l'installeur en une ligne, `npm install -g sidetty` ou `cargo binstall`/`cargo install` pour `sidetty-tui` selon la façon dont il a été installé, `git pull` puis `gtk/install.sh` pour l'application de bureau installée depuis un clone. Nix et les builds locaux n'ont que les notes de version. `check_updates = false` coupe la vérification.
+- **Nouvelles versions :** une fois par jour au plus, sidetty demande à GitHub la dernière version publiée (une requête, hors du fil de l'interface ; le résultat est gardé dans `~/.config/sidetty/update-check.json`). Quand une version plus récente existe, une petite bulle en bas à droite propose `Installer`, `Nouveautés` et `Ignorer cette version` ; `×` la cache jusqu'au prochain lancement, et les mêmes actions restent dans la palette (`Mise à jour : …`). `Installer` ouvre un onglet de terminal avec la bonne commande déjà tapée, sans Entrée : l'installeur en une ligne, `npm install -g sidetty` ou `cargo binstall`/`cargo install` pour `sidetty-tui` selon la façon dont il a été installé ; pour l'application de bureau, son installeur (`install-gtk.sh`) si elle vient d'une release, `git pull` puis `gtk/install.sh` si elle tourne depuis un clone. Nix et les builds locaux n'ont que les notes de version. `check_updates = false` coupe la vérification.
 - **sidetty dans sidetty :** lancer `sidetty-tui` depuis un terminal de sidetty, sur un bureau, n'ouvre plus une nouvelle fenêtre sans prévenir. Le sidetty en cours demande s'il faut le lancer dans ce terminal ou dans une nouvelle fenêtre, avec une case `Mémoriser ce choix` ; le choix est enregistré dans `config.toml` sous `nested_launch`, et la commande de palette `Réglages : sidetty dans sidetty, redemander à chaque fois` l'oublie. `--window` et `--tty` sautent la question, et sans bureau il se lance dans le terminal comme avant. L'application de bureau ne peut s'ouvrir que dans une fenêtre : elle ne pose pas la question.
 - **Notifications :** quand les terminaux d'un projet ont écrit pendant 10 secondes ou plus, puis se taisent alors que tu regardes ailleurs (un autre projet ou une autre fenêtre), typiquement un agent qui a fini ou qui attend une réponse, sidetty envoie une notification du bureau ; un clic dessus ouvre le projet. La fin d'une longue commande est annoncée de la même façon quand la fenêtre n'a pas le focus. La version terminal passe par `notify-send`, et n'envoie rien en SSH.
 - **Agents et protocole :** spécification complète du lanceur et du protocole fichiers dans [docs/agents.fr.md](docs/agents.fr.md) ([english](docs/agents.md)).
@@ -289,15 +305,16 @@ Les contributions sont les bienvenues - notamment les portages macOS/Windows de 
 <summary><strong>Organisation du dépôt</strong></summary>
 
 ```text
-gtk/         application de bureau (Python, GTK 4, libadwaita, VTE)
-tui/         version Rust (fenêtre native borderless + terminal TUI : ratatui, alacritty_terminal, winit)
-npm/         paquet npm/npx et scripts d'empaquetage binaire
-themes/      thèmes de couleurs partagés par les deux
-i18n/        traductions partagées par les deux
-tests/       données de test partagées (agents, Markdown, config.toml, liens, éditeur, fuzzy, recherche, worktrees, menu de projet)
-docs/        guides de compilation, protocole des agents, captures, logo
-install.sh   installateur Linux en 1 ligne (x86_64 et aarch64)
-flake.nix    Flake Nix pour sidetty-tui
+gtk/            application de bureau (Python, GTK 4, libadwaita, VTE)
+tui/            version Rust (fenêtre native borderless + terminal TUI : ratatui, alacritty_terminal, winit)
+npm/            paquet npm/npx et scripts d'empaquetage binaire
+themes/         thèmes de couleurs partagés par les deux
+i18n/           traductions partagées par les deux
+tests/          données de test partagées (agents, Markdown, config.toml, liens, éditeur, fuzzy, recherche, worktrees, menu de projet)
+docs/           guides de compilation, protocole des agents, captures, logo
+install.sh      installateur en 1 ligne de sidetty-tui (x86_64 et aarch64)
+install-gtk.sh  installateur en 1 ligne de l'application de bureau
+flake.nix       Flake Nix pour sidetty-tui
 ```
 
 </details>

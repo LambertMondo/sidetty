@@ -46,8 +46,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check install.sh syntax
-        run: sh -n install.sh
+      - name: Check installer syntax
+        run: |
+          sh -n install.sh
+          sh -n install-gtk.sh
+          sh -n gtk/install.sh
+      - name: Build the desktop app archive
+        run: python3 gtk/package.py --out-dir dist
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

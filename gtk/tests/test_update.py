@@ -71,6 +71,25 @@ class InstallCommandTest(unittest.TestCase):
             real = os.path.realpath(root)
             self.assertEqual(update.install_command(package), f"cd '{real}' && git pull --ff-only && ./gtk/install.sh")
 
+    def test_release_archive(self):
+        # Installée par install-gtk.sh : on relance l'installeur, qui prend la dernière version.
+        installer = "curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            data_home = Path(tmp) / "data"
+            package = data_home / "sidetty" / "desktop" / "v0.6.0" / "sidetty"
+            package.mkdir(parents=True)
+            self.assertEqual(update.install_command(package, data_home=str(data_home), home=tmp), installer)
+            # Sans XDG_DATA_HOME (ou relatif, donc ignoré) : ~/.local/share.
+            default = Path(tmp) / ".local" / "share" / "sidetty" / "desktop" / "v0.6.1" / "sidetty"
+            default.mkdir(parents=True)
+            self.assertEqual(update.install_command(default, data_home="", home=tmp), installer)
+            self.assertEqual(update.install_command(default, data_home="data", home=tmp), installer)
+            self.assertIsNone(update.install_command(package, data_home="", home=tmp))
+            # Archive extraite à la main ailleurs, ou paquet installé par pip : notes seulement.
+            elsewhere = Path(tmp) / "Downloads" / "sidetty-gtk-v0.6.0" / "sidetty"
+            elsewhere.mkdir(parents=True)
+            self.assertIsNone(update.install_command(elsewhere, data_home=str(data_home), home=tmp))
+
 
 if __name__ == "__main__":
     unittest.main()

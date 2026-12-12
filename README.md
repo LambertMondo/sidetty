@@ -69,6 +69,8 @@
 
 ### Installation
 
+The two flavours install separately: each release ships `sidetty-tui` (one binary per architecture) and the desktop app (`sidetty-gtk-v*.tar.gz`) as separate downloads, so you only get the one you use.
+
 **Rust flavour (`sidetty-tui`)** — prebuilt binaries for Linux `x86_64` & `aarch64` ([full build & CLI guide](docs/build-tui.md) · [français](docs/build-tui.fr.md)):
 
 ```sh
@@ -102,12 +104,26 @@ sidetty-tui --version
 
 </details>
 
-**Desktop app (`sidetty`)** - Ubuntu 24.04+ / Debian 13+ ([Fedora & Arch guide](docs/build-gtk.md) · [français](docs/build-gtk.fr.md)):
+**Desktop app (`sidetty`)** — one small archive for every architecture; GTK 4, libadwaita and VTE come from your distribution ([full guide, Fedora & Arch](docs/build-gtk.md) · [français](docs/build-gtk.fr.md)):
+
 ```sh
+# Dependencies on Ubuntu 24.04+ / Debian 13+
 sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91 python3-pygments
-git clone https://github.com/LambertMondo/sidetty.git
-cd sidetty/gtk && ./install.sh
+
+# 1-line installer (downloads only the desktop app from the latest GitHub Release & verifies SHA-256)
+curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh
+# Uninstall: curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh -s -- --uninstall
 ```
+
+<details>
+<summary><strong>Run the desktop app from a clone (contributors)</strong></summary>
+
+```sh
+git clone https://github.com/LambertMondo/sidetty.git
+cd sidetty/gtk && ./install.sh   # the `sidetty` command runs the clone: `git pull` updates it
+```
+
+</details>
 
 ## Usage & Shortcuts
 
@@ -274,7 +290,7 @@ nested_launch = "ask"          # both flavours: "ask", "here" or "window"
 - **Project search (`rg`):** Project-wide search (`Alt+Shift+M`) uses [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) if it is in your `PATH`, and falls back to `git grep` inside Git repositories. Outside a Git repository, install `rg` to search file contents.
 - **Worktrees:** A worktree is a second copy of the project on another branch, to work (or run an agent) without touching your current files. Each Git worktree opens as a sidetty project, indented with `⎇` under its main repository when open. Create, open, or remove a worktree with a right-click on the project, from the palette (`Project: new / open / remove the worktree…`) or with `Ctrl+W` in the branches window (`Enter` on a branch checked out elsewhere opens its worktree). The default folder follows `<repo>.<branch>`, removal runs `git worktree remove` without `--force` and keeps the branch. Worktrees created outside sidetty (by an agent or on the command line) show up under their repository on their own, and the ones that disappeared are dropped; from two worktrees on, they fold under a `worktrees (n)` row (click, `Enter`, `→`/`←`). A worktree removed from the list by hand stays hidden until you open it again.
 - **Markdown tab:** Markdown files are grouped by folder (the project root first). Click a folder, or use `→` and `←`, to open or close it; a green dot marks a file changed in the last minutes, even in a closed folder. Hidden folders and files (whose name starts with a dot, such as `.github/` or the skills and agents of AI tools in `.agents/` and `.claude/`) are left out, so they don't bury the project's own documents; open them from the Files tab or the quick open.
-- **New versions:** Once a day at most, sidetty asks GitHub for the latest release (one request, outside the interface thread; the result is kept in `~/.config/sidetty/update-check.json`). When a newer version exists, a small box in the bottom-right corner offers `Install`, `What's new` and `Skip this version`; `×` hides it until the next launch, and the same actions stay in the palette (`Update: …`). `Install` opens a terminal tab with the right command already typed, without Enter: the 1-line installer, `npm install -g sidetty` or `cargo binstall`/`cargo install` for `sidetty-tui` depending on how it was installed, `git pull` then `gtk/install.sh` for the desktop app installed from a clone. Nix and local builds only get the release notes. Set `check_updates = false` to turn the check off.
+- **New versions:** Once a day at most, sidetty asks GitHub for the latest release (one request, outside the interface thread; the result is kept in `~/.config/sidetty/update-check.json`). When a newer version exists, a small box in the bottom-right corner offers `Install`, `What's new` and `Skip this version`; `×` hides it until the next launch, and the same actions stay in the palette (`Update: …`). `Install` opens a terminal tab with the right command already typed, without Enter: the 1-line installer, `npm install -g sidetty` or `cargo binstall`/`cargo install` for `sidetty-tui` depending on how it was installed; for the desktop app, its installer (`install-gtk.sh`) when it comes from a release, `git pull` then `gtk/install.sh` when it runs from a clone. Nix and local builds only get the release notes. Set `check_updates = false` to turn the check off.
 - **sidetty inside sidetty:** Running `sidetty-tui` from a sidetty terminal on a desktop no longer opens a new window without asking. The running sidetty asks whether to run it in that terminal or in a new window, with a `Remember this choice` box; the choice is saved as `nested_launch` in `config.toml`, and the palette command `Settings: sidetty inside sidetty, ask every time` forgets it. `--window` and `--tty` skip the question, and without a desktop it runs in the terminal as before. The desktop app can only open in a window, so it never asks.
 - **Notifications:** When the terminals of a project have been writing for 10 seconds or more, then fall silent while you look elsewhere (another project or another window), typically an agent that finished or waits for an answer, sidetty sends a desktop notification; click it to open the project. The end of a long command is announced the same way when the window is not focused. The terminal flavour uses `notify-send`, and sends nothing over SSH.
 - **Agents & docs:** Full agent launcher and file protocol specification in [docs/agents.md](docs/agents.md) ([français](docs/agents.fr.md)).
@@ -291,15 +307,16 @@ Contributions are welcome - including macOS/Windows ports for the TUI, new trans
 <summary><strong>Repository layout</strong></summary>
 
 ```text
-gtk/         desktop app (Python, GTK 4, libadwaita, VTE)
-tui/         Rust flavour (native borderless window + terminal TUI: ratatui, alacritty_terminal, winit)
-npm/         npm/npx wrapper & platform binary packaging scripts
-themes/      colour themes shared by both
-i18n/        translations shared by both
-tests/       shared parity test fixtures (agents, Markdown, config.toml, links, editor, fuzzy, search, worktrees, project menu)
-docs/        build guides, agents protocol, screenshots, logo
-install.sh   1-line Linux binary installer (x86_64 & aarch64)
-flake.nix    Nix Flake for sidetty-tui
+gtk/            desktop app (Python, GTK 4, libadwaita, VTE)
+tui/            Rust flavour (native borderless window + terminal TUI: ratatui, alacritty_terminal, winit)
+npm/            npm/npx wrapper & platform binary packaging scripts
+themes/         colour themes shared by both
+i18n/           translations shared by both
+tests/          shared parity test fixtures (agents, Markdown, config.toml, links, editor, fuzzy, search, worktrees, project menu)
+docs/           build guides, agents protocol, screenshots, logo
+install.sh      1-line installer for sidetty-tui (x86_64 & aarch64)
+install-gtk.sh  1-line installer for the desktop app
+flake.nix       Nix Flake for sidetty-tui
 ```
 
 </details>

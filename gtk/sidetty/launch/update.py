@@ -13,6 +13,7 @@ from pathlib import Path
 REPO = "LambertMondo/sidetty"
 CHECK_INTERVAL = 24 * 3600
 API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+INSTALLER_URL = f"https://raw.githubusercontent.com/{REPO}/main/install-gtk.sh"
 _VERSION_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?$")
 
 
@@ -111,10 +112,26 @@ def fetch(version, timeout=10):
         return parse_release(response.read(256 * 1024).decode("utf-8", "replace"))
 
 
-def install_command(package_dir):
-    """Commande de mise à jour de l'application de bureau : installée depuis un clone git
-    (`gtk/install.sh`), on tire la dernière version. Sinon None (on montre seulement les notes)."""
-    root = Path(package_dir).resolve().parents[1]
-    if not (root / ".git").exists() or not (root / "gtk" / "install.sh").is_file():
-        return None
-    return f"cd {shlex.quote(str(root))} && git pull --ff-only && ./gtk/install.sh"
+def releases_dir(data_home, home):
+    """Dossier où `install-gtk.sh` range les versions installées depuis les releases :
+    `$XDG_DATA_HOME/sidetty/desktop`, sinon `~/.local/share/sidetty/desktop`."""
+    base = data_home if data_home and data_home.startswith("/") else os.path.join(home, ".local", "share")
+    return Path(base) / "sidetty" / "desktop"
+
+
+def install_command(package_dir, data_home=None, home=None):
+    """Commande de mise à jour de l'application de bureau, d'après la façon dont elle a été
+    installée : depuis un clone git (`gtk/install.sh`), on tire la dernière version ; depuis
+    l'archive d'une release (`install-gtk.sh`, paquet dans `<releases_dir>/vX.Y.Z/sidetty`), on
+    relance l'installeur. Sinon None (on montre seulement les notes)."""
+    package = Path(package_dir).resolve()
+    root = package.parents[1]
+    if (root / ".git").exists() and (root / "gtk" / "install.sh").is_file():
+        return f"cd {shlex.quote(str(root))} && git pull --ff-only && ./gtk/install.sh"
+    if data_home is None:
+        data_home = os.environ.get("XDG_DATA_HOME")
+    if home is None:
+        home = os.path.expanduser("~")
+    if package.parent.parent == releases_dir(data_home, home).resolve():
+        return f"curl -fsSL {INSTALLER_URL} | sh"
+    return None
