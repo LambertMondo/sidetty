@@ -3,7 +3,7 @@
 import unittest
 
 from sidetty.gitrepo import Commit
-from sidetty.graph import build_graph
+from sidetty.graph import build_graph, visible_lanes
 
 
 def _commit(sha, parents):
@@ -52,6 +52,21 @@ class BuildGraphTest(unittest.TestCase):
         self.assertGreaterEqual(lanes, 2)
         self.assertEqual(rows[0].col, 0)
         self.assertEqual(rows[1].col, 1)
+
+    def test_visible_lanes_counts_only_the_rows_shown(self):
+        # Deux branches parallèles en haut, puis une histoire linéaire.
+        commits = [
+            _commit("tip_a", ["base"]),
+            _commit("tip_b", ["base"]),
+            _commit("base", ["c1"]),
+            _commit("c1", ["c0"]),
+            _commit("c0", []),
+        ]
+        rows, lanes = build_graph(commits)
+        self.assertGreaterEqual(lanes, 2)
+        self.assertEqual(visible_lanes(rows), lanes)
+        self.assertEqual(visible_lanes(rows[3:]), 1, "partie linéaire : un seul couloir")
+        self.assertEqual(visible_lanes([]), 1)
 
 
 if __name__ == "__main__":

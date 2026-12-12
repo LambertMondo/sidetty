@@ -160,6 +160,17 @@ fn box_char(d: u8) -> char {
     }
 }
 
+/// Nombre de couloirs à afficher pour `rows` (les lignes visibles) : le plus à droite qu'elles
+/// dessinent, et non le maximum de tout l'historique chargé, pour ne pas laisser un grand vide
+/// entre le graphe et les messages quand d'anciennes branches étaient nombreuses.
+pub fn visible_lanes(rows: &[GraphRow]) -> usize {
+    rows.iter()
+        .map(|row| row.cells.iter().rposition(|c| c.ch != ' ').map_or(1, |i| i / 2 + 1))
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +224,22 @@ mod tests {
         assert!(lanes >= 2);
         assert_eq!(rows[0].node_col, 0);
         assert_eq!(rows[1].node_col, 1);
+    }
+
+    #[test]
+    fn visible_lanes_counts_only_the_rows_shown() {
+        // Deux branches parallèles en haut, puis une histoire linéaire.
+        let commits = vec![
+            commit("tip_a", &["base"]),
+            commit("tip_b", &["base"]),
+            commit("base", &["c1"]),
+            commit("c1", &["c0"]),
+            commit("c0", &[]),
+        ];
+        let (rows, lanes) = build(commits);
+        assert!(lanes >= 2);
+        assert_eq!(visible_lanes(&rows), lanes);
+        assert_eq!(visible_lanes(&rows[3..]), 1, "partie linéaire : un seul couloir");
+        assert_eq!(visible_lanes(&[]), 1);
     }
 }

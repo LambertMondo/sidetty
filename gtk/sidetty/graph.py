@@ -23,6 +23,16 @@ class GraphRow:
         return len(self.commit.parents) > 1
 
 
+def visible_lanes(rows):
+    """Nombre de couloirs à afficher pour `rows` (les lignes visibles) : le plus à droite qu'elles
+    dessinent, et non le maximum de tout l'historique chargé, pour ne pas laisser un grand vide
+    entre le graphe et les messages quand d'anciennes branches étaient nombreuses."""
+    widest = 0
+    for row in rows:
+        widest = max([widest, row.col] + [max(c1, c2) for c1, _y1, c2, _y2, _color in row.segments])
+    return widest + 1
+
+
 def build_graph(commits):
     lanes = []  # par colonne : (sha attendu, couleur) ou None
     next_color = 0

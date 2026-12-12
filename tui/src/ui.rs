@@ -21,6 +21,7 @@ use crate::config::PathLinks;
 use crate::editor;
 use crate::files::{self, PreviewData};
 use crate::git::{Group, RefKind};
+use crate::graph;
 use crate::highlight;
 use crate::i18n;
 use crate::layout::Dir;
@@ -2140,7 +2141,9 @@ impl App {
         self.graph_offset = self.graph_offset.min(total.saturating_sub(height));
         let Some(project) = self.project() else { return };
         let head = project.status.as_ref().and_then(|s| s.oid.clone());
-        let lane_cells = project.graph_lanes * 2;
+        // Largeur des couloirs selon les seules lignes visibles (pas tout l'historique chargé).
+        let end = (self.graph_offset + height).min(total);
+        let lane_cells = graph::visible_lanes(&project.graph[self.graph_offset..end]) * 2;
         let width = inner.width as usize;
         let mut lines = Vec::new();
         let mut hits = Vec::new();

@@ -5,7 +5,7 @@ import math
 from gi.repository import Gdk, Gio, GObject, Gtk, Pango
 import cairo
 
-from .graph import BOTTOM, MID, TOP, build_graph
+from .graph import BOTTOM, MID, TOP, build_graph, visible_lanes
 from .i18n import tr
 from .logo import LogoArea
 from .util import clear_box, format_date, relative_time, run_async, safe_text
@@ -148,6 +148,10 @@ class GraphView(Gtk.Box):
         factory = Gtk.SignalListItemFactory()
         factory.connect("setup", self._on_setup)
         factory.connect("bind", self._on_bind)
+        factory.connect("unbind", self._on_unbind)
+        # Lignes affichées, pour ajuster la largeur du graphe aux couloirs visibles au défilement.
+        self._bound = set()
+        self._view_lanes = 1
         self.list = Gtk.ListView(model=Gtk.NoSelection(model=self.store), factory=factory)
         self.list.set_single_click_activate(True)
         self.list.add_css_class("graph-list")
@@ -156,6 +160,7 @@ class GraphView(Gtk.Box):
         self.scroller = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER)
         self.scroller.set_child(self.list)
         self.scroller.get_vadjustment().connect("value-changed", self._on_scrolled)
+        self.scroller.get_vadjustment().connect("notify::page-size", lambda *_: self._update_visible_lanes())
 
         self.empty = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, vexpand=True, margin_top=12)
         empty_label = Gtk.Label(label=tr("Aucun commit pour l'instant"))
@@ -237,10 +242,31 @@ class GraphView(Gtk.Box):
                 self.store.splice(0, self.store.get_n_items(), [CommitItem(r) for r in rows])
             self._shas = shas
             self.stack.set_visible_child_name("list" if rows else "empty")
+            self._update_visible_lanes()
 
         run_async(work, done)
 
+    def _update_visible_lanes(self):
+        """Largeur des couloirs selon les seules lignes visibles (pas tout l'historique chargé)."""
+        n = self.store.get_n_items()
+        adj = self.scroller.get_vadjustment()
+        if n == 0 or adj.get_upper() <= 0:
+            lanes = 1
+        else:
+            row_h = adj.get_upper() / n
+            first = max(0, int(adj.get_value() / row_h))
+            last = min(n, int((adj.get_value() + adj.get_page_size()) / row_h) + 1)
+            rows = [self.store.get_item(i).row for i in range(first, max(first + 1, last))]
+            lanes = visible_lanes(rows)
+        lanes = min(max(lanes, 1), MAX_LANES)
+        if lanes == self._view_lanes:
+            return
+        self._view_lanes = lanes
+        for widget in self._bound:
+            widget.area.set_content_width(PAD * 2 + (lanes - 1) * LANE_W)
+
     def _on_scrolled(self, adj):
+        self._update_visible_lanes()
         if self.has_more and not self.loading and adj.get_value() + adj.get_page_size() >= adj.get_upper() - 300:
             self.limit += PAGE
             self.reload(more=True)
@@ -253,7 +279,8 @@ class GraphView(Gtk.Box):
         row = item.get_item().row
         commit = row.commit
         widget.area.graph_row = row
-        widget.area.set_content_width(PAD * 2 + (self.lanes - 1) * LANE_W)
+        widget.area.set_content_width(PAD * 2 + (self._view_lanes - 1) * LANE_W)
+        self._bound.add(widget)
         widget.area.queue_draw()
 
         clear_box(widget.refs)
@@ -277,6 +304,9 @@ class GraphView(Gtk.Box):
             f"{subject}\n{safe_text(commit.author)} — {format_date(commit.date)}\n{commit.sha[:10]}"
             + (f"\n{refs_text}" if refs_text else "")
         )
+
+    def _on_unbind(self, _factory, item):
+        self._bound.discard(item.get_child())
 
     def _on_activate(self, _list, position):
         item = self.store.get_item(position)
