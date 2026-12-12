@@ -120,6 +120,9 @@ fn main() -> std::io::Result<()> {
             RunMode::Auto => launch::has_local_display(),
         };
         if want_window {
+            // Avant d'ouvrir la fenêtre : le bureau doit déjà connaître son entrée `.desktop`
+            // pour lui donner l'icône de sidetty.
+            window::desktop::install();
             if !opts.foreground && caller.is_tty {
                 match launch::spawn_detached_window(&opts.dirs, caller, opts.close_terminal) {
                     DetachOutcome::Launched { close_parent } => {

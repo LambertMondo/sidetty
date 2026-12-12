@@ -38,6 +38,10 @@ if [ "${1:-}" = "--uninstall" ]; then
     else
         say "$target is not installed."
     fi
+    # Hidden .desktop entry and icon written by the sidetty-tui window (taskbar icon).
+    data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+    rm -f "$data_home/applications/io.github.LambertMondo.SidettyTui.desktop" \
+        "$data_home/icons/hicolor/scalable/apps/io.github.LambertMondo.SidettyTui.svg"
     exit 0
 fi
 
