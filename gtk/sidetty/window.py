@@ -67,6 +67,9 @@ class Project:
         self.last_output = 0.0
         # Début de la série de sorties en cours de ses terminaux (pour notifier la fin d'un travail).
         self.busy_since = None
+        # Vrai si une partie de cette série est arrivée hors de la vue de l'utilisateur : ce qu'il a
+        # regardé (ou tapé lui-même) ne donne pas de notification.
+        self.busy_unseen = False
         self.draft = ""
         self.graph_key = None
         self.next_auto_refresh = 0.0
@@ -1019,6 +1022,8 @@ class SidettyWindow(Adw.ApplicationWindow):
             project.last_output = time.monotonic()
             if project.busy_since is None:
                 project.busy_since = project.last_output
+            if not self.is_project_visible(project):
+                project.busy_unseen = True
             if project is not self.active and project.activity != "bell":
                 if project.activity != "running":
                     project.activity = "running"
@@ -1038,8 +1043,9 @@ class SidettyWindow(Adw.ApplicationWindow):
             busy = busy_burst_ended(project.busy_since, project.last_output, now)
             if busy is not None:
                 project.busy_since = None
+                had_unseen_output, project.busy_unseen = project.busy_unseen, False
                 unseen = not self.is_active() or project is not self.active
-                if unseen and busy >= LONG_COMMAND_SECS:
+                if unseen and had_unseen_output and busy >= LONG_COMMAND_SECS:
                     self._notify_work_done(project, busy)
         if changed:
             self.sidebar_rail.refresh()
@@ -1064,6 +1070,7 @@ class SidettyWindow(Adw.ApplicationWindow):
     def on_long_command_done(self, project, name, secs):
         # La fin de la commande est déjà signalée : pas de seconde notification pour ses sorties.
         project.busy_since = None
+        project.busy_unseen = False
         duration = format_duration(secs)
         safe_name = safe_text(name)
         safe_proj = safe_text(project.name)

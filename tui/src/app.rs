@@ -329,6 +329,9 @@ pub struct Project {
     pub last_output: Instant,
     /// Début de la série de sorties en cours de ses terminaux (pour notifier la fin d'un travail).
     busy_since: Option<Instant>,
+    /// Vrai si une partie de cette série est arrivée hors de la vue de l'utilisateur : ce qu'il a
+    /// regardé (ou tapé lui-même) ne donne pas de notification.
+    busy_unseen: bool,
     pub draft: String,
     pub graph: Vec<GraphRow>,
     pub graph_lanes: usize,
@@ -394,6 +397,7 @@ impl Project {
             activity: Activity::None,
             last_output: now,
             busy_since: None,
+            busy_unseen: false,
             draft: String::new(),
             graph: Vec::new(),
             graph_lanes: 1,
@@ -2860,6 +2864,7 @@ impl App {
         }
         // La fin de la commande est déjà signalée : pas de seconde notification pour ses sorties.
         self.projects[project_idx].busy_since = None;
+        self.projects[project_idx].busy_unseen = false;
         let duration = crate::terminal::pane::format_duration(secs);
         let is_active_project = self.active == Some(project_idx);
         let msg = if is_active_project {
@@ -4909,9 +4914,11 @@ impl App {
                 if let Some(path) = self.pane_project.get(&id).cloned() {
                     if let Some(index) = self.project_index(&path) {
                         let now = Instant::now();
+                        let seen = self.focused_window && self.active == Some(index);
                         let project = &mut self.projects[index];
                         project.last_output = now;
                         project.busy_since.get_or_insert(now);
+                        project.busy_unseen |= !seen;
                         if Some(index) != self.active && project.activity != Activity::Bell {
                             project.activity = Activity::Running;
                         }
@@ -5290,8 +5297,9 @@ impl App {
             }
             if let Some(busy) = busy_burst_ended(p.busy_since, p.last_output, now) {
                 p.busy_since = None;
+                let had_unseen_output = std::mem::take(&mut p.busy_unseen);
                 let unseen = !self.focused_window || self.active != Some(i);
-                if unseen && busy >= Duration::from_secs(crate::terminal::pane::LONG_COMMAND_SECS) {
+                if unseen && had_unseen_output && busy >= Duration::from_secs(crate::terminal::pane::LONG_COMMAND_SECS) {
                     self.notify_work_done(i, busy);
                 }
             }
