@@ -707,7 +707,7 @@ mod tests {
         repo.switch("main").unwrap();
         repo.delete_branch("-x").unwrap();
         assert!(!local_names().iter().any(|n| n == "-x"));
-        repo.merge("a|touch${IFS}PWNED2").unwrap();
+        repo.merge("a|touch${IFS}PWNED2", false).unwrap();
 
         // Worktree d'une branche en tiret : détaché sur son commit, sans branche « evil ».
         let folder = base.join("acme-api.--orphan=evil");
@@ -725,6 +725,54 @@ mod tests {
 
         let pwned: Vec<_> = walk_names(&base).into_iter().filter(|n| n.starts_with("PWNED")).collect();
         assert!(pwned.is_empty(), "commande shell lancée : {pwned:?}");
+    }
+
+    /// Fusion et poussée par référence complète : ni l'étiquette du même nom, ni `+wip` lu comme
+    /// la poussée forcée de `wip`.
+    #[test]
+    fn merge_and_push_use_full_refs() {
+        let tmp = TempDir::new("fullrefs");
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("acme-api");
+        let remote = base.join("acme-api.git");
+        fs::create_dir_all(&root).unwrap();
+        run_git_ok(&base, &["init", "-q", "--bare", &remote.to_string_lossy()]);
+        run_git_ok(&root, &["init", "-q", "-b", "main"]);
+        run_git_ok(&root, &["remote", "add", "origin", &remote.to_string_lossy()]);
+        let commit_file = |name: &str| {
+            fs::write(root.join(name), "demo\n").unwrap();
+            run_git_ok(&root, &["add", "."]);
+            run_git_ok(&root, &["commit", "-q", "-m", name]);
+        };
+        let rev = |r: &str, cwd: &Path| {
+            let out = Command::new("git").args(["rev-parse", "--verify", "-q", r]).current_dir(cwd).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        commit_file("README.md");
+        // Branche `v1.0` et étiquette `v1.0` sur deux commits différents.
+        run_git_ok(&root, &["switch", "-q", "-c", "v1.0"]);
+        commit_file("branch.txt");
+        run_git_ok(&root, &["switch", "-q", "-c", "other", "main"]);
+        commit_file("tag.txt");
+        run_git_ok(&root, &["tag", "v1.0"]);
+        run_git_ok(&root, &["switch", "-q", "main"]);
+        let repo = git::Repo::discover(&root).unwrap();
+        // Nom tel que le donne la liste de la carte Git (pas `heads/v1.0`).
+        let listed = repo.branches().unwrap();
+        let branch = listed.iter().find(|b| !b.remote && b.name.ends_with("v1.0")).unwrap();
+        assert_eq!(branch.name, "v1.0");
+        repo.merge(&branch.name, branch.remote).unwrap();
+        assert!(root.join("branch.txt").exists() && !root.join("tag.txt").exists(), "étiquette fusionnée à la place de la branche");
+
+        // `wip` déjà poussée ; `+wip`, sans branche suivie, ne doit pas l'écraser.
+        run_git_ok(&root, &["push", "-q", "origin", "refs/heads/other:refs/heads/wip"]);
+        run_git_ok(&root, &["branch", "wip", "main"]);
+        run_git_ok(&root, &["switch", "-q", "-c", "+wip"]);
+        commit_file("plus.txt");
+        repo.push().unwrap();
+        assert_eq!(rev("refs/heads/wip", &remote), rev("other", &root), "`wip` distante écrasée");
+        assert_eq!(rev("refs/heads/+wip", &remote), rev("HEAD", &root));
+        assert_eq!(rev("@{upstream}", &root), rev("refs/remotes/origin/+wip", &root));
     }
 
     fn walk_names(dir: &Path) -> Vec<String> {

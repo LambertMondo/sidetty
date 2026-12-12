@@ -117,6 +117,44 @@ class HostileNamesTest(unittest.TestCase):
         self.repo.merge("a|touch${IFS}PWNED2")
         self._no_pwned()
 
+    def test_merge_and_push_use_full_refs(self):
+        """Ni l'étiquette du même nom qu'une branche, ni `+wip` lu comme la poussée forcée de `wip`."""
+        remote = os.path.join(self.base, "acme-api.git")
+        _git(self.base, "init", "-q", "--bare", remote)
+        _git(self.root, "remote", "add", "origin", remote)
+
+        def commit_file(name):
+            Path(self.root, name).write_text("demo\n")
+            _git(self.root, "add", ".")
+            _git(self.root, "commit", "-q", "-m", name)
+
+        def rev(ref, cwd):
+            return subprocess.run(["git", "rev-parse", "--verify", "-q", ref], cwd=cwd, capture_output=True, text=True).stdout.strip()
+
+        # Branche `v1.0` et étiquette `v1.0` sur deux commits différents.
+        _git(self.root, "switch", "-q", "-c", "v1.0")
+        commit_file("branch.txt")
+        _git(self.root, "switch", "-q", "-c", "other", "main")
+        commit_file("tag.txt")
+        _git(self.root, "tag", "v1.0")
+        _git(self.root, "switch", "-q", "main")
+        # Nom tel que le donne la liste de la carte Git (pas `heads/v1.0`).
+        branch = next(b for b in self.repo.branches() if not b.remote and b.name.endswith("v1.0"))
+        self.assertEqual(branch.name, "v1.0")
+        self.repo.merge(branch.name, remote=branch.remote)
+        self.assertTrue(Path(self.root, "branch.txt").exists())
+        self.assertFalse(Path(self.root, "tag.txt").exists(), "étiquette fusionnée à la place de la branche")
+
+        # `wip` déjà poussée ; `+wip`, sans branche suivie, ne doit pas l'écraser.
+        _git(self.root, "push", "-q", "origin", "refs/heads/other:refs/heads/wip")
+        _git(self.root, "branch", "wip", "main")
+        _git(self.root, "switch", "-q", "-c", "+wip")
+        commit_file("plus.txt")
+        self.repo.push()
+        self.assertEqual(rev("refs/heads/wip", remote), rev("other", self.root), "`wip` distante écrasée")
+        self.assertEqual(rev("refs/heads/+wip", remote), rev("HEAD", self.root))
+        self.assertEqual(rev("@{upstream}", self.root), rev("refs/remotes/origin/+wip", self.root))
+
     def test_worktree_on_a_dash_branch_is_not_an_option(self):
         folder = os.path.join(self.base, "acme-api.--orphan=evil")
         worktree.add_worktree(self.root, "--orphan=evil", folder, worktree.AddMode.EXISTING_LOCAL)

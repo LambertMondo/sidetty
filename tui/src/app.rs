@@ -631,7 +631,7 @@ pub enum Pending {
     Quit,
     ClosePane(PaneId),
     CloseTab(usize),
-    Merge(String),
+    Merge { name: String, remote: bool },
     DeleteBranch(String),
     AbortOperation(String),
     WriteInstructions(PathBuf),
@@ -6914,7 +6914,7 @@ impl App {
                             self.modal = Modal::Confirm {
                                 title: i18n::tr("Fusionner la branche ?").into(),
                                 body: i18n::trf("Fusionner « {branch} » dans « {current} ».", &[("branch", &branch.name), ("current", &current)]),
-                                action: Pending::Merge(branch.name.clone()),
+                                action: Pending::Merge { name: branch.name.clone(), remote: branch.remote },
                             };
                             return;
                         }
@@ -7277,10 +7277,10 @@ impl App {
             Pending::Quit => self.quit = true,
             Pending::ClosePane(id) => self.close_pane(id, false),
             Pending::CloseTab(index) => self.close_tab(index, false),
-            Pending::Merge(name) => {
+            Pending::Merge { name, remote } => {
                 let msg = i18n::trf("« {name} » fusionnée", &[("name", &name)]);
                 let desc = i18n::trf("Fusion de {name}", &[("name", &name)]);
-                self.git_op(&desc, Some(msg), false, move |r| r.merge(&name));
+                self.git_op(&desc, Some(msg), false, move |r| r.merge(&name, remote));
             }
             Pending::DeleteBranch(name) => {
                 let msg = i18n::trf("Branche « {name} » supprimée", &[("name", &name)]);

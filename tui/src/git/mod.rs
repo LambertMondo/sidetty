@@ -633,7 +633,9 @@ impl Repo {
         let Some(remote) = remote else {
             return Err(i18n::tr("Aucun dépôt distant configuré (git remote add origin <url>).").into());
         };
-        self.git_t(&["push", "-u", "--", &remote, &branch], NETWORK_TIMEOUT)
+        // Référence complète : un nom comme `+wip` serait sinon lu comme la poussée forcée de `wip`.
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        self.git_t(&["push", "-u", "--", &remote, &refspec], NETWORK_TIMEOUT)
     }
 
     pub fn sync(&self) -> GitResult<String> {
@@ -659,7 +661,9 @@ impl Repo {
     // -- branches ------------------------------------------------------------ //
 
     pub fn branches(&self) -> GitResult<Vec<Branch>> {
-        let fmt = "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(committerdate:unix)%00%(contents:subject)%00%(worktreepath)";
+        // Le nom vient de `refname` sans `refs/heads/` (ou `refs/remotes/`) : `refname:short`
+        // donnerait `heads/v1.0` pour une branche qui a le nom d'une étiquette.
+        let fmt = "--format=%(refname)%00%(HEAD)%00%(upstream:short)%00%(committerdate:unix)%00%(contents:subject)%00%(worktreepath)";
         let out = self.git(&["for-each-ref", "--sort=-committerdate", fmt, "refs/heads", "refs/remotes"])?;
         let merged: Vec<String> = if self.has_head() {
             self.git(&["for-each-ref", "--merged=HEAD", "--format=%(refname)", "refs/heads"])
@@ -671,18 +675,23 @@ impl Repo {
         let mut result = Vec::new();
         for line in out.lines() {
             let p: Vec<&str> = line.split('\0').collect();
-            if p.len() < 6 || (p[0].starts_with("refs/remotes/") && p[0].ends_with("/HEAD")) {
+            if p.len() < 5 || (p[0].starts_with("refs/remotes/") && p[0].ends_with("/HEAD")) {
                 continue;
             }
+            let (name, remote) = match (p[0].strip_prefix("refs/heads/"), p[0].strip_prefix("refs/remotes/")) {
+                (Some(local), _) => (local, false),
+                (None, Some(remote)) => (remote, true),
+                (None, None) => continue,
+            };
             result.push(Branch {
-                name: p[1].to_string(),
-                remote: p[0].starts_with("refs/remotes/"),
-                current: p[2] == "*",
-                upstream: (!p[3].is_empty()).then(|| p[3].to_string()),
+                name: name.to_string(),
+                remote,
+                current: p[1] == "*",
+                upstream: (!p[2].is_empty()).then(|| p[2].to_string()),
                 merged: merged.iter().any(|m| m == p[0]),
-                date: p[4].parse().unwrap_or(0),
-                subject: p[5].to_string(),
-                worktree_path: p.get(6).filter(|s| !s.is_empty()).map(PathBuf::from),
+                date: p[3].parse().unwrap_or(0),
+                subject: p[4].to_string(),
+                worktree_path: p.get(5).filter(|s| !s.is_empty()).map(PathBuf::from),
             });
         }
         result.sort_by_key(|b| (b.remote, !b.current));
@@ -719,8 +728,11 @@ impl Repo {
         self.git(&["branch", "-d", "--", name])
     }
 
-    pub fn merge(&self, name: &str) -> GitResult<String> {
-        self.git_t(&["merge", "--no-edit", "--", name], Duration::from_secs(120))
+    /// Fusionne la branche locale `name`, ou la branche distante `name` (`origin/x`) si `remote`.
+    /// Référence complète : une étiquette du même nom passerait sinon avant la branche.
+    pub fn merge(&self, name: &str, remote: bool) -> GitResult<String> {
+        let full = if remote { format!("refs/remotes/{name}") } else { format!("refs/heads/{name}") };
+        self.git_t(&["merge", "--no-edit", "--", &full], Duration::from_secs(120))
     }
 
     pub fn abort_operation(&self, op: &str) -> GitResult<String> {

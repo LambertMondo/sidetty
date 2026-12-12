@@ -349,7 +349,7 @@ class BranchPopover(Gtk.Popover):
             tr("Fusionner"),
             lambda: panel.run_git(
                 tr("Fusion de {name}", name=branch.name),
-                lambda: repo.merge(branch.name),
+                lambda: repo.merge(branch.name, remote=branch.remote),
                 success=tr("« {branch} » fusionnée dans « {current} »", branch=branch.name, current=current),
                 project=project,
             ),

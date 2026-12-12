@@ -503,7 +503,9 @@ class Repo:
         remote = self.default_remote()
         if not remote:
             raise GitError(tr("Aucun dépôt distant configuré (git remote add origin <url>)."))
-        return self.git("push", "-u", "--", remote, st.branch, timeout=NETWORK_TIMEOUT)
+        # Référence complète : un nom comme `+wip` serait sinon lu comme la poussée forcée de `wip`.
+        refspec = f"refs/heads/{st.branch}:refs/heads/{st.branch}"
+        return self.git("push", "-u", "--", remote, refspec, timeout=NETWORK_TIMEOUT)
 
     def sync(self):
         st = self.status()
@@ -524,7 +526,9 @@ class Repo:
     # -- branches ------------------------------------------------------------ #
 
     def branches(self):
-        fmt = "%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(committerdate:unix)%00%(contents:subject)%00%(worktreepath)"
+        # Le nom vient de `refname` sans `refs/heads/` (ou `refs/remotes/`) : `refname:short`
+        # donnerait `heads/v1.0` pour une branche qui a le nom d'une étiquette.
+        fmt = "%(refname)%00%(HEAD)%00%(upstream:short)%00%(committerdate:unix)%00%(contents:subject)%00%(worktreepath)"
         out = self.git("for-each-ref", "--sort=-committerdate", f"--format={fmt}", "refs/heads", "refs/remotes")
         merged = set()
         if self.has_head():
@@ -532,16 +536,22 @@ class Repo:
         result = []
         for line in out.splitlines():
             parts = line.split("\0")
-            if len(parts) < 6:
+            if len(parts) < 5:
                 continue
-            full, short, head, upstream, date, subject = parts[:6]
-            wt_path = parts[6] if len(parts) >= 7 and parts[6] else None
+            full, head, upstream, date, subject = parts[:5]
+            wt_path = parts[5] if len(parts) >= 6 and parts[5] else None
             if full.startswith("refs/remotes/") and full.endswith("/HEAD"):
+                continue
+            if full.startswith("refs/heads/"):
+                name, remote = full[len("refs/heads/"):], False
+            elif full.startswith("refs/remotes/"):
+                name, remote = full[len("refs/remotes/"):], True
+            else:
                 continue
             result.append(
                 Branch(
-                    name=short,
-                    remote=full.startswith("refs/remotes/"),
+                    name=name,
+                    remote=remote,
                     current=head == "*",
                     upstream=upstream or None,
                     merged=full in merged,
@@ -581,8 +591,11 @@ class Repo:
     def delete_branch(self, name):
         self.git("branch", "-d", "--", name)
 
-    def merge(self, name):
-        return self.git("merge", "--no-edit", "--", name, timeout=120)
+    def merge(self, name, remote=False):
+        """Fusionne la branche locale `name`, ou la branche distante `name` (`origin/x`) si `remote`.
+        Référence complète : une étiquette du même nom passerait sinon avant la branche."""
+        full = f"refs/remotes/{name}" if remote else f"refs/heads/{name}"
+        return self.git("merge", "--no-edit", "--", full, timeout=120)
 
     def abort_operation(self, operation):
         self.git(operation, "--abort")
