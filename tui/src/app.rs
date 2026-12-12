@@ -252,7 +252,7 @@ pub enum GitMsg {
         branches: Option<Vec<LocalBranch>>,
         cost: Duration,
     },
-    Log { project: PathBuf, key: GraphKey, rows: Vec<GraphRow>, lanes: usize, count: usize },
+    Log { project: PathBuf, key: GraphKey, rows: Vec<GraphRow>, count: usize },
     Done { project: PathBuf, desc: String, result: Result<String, String>, success: Option<String>, commit: bool },
     Branches { project: PathBuf, result: Result<Vec<Branch>, String> },
     Document { project: PathBuf, key: String, result: Result<Box<DiffDoc>, String> },
@@ -334,7 +334,6 @@ pub struct Project {
     busy_unseen: bool,
     pub draft: String,
     pub graph: Vec<GraphRow>,
-    pub graph_lanes: usize,
     pub graph_key: Option<GraphKey>,
     pub graph_limit: usize,
     pub graph_has_more: bool,
@@ -400,7 +399,6 @@ impl Project {
             busy_unseen: false,
             draft: String::new(),
             graph: Vec::new(),
-            graph_lanes: 1,
             graph_key: None,
             graph_limit: GRAPH_PAGE,
             graph_has_more: false,
@@ -3747,8 +3745,9 @@ impl App {
         thread::spawn(move || {
             let commits = repo.log(limit, all);
             let count = commits.len();
-            let (rows, lanes) = graph::build(commits);
-            let _ = tx.send(AppEvent::Git(GitMsg::Log { project: path, key, rows, lanes, count }));
+            // Largeur des couloirs : calculée à l'affichage, sur les seules lignes visibles.
+            let (rows, _) = graph::build(commits);
+            let _ = tx.send(AppEvent::Git(GitMsg::Log { project: path, key, rows, count }));
         });
     }
 
@@ -5043,7 +5042,7 @@ impl App {
                     self.sync_discovered_worktrees(&project, &found);
                 }
             }
-            GitMsg::Log { project, key, rows, lanes, count } => {
+            GitMsg::Log { project, key, rows, count } => {
                 let Some(index) = self.project_index(&project) else { return };
                 let p = &mut self.projects[index];
                 if p.graph_key.as_ref() != Some(&key) {
@@ -5051,7 +5050,6 @@ impl App {
                 }
                 p.graph_has_more = count >= p.graph_limit;
                 p.graph = rows;
-                p.graph_lanes = lanes;
                 if self.sel_commit >= p.graph.len() {
                     self.sel_commit = p.graph.len().saturating_sub(1);
                 }

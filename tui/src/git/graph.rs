@@ -162,13 +162,14 @@ fn box_char(d: u8) -> char {
 
 /// Nombre de couloirs à afficher pour `rows` (les lignes visibles) : le plus à droite qu'elles
 /// dessinent, et non le maximum de tout l'historique chargé, pour ne pas laisser un grand vide
-/// entre le graphe et les messages quand d'anciennes branches étaient nombreuses.
+/// entre le graphe et les messages quand d'anciennes branches étaient nombreuses. Au plus
+/// `MAX_LANES`, pour laisser de la place aux messages.
 pub fn visible_lanes(rows: &[GraphRow]) -> usize {
     rows.iter()
         .map(|row| row.cells.iter().rposition(|c| c.ch != ' ').map_or(1, |i| i / 2 + 1))
         .max()
         .unwrap_or(1)
-        .max(1)
+        .clamp(1, MAX_LANES)
 }
 
 #[cfg(test)]
@@ -241,5 +242,12 @@ mod tests {
         assert_eq!(visible_lanes(&rows), lanes);
         assert_eq!(visible_lanes(&rows[3..]), 1, "partie linéaire : un seul couloir");
         assert_eq!(visible_lanes(&[]), 1);
+
+        // Beaucoup de branches parallèles : le graphe garde sa limite de couloirs.
+        let mut commits: Vec<Commit> = (0..MAX_LANES + 4).map(|i| commit(&format!("tip{i}"), &["base"])).collect();
+        commits.push(commit("base", &[]));
+        let (rows, _) = build(commits);
+        assert!(rows.iter().any(|r| r.cells.len() > MAX_LANES * 2), "cas de test sans assez de couloirs");
+        assert_eq!(visible_lanes(&rows), MAX_LANES);
     }
 }
