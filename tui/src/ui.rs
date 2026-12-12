@@ -31,6 +31,7 @@ use crate::pane::PaneState;
 use crate::search;
 use crate::setup::{self, EditorChoiceKind, SetupAction, SetupState, Step};
 use crate::util;
+use crate::worktree::{self, ProjectRow};
 
 pub(crate) const ACCENT: Color = Color::Cyan;
 const DIM: Color = Color::DarkGray;
@@ -1534,16 +1535,21 @@ impl App {
         let blink = (ms / 500) % 2 == 0;
         let agent_pulse = (ms / 250) % 2 == 0;
 
-        let projects: Vec<RailProject> = self
-            .projects
-            .iter()
-            .enumerate()
-            .map(|(i, p)| RailProject {
-                index: i,
-                name: p.name.clone(),
-                active: Some(i) == self.active,
-                activity: p.activity,
-                active_agents: p.active_agents_count(),
+        // Une ligne par dépôt : ses worktrees y comptent (marque du projet actif, activité,
+        // agents) ; un clic garde le worktree actif s'il en fait partie.
+        let pairs: Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> =
+            self.projects.iter().map(|p| (p.path.clone(), p.worktree_of.clone())).collect();
+        let projects: Vec<RailProject> = worktree::rail_groups(&pairs)
+            .into_iter()
+            .map(|group| {
+                let active = self.active.filter(|a| group.contains(a));
+                RailProject {
+                    index: active.unwrap_or(group[0]),
+                    name: self.projects[group[0]].name.clone(),
+                    active: active.is_some(),
+                    activity: group.iter().map(|&i| self.projects[i].activity).fold(Activity::None, Activity::most_urgent),
+                    active_agents: group.iter().map(|&i| self.projects[i].active_agents_count()).sum(),
+                }
             })
             .collect();
 
@@ -1582,7 +1588,7 @@ impl App {
         } else {
             0
         };
-        let rects = sidebar_card_rects(area, self.projects.len(), visible_agents_len, self.graph_height, &self.collapsed_cards);
+        let rects = sidebar_card_rects(area, self.project_rows().len(), visible_agents_len, self.graph_height, &self.collapsed_cards);
         if rects.projects.height > 0 {
             self.render_projects(f, rects.projects);
         }
@@ -1691,11 +1697,40 @@ impl App {
         let inner = b.inner(area);
         f.render_widget(b, area);
         let height = inner.height as usize;
+        let rows = self.project_rows();
+        // Garde-fou : la sélection reste dans la liste, sinon le cadre défilerait dans le vide.
+        self.sel_project = self.sel_project.min(rows.len().saturating_sub(1));
         let offset = self.sel_project.saturating_sub(height.saturating_sub(1));
         let width = inner.width as usize;
         let blink = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0) / 500) % 2 == 0;
         let mut lines = Vec::new();
-        for (i, p) in self.projects.iter().enumerate().skip(offset).take(height) {
+        for (row_idx, row) in rows.iter().enumerate().skip(offset).take(height) {
+            let selected = focused && row_idx == self.sel_project;
+            let rect = Rect::new(inner.x, inner.y + (row_idx - offset) as u16, inner.width, 1);
+            let i = match row {
+                ProjectRow::Project(i) => *i,
+                ProjectRow::Worktrees { main, count, expanded } => {
+                    // Pastille si un worktree replié travaille ou a fini.
+                    let mut right = Vec::new();
+                    let kids = self.projects.iter().filter(|p| p.worktree_of.as_deref() == Some(main.as_path()));
+                    let activity = kids.map(|p| p.activity).fold(Activity::None, Activity::most_urgent);
+                    if !expanded {
+                        match activity {
+                            Activity::Running => right.push(Span::styled(if blink { "●" } else { "○" }, Style::new().fg(Color::Blue))),
+                            Activity::Done => right.push(Span::styled("●", Style::new().fg(Color::Green))),
+                            Activity::Bell => right.push(Span::styled("●", Style::new().fg(Color::Yellow))),
+                            Activity::None => {}
+                        }
+                    }
+                    let chevron = if *expanded { "▾ " } else { "▸ " };
+                    let label = i18n::trf("worktrees ({n})", &[("n", &count.to_string())]);
+                    let left = vec![Span::raw("  "), Span::styled(chevron, Style::new().fg(ACCENT)), Span::styled(label, dim())];
+                    lines.push(list_line(left, right, width, selected));
+                    self.hit.worktree_groups.push((main.clone(), rect));
+                    continue;
+                }
+            };
+            let p = &self.projects[i];
             let is_active = Some(i) == self.active;
             let dot = match p.activity {
                 Activity::Running => Span::styled(if blink { "●" } else { "○" }, Style::new().fg(Color::Blue)),
@@ -1724,7 +1759,6 @@ impl App {
                 }
                 _ => right.push(Span::styled("…", dim())),
             }
-            let selected = focused && i == self.sel_project;
             let is_child_wt = p.worktree_of.as_ref().is_some_and(|main| self.projects.iter().any(|other| other.path == *main));
             let left = if is_child_wt {
                 vec![Span::raw("  "), dot, Span::raw(" "), Span::styled("⎇ ", dim()), Span::styled(p.name.clone(), name_style)]
@@ -1732,7 +1766,7 @@ impl App {
                 vec![dot, Span::raw(" "), Span::styled(p.name.clone(), name_style)]
             };
             lines.push(list_line(left, right, width, selected));
-            self.hit.projects.push((i, Rect::new(inner.x, inner.y + (i - offset) as u16, inner.width, 1)));
+            self.hit.projects.push((i, rect));
         }
         f.render_widget(Paragraph::new(lines), inner);
     }

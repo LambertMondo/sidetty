@@ -203,17 +203,23 @@ class GitController:
         repo = project.repo
         was_repo = repo.is_repo
 
+        found = {}
+
         def work():
             if not repo.is_repo:
                 repo.discover()
             if not repo.is_repo:
                 return None
             try:
-                return repo.status()
+                status = repo.status()
             except Exception:
                 # Dossier supprimé, dépôt cassé… : on réévalue la découverte dans le thread.
                 repo.discover()
                 raise
+            # Dépôt principal ouvert à sa racine : ses worktrees, même créés hors de sidetty.
+            if repo.worktree_of is None and os.path.realpath(project.path) == os.path.realpath(repo.root):
+                found["worktrees"] = worktree_mod.linked_worktrees(repo.root, repo.git_dir)
+            return status
 
         started = time.monotonic()
 
@@ -232,6 +238,8 @@ class GitController:
             if project.worktree_of != prev_wt:
                 self.window.projects_panel.refresh_all()
             self.window.on_status(project)
+            if found.get("worktrees") is not None:
+                self.window.sync_discovered_worktrees(project, found["worktrees"])
             if repo.is_repo and not was_repo and project is self.window.active:
                 self.watch(project)
             if project.path in self.again:
@@ -569,10 +577,61 @@ class SidettyWindow(Adw.ApplicationWindow):
         if newly_added and prefill:
             self._pending_prefill[path] = prefill
         if activate:
+            # Ouvert explicitement : il peut de nouveau être affiché automatiquement.
+            hidden = self._hidden_worktrees()
+            if path in hidden:
+                self.state.set("hidden_worktrees", [p for p in hidden if p != path])
             self.activate_project(project)
         if save:
             self.save_state()
         return project
+
+    def expanded_worktrees(self):
+        """Dépôts dont la ligne « worktrees (n) » est dépliée dans la liste des projets."""
+        raw = self.state.get("expanded_worktrees")
+        return [p for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
+
+    def toggle_worktree_group(self, main):
+        expanded = self.expanded_worktrees()
+        if main in expanded:
+            expanded.remove(main)
+        else:
+            expanded.append(main)
+        self.state.set("expanded_worktrees", expanded)
+        self.projects_panel.refresh_all()
+        if self.active is not None:
+            row = self.projects_panel.rows.get(self.active.path)
+            if row is not None and row.get_visible():
+                self.projects_panel.list.select_row(row)
+        self.save_state()
+
+    def _hidden_worktrees(self):
+        """Worktrees retirés de la liste par l'utilisateur : plus ajoutés automatiquement."""
+        raw = self.state.get("hidden_worktrees")
+        return [p for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
+
+    def sync_discovered_worktrees(self, main_project, found):
+        """Affiche sous `main_project` les worktrees créés hors de sidetty, et retire ceux qui ont
+        disparu, s'ils n'ont aucun terminal ouvert et ne sont pas le projet actif."""
+        if main_project not in self.projects:
+            return
+        hidden = [p for p in self._hidden_worktrees() if os.path.exists(p)]
+        if hidden != self._hidden_worktrees():
+            self.state.set("hidden_worktrees", hidden)
+        pairs = [(p.path, p.worktree_of) for p in self.projects]
+        add, gone = worktree_mod.sync_worktrees(main_project.path, found, pairs, hidden)
+        for path in add:
+            self.add_worktree_project(path, main_repo=main_project.path, activate=False, save=False)
+        for path in gone:
+            project = next((p for p in self.projects if p.path == path), None)
+            if project is None or project is self.active:
+                continue
+            view = self.views.get(path)
+            if view is not None and view.terminals():
+                continue
+            self._do_remove_project(project)
+        if add:
+            self.save_state()
 
     def open_or_activate_worktree(self, wt_path):
         path = os.path.realpath(wt_path)
@@ -715,15 +774,23 @@ class SidettyWindow(Adw.ApplicationWindow):
         view = self.views.get(project.path)
         running = view.running_processes() if view else []
 
+        def remove():
+            # Un worktree retiré à la main n'est plus réaffiché automatiquement.
+            if project.worktree_of is not None and os.path.exists(project.path):
+                hidden = self._hidden_worktrees()
+                if project.path not in hidden:
+                    self.state.set("hidden_worktrees", hidden + [project.path])
+            self._do_remove_project(project)
+
         if running:
             self.confirm(
                 tr("Retirer « {name} » ?", name=project.name),
                 tr("Ses terminaux seront fermés. Toujours en cours : {list}.", list=", ".join(sorted(set(running)))),
                 tr("Retirer"),
-                lambda: self._do_remove_project(project),
+                remove,
             )
         else:
-            self._do_remove_project(project)
+            remove()
 
     def choose_project(self):
         dialog = Gtk.FileDialog(title=tr("Choisir le dossier d'un projet"), modal=True)

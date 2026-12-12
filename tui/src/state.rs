@@ -188,6 +188,12 @@ pub struct State {
     pub font_scale: Option<f32>,
     #[serde(default, deserialize_with = "deserialize_sessions")]
     pub sessions: HashMap<String, Session>,
+    /// Worktrees retirés de la liste par l'utilisateur : ils ne sont plus ajoutés automatiquement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_worktrees: Vec<PathBuf>,
+    /// Dépôts dont la ligne « worktrees (n) » est dépliée dans la liste des projets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expanded_worktrees: Vec<PathBuf>,
 }
 
 fn path() -> PathBuf {

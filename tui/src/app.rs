@@ -43,7 +43,7 @@ use crate::setup::{self, SetupAction, SetupOutcome, SetupState};
 use crate::state::{self, Session, SessionTab, State};
 use crate::ui;
 use crate::util;
-use crate::worktree::{self, AddMode, Worktree};
+use crate::worktree::{self, AddMode, ProjectRow, Worktree};
 
 const POLL_OTHERS: Duration = Duration::from_secs(30);
 const QUIET_AFTER: Duration = Duration::from_secs(4);
@@ -212,7 +212,14 @@ pub enum AgentsMsg {
 }
 
 pub enum GitMsg {
-    Status { project: PathBuf, repo: Option<Repo>, status: Option<Result<Status, String>>, cost: Duration },
+    /// `worktrees` : worktrees liés trouvés, pour un dépôt principal ouvert à sa racine.
+    Status {
+        project: PathBuf,
+        repo: Option<Repo>,
+        status: Option<Result<Status, String>>,
+        worktrees: Option<Vec<PathBuf>>,
+        cost: Duration,
+    },
     Log { project: PathBuf, key: GraphKey, rows: Vec<GraphRow>, lanes: usize, count: usize },
     Done { project: PathBuf, desc: String, result: Result<String, String>, success: Option<String>, commit: bool },
     Branches { project: PathBuf, result: Result<Vec<Branch>, String> },
@@ -240,6 +247,19 @@ pub enum Activity {
     Running,
     Done,
     Bell,
+}
+
+impl Activity {
+    /// La plus importante des deux : cloche, puis sortie en cours, puis sortie terminée.
+    pub fn most_urgent(self, other: Activity) -> Activity {
+        let rank = |a: Activity| match a {
+            Activity::Bell => 3,
+            Activity::Running => 2,
+            Activity::Done => 1,
+            Activity::None => 0,
+        };
+        if rank(other) > rank(self) { other } else { self }
+    }
 }
 
 pub enum Tab {
@@ -891,6 +911,8 @@ pub struct HitMap {
     pub tab_close: Vec<(usize, Rect)>,
     pub new_tab: Option<Rect>,
     pub projects: Vec<(usize, Rect)>,
+    /// Lignes « worktrees (n) » de la liste des projets (dépôt principal).
+    pub worktree_groups: Vec<(PathBuf, Rect)>,
     pub add_project: Option<Rect>,
     pub collapse_sidebar: Option<Rect>,
     pub rail_items: Vec<(RailHit, Rect)>,
@@ -942,6 +964,7 @@ pub struct App {
     pub focus: Focus,
     pub section: Section,
     pub git_tab: GitTab,
+    /// Ligne sélectionnée de la liste des projets (indice dans `project_rows()`).
     pub sel_project: usize,
     pub sel_agent: usize,
     pub sel_change: usize,
@@ -1216,22 +1239,27 @@ impl App {
                     .as_deref()
                     .map(|m| worktree::insert_index(&pairs, m))
                     .unwrap_or(self.projects.len());
-                let mut proj = Project::new(path);
+                let mut proj = Project::new(path.clone());
                 proj.worktree_of = main_canon;
+                let selected = self.selected_project_row();
                 self.projects.insert(insert_at, proj);
                 if let Some(a) = self.active {
                     if a >= insert_at {
                         self.active = Some(a + 1);
                     }
                 }
-                if self.sel_project >= insert_at {
-                    self.sel_project += 1;
-                }
+                let selected = selected.map(|row| match row {
+                    ProjectRow::Project(i) if i >= insert_at => ProjectRow::Project(i + 1),
+                    other => other,
+                });
+                self.restore_project_row(selected);
                 (insert_at, true)
             }
         };
         self.request_refresh(index, Duration::ZERO, false);
         if activate {
+            // Ouvert explicitement : il peut de nouveau être affiché automatiquement.
+            self.state.hidden_worktrees.retain(|p| *p != path);
             self.activate(index);
             if newly_added {
                 if let Some(cmd) = prefill.filter(|s| !s.is_empty()) {
@@ -1267,7 +1295,9 @@ impl App {
         }
         self.active = Some(index);
         self.git_watch_state = None;
-        self.sel_project = index;
+        // Worktree d'un groupe replié : on déplie le groupe pour le montrer.
+        self.reveal_active_project();
+        self.sel_project = self.project_rows().iter().position(|r| *r == ProjectRow::Project(index)).unwrap_or(0);
         self.sel_agent = 0;
         self.agent_offset = 0;
         self.sel_change = 0;
@@ -1310,8 +1340,109 @@ impl App {
         self.dirty = true;
     }
 
+    /// Affiche sous `main` (dépôt principal ouvert) les worktrees créés hors de sidetty, et retire
+    /// ceux qui ont disparu, s'ils n'ont aucun terminal ouvert et ne sont pas le projet actif.
+    fn sync_discovered_worktrees(&mut self, main: &Path, found: &[PathBuf]) {
+        self.state.hidden_worktrees.retain(|p| p.exists());
+        let pairs: Vec<(PathBuf, Option<PathBuf>)> =
+            self.projects.iter().map(|p| (p.path.clone(), p.worktree_of.clone())).collect();
+        let (add, gone) = worktree::sync_worktrees(main, found, &pairs, &self.state.hidden_worktrees);
+        for path in &add {
+            self.add_worktree_project(path, Some(main), None, false);
+        }
+        let mut removed = false;
+        for path in &gone {
+            let Some(index) = self.project_index(path) else { continue };
+            if Some(index) == self.active || self.pane_project.values().any(|p| p == path) {
+                continue;
+            }
+            let selected = self.selected_project_row();
+            self.projects.remove(index);
+            self.state.sessions.remove(&path.to_string_lossy().into_owned());
+            if let Some(a) = self.active {
+                if a > index {
+                    self.active = Some(a - 1);
+                }
+            }
+            let selected = selected.and_then(|row| match row {
+                ProjectRow::Project(i) if i == index => None,
+                ProjectRow::Project(i) if i > index => Some(ProjectRow::Project(i - 1)),
+                other => Some(other),
+            });
+            self.restore_project_row(selected);
+            removed = true;
+        }
+        if removed {
+            self.save_state();
+        }
+    }
+
+    /// Lignes de la liste des projets (worktrees regroupés sous leur dépôt).
+    pub fn project_rows(&self) -> Vec<ProjectRow> {
+        let pairs: Vec<(PathBuf, Option<PathBuf>)> =
+            self.projects.iter().map(|p| (p.path.clone(), p.worktree_of.clone())).collect();
+        worktree::project_rows(&pairs, &self.state.expanded_worktrees)
+    }
+
+    /// Déplie le groupe de worktrees qui cache le projet actif, s'il y en a un.
+    fn reveal_active_project(&mut self) {
+        let Some(index) = self.active else { return };
+        if self.project_rows().contains(&ProjectRow::Project(index)) {
+            return;
+        }
+        if let Some(main) = self.projects[index].worktree_of.clone() {
+            if !self.state.expanded_worktrees.contains(&main) {
+                self.state.expanded_worktrees.push(main);
+            }
+        }
+    }
+
+    fn selected_project_row(&self) -> Option<ProjectRow> {
+        self.project_rows().get(self.sel_project).cloned()
+    }
+
+    /// Resélectionne `row` après un changement de la liste (ou la ligne la plus proche).
+    fn restore_project_row(&mut self, row: Option<ProjectRow>) {
+        let rows = self.project_rows();
+        let key = |r: &ProjectRow| match r {
+            ProjectRow::Project(i) => (0, *i, None),
+            ProjectRow::Worktrees { main, .. } => (1, 0, Some(main.clone())),
+        };
+        let found = row
+            .and_then(|row| rows.iter().position(|r| key(r) == key(&row)))
+            .or_else(|| self.active.and_then(|a| rows.iter().position(|r| *r == ProjectRow::Project(a))));
+        self.sel_project = found.unwrap_or(self.sel_project).min(rows.len().saturating_sub(1));
+    }
+
+    /// Déplie ou replie les worktrees de `main` dans la liste des projets.
+    fn toggle_worktree_group(&mut self, main: &Path) {
+        let selected = self.selected_project_row();
+        if let Some(pos) = self.state.expanded_worktrees.iter().position(|p| p == main) {
+            self.state.expanded_worktrees.remove(pos);
+        } else {
+            self.state.expanded_worktrees.push(main.to_path_buf());
+        }
+        // La ligne de groupe garde la sélection ; un worktree masqué la lui cède.
+        let selected = match selected {
+            Some(ProjectRow::Project(i)) if !self.project_rows().contains(&ProjectRow::Project(i)) => {
+                Some(ProjectRow::Worktrees { main: main.to_path_buf(), count: 0, expanded: false })
+            }
+            other => other,
+        };
+        self.restore_project_row(selected);
+        self.save_state();
+        self.dirty = true;
+    }
+
     fn remove_project(&mut self, path: &Path) {
         let Some(index) = self.project_index(path) else { return };
+        // Un worktree retiré à la main n'est plus réaffiché automatiquement.
+        if self.projects[index].worktree_of.is_some() && path.exists() {
+            let path = path.to_path_buf();
+            if !self.state.hidden_worktrees.contains(&path) {
+                self.state.hidden_worktrees.push(path);
+            }
+        }
         let ids: Vec<PaneId> = self.pane_project.iter().filter(|(_, p)| p.as_path() == path).map(|(id, _)| *id).collect();
         for id in ids {
             if matches!(self.modal, Modal::Search { pane, .. } if pane == id) {
@@ -3073,7 +3204,10 @@ impl App {
             let start = Instant::now();
             let repo = repo.or_else(|| Repo::discover(&path));
             let status = repo.as_ref().map(|r| r.status());
-            let _ = tx.send(AppEvent::Git(GitMsg::Status { project: path, repo, status, cost: start.elapsed() }));
+            let worktrees = repo.as_ref().filter(|r| r.worktree_of.is_none() && is_repo_root(&path, r)).and_then(|r| {
+                worktree::linked_worktrees(&r.root, &r.git_dir)
+            });
+            let _ = tx.send(AppEvent::Git(GitMsg::Status { project: path, repo, status, worktrees, cost: start.elapsed() }));
         });
     }
 
@@ -4323,12 +4457,20 @@ impl App {
     fn handle_git(&mut self, msg: GitMsg) {
         self.dirty = true;
         match msg {
-            GitMsg::Status { project, repo, status, cost } => {
+            GitMsg::Status { project, repo, status, worktrees, cost } => {
                 let Some(index) = self.project_index(&project) else { return };
+                let worktree_of = repo.as_ref().and_then(|r| r.worktree_of.clone());
+                if self.projects[index].worktree_of != worktree_of {
+                    // Le projet rejoint (ou quitte) le groupe de son dépôt : la liste change de
+                    // lignes, la sélection doit rester sur la même ligne.
+                    let selected = self.selected_project_row();
+                    self.projects[index].worktree_of = worktree_of;
+                    self.reveal_active_project();
+                    self.restore_project_row(selected.or_else(|| self.active.map(ProjectRow::Project)));
+                }
                 let p = &mut self.projects[index];
                 p.inflight = false;
                 p.discovered = true;
-                p.worktree_of = repo.as_ref().and_then(|r| r.worktree_of.clone());
                 p.repo = repo;
                 p.next_auto = Instant::now() + (cost * 6).min(Duration::from_secs(30));
                 match status {
@@ -4360,6 +4502,9 @@ impl App {
                         self.sel_change = n.saturating_sub(1);
                     }
                     self.reload_graph(false);
+                }
+                if let Some(found) = worktrees {
+                    self.sync_discovered_worktrees(&project, &found);
                 }
             }
             GitMsg::Log { project, key, rows, lanes, count } => {
@@ -5700,19 +5845,28 @@ impl App {
             _ => {}
         }
         match self.section {
-            Section::Projects => match key.code {
-                KeyCode::Enter => {
-                    let i = self.sel_project;
+            Section::Projects => match (self.selected_project_row(), key.code) {
+                // Ligne « worktrees (n) » : Entrée, espace ou ←/→ déplient ou replient.
+                (Some(ProjectRow::Worktrees { main, expanded, .. }), code) => {
+                    let wanted = match code {
+                        KeyCode::Enter | KeyCode::Char(' ') => Some(!expanded),
+                        KeyCode::Right => Some(true),
+                        KeyCode::Left => Some(false),
+                        _ => None,
+                    };
+                    if wanted.is_some_and(|w| w != expanded) {
+                        self.toggle_worktree_group(&main);
+                    }
+                }
+                (Some(ProjectRow::Project(i)), KeyCode::Enter) => {
                     self.activate(i);
                     self.focus = Focus::Main;
                 }
-                KeyCode::Delete | KeyCode::Char('x') | KeyCode::Char('d') => {
-                    let i = self.sel_project;
+                (Some(ProjectRow::Project(i)), KeyCode::Delete | KeyCode::Char('x') | KeyCode::Char('d')) => {
                     self.ask_remove_project(i);
                 }
                 // Menu du projet (comme le clic droit) ; `m` est déjà pris par le message de commit.
-                KeyCode::Char(' ') | KeyCode::F(10) => {
-                    let i = self.sel_project;
+                (Some(ProjectRow::Project(i)), KeyCode::Char(' ') | KeyCode::F(10)) => {
                     let (x, y) = self.hit.projects.iter().find(|(j, _)| *j == i).map(|(_, r)| (r.x + 2, r.y + 1)).unwrap_or((2, 2));
                     self.open_project_menu(i, x, y);
                 }
@@ -5814,7 +5968,7 @@ impl App {
             if len == 0 { 0 } else { (value as isize + delta).clamp(0, len as isize - 1) as usize }
         };
         match self.section {
-            Section::Projects => self.sel_project = clamp(self.sel_project, self.projects.len()),
+            Section::Projects => self.sel_project = clamp(self.sel_project, self.project_rows().len()),
             Section::Agents => {
                 let now = util::now_secs();
                 let n = self.project().map(|p| p.visible_agents(now).len()).unwrap_or(0);
@@ -7069,6 +7223,11 @@ impl App {
                     self.activate(i);
                     return;
                 }
+                if let Some((main, _)) = self.hit.worktree_groups.iter().find(|(_, r)| inside(r)).cloned() {
+                    self.section = Section::Projects;
+                    self.toggle_worktree_group(&main);
+                    return;
+                }
                 if let Some((i, _)) = self.hit.agents.iter().find(|(_, r)| inside(r)) {
                     let i = *i;
                     self.focus = Focus::Sidebar;
@@ -7571,6 +7730,12 @@ fn default_worktree_folder_text(main_repo: &Path, branch: &str, branches: &[Bran
     util::shorten_home(&worktree::default_folder(main_repo, fb))
 }
 
+/// Vrai si le projet `path` est ouvert à la racine du dépôt `repo` (et pas dans un sous-dossier).
+fn is_repo_root(path: &Path, repo: &Repo) -> bool {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    canon(path) == canon(&repo.root)
+}
+
 fn git_dir_mtimes(git_dir: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
     let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     (mtime(git_dir.to_path_buf()), mtime(git_dir.join("refs/heads")))
@@ -7855,6 +8020,113 @@ pub(crate) mod tests {
         assert!(menu_labels(&app).contains(&"Supprimer ce worktree…"));
         app.handle_key(press(KeyCode::Esc));
         assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn worktree_group_folds_and_unfolds_from_the_keyboard() {
+        let mut app = test_app_with_projects();
+        let main = PathBuf::from("/tmp/alpha");
+        for name in ["alpha-a", "alpha-b"] {
+            let mut wt = Project::new(PathBuf::from(format!("/tmp/{name}")));
+            wt.worktree_of = Some(main.clone());
+            app.projects.insert(1, wt);
+        }
+        // Replié par défaut : alpha, « worktrees (2) », beta.
+        let rows = app.project_rows();
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(&rows[1], ProjectRow::Worktrees { count: 2, expanded: false, .. }));
+
+        app.focus = Focus::Sidebar;
+        app.section = Section::Projects;
+        app.sel_project = 1;
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(app.project_rows().len(), 5, "déplié");
+        assert_eq!(app.sel_project, 1, "la ligne de groupe reste sélectionnée");
+
+        // Replier depuis un worktree sélectionné : la sélection revient sur la ligne de groupe.
+        app.sel_project = 3;
+        app.toggle_worktree_group(&main);
+        assert_eq!(app.project_rows().len(), 3);
+        assert_eq!(app.sel_project, 1);
+    }
+
+    #[test]
+    fn project_selection_survives_worktrees_joining_their_group() {
+        // Au démarrage, les worktrees ne sont pas encore reconnus : une ligne par projet.
+        let status_for = |project: &str, of: Option<&str>| GitMsg::Status {
+            project: PathBuf::from(project),
+            repo: Some(Repo {
+                root: PathBuf::from(project),
+                git_dir: PathBuf::from(format!("{project}/.git")),
+                worktree_of: of.map(PathBuf::from),
+            }),
+            status: None,
+            worktrees: None,
+            cost: Duration::from_millis(1),
+        };
+        let setup = |active: usize| {
+            let mut app = test_app_with_projects();
+            for name in ["alpha-b", "alpha-a"] {
+                app.projects.insert(1, Project::new(PathBuf::from(format!("/tmp/{name}"))));
+            }
+            app.active = Some(active);
+            app.sel_project = active;
+            app
+        };
+
+        // Projet actif après le groupe : il garde sa ligne, et le cadre ne défile pas dans le vide.
+        let mut app = setup(3);
+        app.handle_git(status_for("/tmp/alpha-a", Some("/tmp/alpha")));
+        app.handle_git(status_for("/tmp/alpha-b", Some("/tmp/alpha")));
+        assert_eq!(app.project_rows().len(), 3, "alpha, worktrees (2), beta");
+        assert_eq!(app.project_rows()[app.sel_project], ProjectRow::Project(3));
+
+        // Projet actif dans le groupe : le groupe se déplie pour le montrer.
+        let mut app = setup(2);
+        app.handle_git(status_for("/tmp/alpha-a", Some("/tmp/alpha")));
+        app.handle_git(status_for("/tmp/alpha-b", Some("/tmp/alpha")));
+        assert_eq!(app.project_rows().len(), 5);
+        assert_eq!(app.project_rows()[app.sel_project], ProjectRow::Project(2));
+    }
+
+    #[test]
+    fn worktrees_created_outside_sidetty_appear_under_their_repo() {
+        let mut app = test_app_with_projects();
+        let tmp = std::env::temp_dir().join(format!("sidetty-wt-discovery-{}", std::process::id()));
+        let wt = tmp.join("acme-api-agent");
+        std::fs::create_dir_all(&wt).unwrap();
+        let wt = wt.canonicalize().unwrap();
+        let main = PathBuf::from("/tmp/alpha");
+        let status = |found: Vec<PathBuf>| GitMsg::Status {
+            project: main.clone(),
+            repo: None,
+            status: None,
+            worktrees: Some(found),
+            cost: Duration::from_millis(1),
+        };
+        let paths = |app: &App| app.projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>();
+
+        // Ajouté sous son dépôt, sans changer le projet actif.
+        app.handle_git(status(vec![wt.clone()]));
+        assert_eq!(paths(&app), vec![main.clone(), wt.clone(), PathBuf::from("/tmp/beta")]);
+        assert_eq!(app.projects[1].worktree_of.as_deref(), Some(main.as_path()));
+        assert_eq!(app.active, Some(0));
+
+        // Retiré à la main : n'est plus réajouté.
+        app.projects.remove(1);
+        app.state.hidden_worktrees.push(wt.clone());
+        app.handle_git(status(vec![wt.clone()]));
+        assert_eq!(app.projects.len(), 2);
+
+        // Réaffiché, puis retiré tout seul quand le worktree disparaît.
+        app.state.hidden_worktrees.clear();
+        app.handle_git(status(vec![wt.clone()]));
+        assert_eq!(app.projects.len(), 3);
+        app.active = Some(2);
+        std::fs::remove_dir_all(&tmp).unwrap();
+        app.handle_git(status(Vec::new()));
+        assert_eq!(paths(&app), vec![main.clone(), PathBuf::from("/tmp/beta")]);
+        assert_eq!(app.active, Some(1), "le projet actif reste le même après le retrait");
     }
 
     pub(crate) fn test_app_with_projects() -> App {
@@ -8788,6 +9060,7 @@ pub(crate) mod tests {
             project: proj_path.clone(),
             repo: None,
             status: Some(Ok(st1.clone())),
+            worktrees: None,
             cost: Duration::from_millis(5),
         });
         assert!(app.projects[0].project_files.is_some(), "cache préservé si état git identique");
@@ -8798,6 +9071,7 @@ pub(crate) mod tests {
             project: proj_path.clone(),
             repo: None,
             status: Some(Ok(st2)),
+            worktrees: None,
             cost: Duration::from_millis(5),
         });
         assert!(app.projects[0].project_files.is_none(), "cache invalidé quand l'état git change");

@@ -2,6 +2,7 @@
 
 from gi.repository import Gdk, Gtk, Pango
 
+from . import worktree as worktree_mod
 from .i18n import N_, tr, tr_n
 from .util import safe_text, shorten_home
 
@@ -115,6 +116,52 @@ class ProjectRow(Gtk.ListBoxRow):
             self.dot.set_tooltip_text(tr(tip))
 
 
+# Ordre de priorité des pastilles d'un groupe de worktrees replié.
+_ACTIVITY_RANK = {"bell": 3, "running": 2, "done": 1}
+
+
+def most_urgent_activity(projects):
+    """Activité la plus importante des projets : cloche, puis sortie en cours, puis terminée."""
+    return max((p.activity for p in projects if p.activity), key=lambda a: _ACTIVITY_RANK.get(a, 0), default=None)
+
+
+class WorktreeGroupRow(Gtk.ListBoxRow):
+    """Ligne « worktrees (n) » sous un dépôt qui en a au moins deux : un clic les déroule."""
+
+    __gtype_name__ = "SidettyWorktreeGroupRow"
+
+    def __init__(self, main, panel):
+        super().__init__()
+        self.main = main
+        self.panel = panel
+        self.add_css_class("project-row")
+        self.add_css_class("worktree-group-row")
+        box = Gtk.Box(spacing=6, margin_start=22, margin_end=8, margin_top=2, margin_bottom=2)
+        self.chevron = Gtk.Label(label="▸")
+        self.chevron.add_css_class("card-chevron")
+        self.label = Gtk.Label(xalign=0, hexpand=True)
+        self.label.add_css_class("dim-label")
+        self.dot = Gtk.Box(valign=Gtk.Align.CENTER, visible=False)
+        self.dot.add_css_class("activity-dot")
+        for widget in (self.chevron, self.label, self.dot):
+            box.append(widget)
+        self.set_child(box)
+
+    def refresh(self, count, expanded):
+        self.chevron.set_label("▾" if expanded else "▸")
+        self.label.set_label(tr("worktrees ({n})", n=count))
+        self.set_tooltip_text(tr("Replier les worktrees") if expanded else tr("Afficher les worktrees"))
+        # Replié : pastille si un des worktrees travaille, a fini ou sonne.
+        kids = [p for p in self.panel.window.projects if p.worktree_of == self.main]
+        activity = most_urgent_activity(kids)
+        for css, _tip in ACTIVITY_CLASSES.values():
+            self.dot.remove_css_class(css)
+        shown = ACTIVITY_CLASSES.get(activity) if not expanded else None
+        self.dot.set_visible(shown is not None)
+        if shown:
+            self.dot.add_css_class(shown[0])
+
+
 class ProjectsPanel(Gtk.Box):
     __gtype_name__ = "SidettyProjectsPanel"
 
@@ -122,6 +169,7 @@ class ProjectsPanel(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self.window = window
         self.rows = {}
+        self.groups = {}  # dépôt -> WorktreeGroupRow
         self._collapsed = False
 
         header = Gtk.Box(spacing=4)
@@ -149,7 +197,7 @@ class ProjectsPanel(Gtk.Box):
         self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         self.list.add_css_class("navigation-sidebar")
         self.list.add_css_class("project-list")
-        self.list.connect("row-activated", lambda _l, row: window.activate_project(row.project))
+        self.list.connect("row-activated", self._on_row_activated)
 
         self.scroller = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER,
@@ -159,6 +207,55 @@ class ProjectsPanel(Gtk.Box):
         self.scroller.set_child(self.list)
         self.append(header)
         self.append(self.scroller)
+
+    def _on_row_activated(self, _list, row):
+        if isinstance(row, WorktreeGroupRow):
+            self.window.toggle_worktree_group(row.main)
+        else:
+            self.window.activate_project(row.project)
+
+    def _relayout(self):
+        """Range les lignes : chaque dépôt, sa ligne « worktrees (n) » s'il en a au moins deux,
+        puis ses worktrees, masqués quand le groupe est replié."""
+        projects = [p for p in self.window.projects if p.path in self.rows]
+        rows = worktree_mod.project_rows([(p.path, p.worktree_of) for p in projects], self.window.expanded_worktrees())
+        order = []
+        mains = set()
+        for row in rows:
+            if row[0] == "project":
+                order.append(self.rows[projects[row[1]].path])
+                continue
+            _kind, main, count, expanded = row
+            mains.add(main)
+            group = self.groups.get(main)
+            if group is None:
+                group = self.groups[main] = WorktreeGroupRow(main, self)
+            group.refresh(count, expanded)
+            order.append(group)
+        for main in [m for m in self.groups if m not in mains]:
+            group = self.groups.pop(main)
+            if group.get_parent() is not None:
+                self.list.remove(group)
+        visible = set(map(id, order))
+        hidden = [r for p in projects if id(r := self.rows[p.path]) not in visible]
+        for widget in order:
+            widget.set_visible(True)
+        for widget in hidden:
+            widget.set_visible(False)
+        wanted = order + hidden
+        current = []
+        index = 0
+        while (child := self.list.get_row_at_index(index)) is not None:
+            current.append(child)
+            index += 1
+        if current != wanted:
+            selected = self.list.get_selected_row()
+            for child in current:
+                self.list.remove(child)
+            for widget in wanted:
+                self.list.append(widget)
+            if selected is not None and selected.get_visible():
+                self.list.select_row(selected)
 
     def _refresh_header(self):
         self.chevron.set_label("▸" if self._collapsed else "▾")
@@ -175,10 +272,7 @@ class ProjectsPanel(Gtk.Box):
     def add(self, project, index=None):
         row = ProjectRow(project, self)
         self.rows[project.path] = row
-        if index is None:
-            self.list.append(row)
-        else:
-            self.list.insert(row, index)
+        self.list.append(row)  # rangé à sa place par refresh_all()
         self._refresh_header()
         self.refresh_all()
 
@@ -190,6 +284,7 @@ class ProjectsPanel(Gtk.Box):
         self.refresh_all()
 
     def refresh_all(self):
+        self._relayout()
         for row in self.rows.values():
             row.refresh()
 
@@ -197,8 +292,16 @@ class ProjectsPanel(Gtk.Box):
         row = self.rows.get(project.path)
         if row is not None:
             row.refresh()
+        group = self.groups.get(project.worktree_of) if project.worktree_of else None
+        if group is not None:
+            kids = sum(1 for p in self.window.projects if p.worktree_of == project.worktree_of)
+            group.refresh(kids, project.worktree_of in self.window.expanded_worktrees())
 
     def select(self, project):
         row = self.rows.get(project.path)
-        if row is not None:
-            self.list.select_row(row)
+        if row is None:
+            return
+        # Worktree d'un groupe replié : on déplie le groupe pour le montrer.
+        if not row.get_visible() and project.worktree_of in self.groups:
+            self.window.toggle_worktree_group(project.worktree_of)
+        self.list.select_row(row)

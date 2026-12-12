@@ -5,19 +5,24 @@ import time
 from gi.repository import GLib, Gtk
 
 from . import agents as agent_mod
+from . import worktree as worktree_mod
 from .i18n import tr, tr_n
-from .projects_panel import ACTIVITY_CLASSES
+from .projects_panel import ACTIVITY_CLASSES, most_urgent_activity
 from .sidebar_logic import git_changes_badge, max_rail_projects, project_initial, visible_project_indices
 from .util import clear_box, safe_text
 
 
 class _RailProjectButton(Gtk.Button):
+    """Un dépôt du rail ; ses worktrees y comptent (projet actif, activité, agents)."""
+
     __gtype_name__ = "SidettyRailProjectButton"
 
-    def __init__(self, project, window):
+    def __init__(self, members, window):
         super().__init__(halign=Gtk.Align.CENTER, focusable=False)
-        self.project = project
+        self.members = members
+        self.project = members[0]
         self.window = window
+        project = self.project
         self.add_css_class("flat")
         self.add_css_class("rail-project-btn")
 
@@ -36,13 +41,18 @@ class _RailProjectButton(Gtk.Button):
         overlay.add_overlay(self.dot)
 
         self.set_child(overlay)
-        self.connect("clicked", lambda *_: window.activate_project(project))
+        self.connect("clicked", lambda *_: self._activate())
         self.refresh()
+
+    def _activate(self):
+        # Le worktree actif reste actif ; sinon, le dépôt.
+        if self.window.active not in self.members:
+            self.window.activate_project(self.project)
 
     def refresh(self):
         project = self.project
-        is_active = self.window.active is project
-        active_agents = getattr(project, "active_agents", 0)
+        is_active = self.window.active in self.members
+        active_agents = sum(getattr(p, "active_agents", 0) for p in self.members)
 
         self.badge.set_label(project_initial(project.name))
         if is_active:
@@ -56,16 +66,20 @@ class _RailProjectButton(Gtk.Button):
 
         for css, _tip in ACTIVITY_CLASSES.values():
             self.dot.remove_css_class(css)
-        activity = ACTIVITY_CLASSES.get(project.activity)
+        activity = ACTIVITY_CLASSES.get(most_urgent_activity(self.members))
         self.dot.set_visible(activity is not None)
         if activity:
             self.dot.add_css_class(activity[0])
 
-        # Infobulle : nom du projet et état (branche, modifications, agents, activité).
+        # Infobulle : nom du projet (et du worktree actif) et son état (branche, modifications,
+        # agents, activité).
+        shown = self.window.active if is_active else project
         parts = [safe_text(project.name)]
-        st = project.status
-        if project.repo.discovered:
-            if not project.repo.is_repo:
+        if shown is not project:
+            parts[0] += " · " + safe_text(shown.name)
+        st = shown.status
+        if shown.repo.discovered:
+            if not shown.repo.is_repo:
                 parts.append(tr("pas de dépôt git"))
             elif st is not None:
                 if st.detached:
@@ -92,6 +106,7 @@ class SidebarRail(Gtk.Box):
         self.window = window
         self._project_buttons = {}
         self._project_order = []
+        self._groups = []
         self._max_rows = None
         self._pending_visibility = False
 
@@ -164,34 +179,39 @@ class SidebarRail(Gtk.Box):
         return False
 
     def _apply_visible_projects(self):
-        projects = self.window.projects
-        total = len(projects)
+        groups = self._groups
+        total = len(groups)
         if total == 0:
             return
-        active_idx = projects.index(self.window.active) if self.window.active in projects else None
+        active = self.window.active
+        active_idx = next((i for i, members in enumerate(groups) if active in members), None)
         limit = total if self._max_rows is None else self._max_rows
         shown = set(visible_project_indices(total, active_idx, limit))
-        for i, project in enumerate(projects):
-            btn = self._project_buttons.get(project.path)
+        for i, members in enumerate(groups):
+            btn = self._project_buttons.get(members[0].path)
             if btn is not None:
                 btn.set_visible(i in shown)
 
     def refresh(self):
         """Met à jour les projets, l'indicateur agents et l'indicateur git du rail."""
         projects = self.window.projects
-        order = [p.path for p in projects]
+        # Une ligne par dépôt : ses worktrees n'ont pas la leur.
+        pairs = [(p.path, p.worktree_of) for p in projects]
+        self._groups = [[projects[i] for i in group] for group in worktree_mod.rail_groups(pairs)]
+        order = [tuple(p.path for p in members) for members in self._groups]
         if order != self._project_order:
             clear_box(self.projects_box)
             self._project_buttons = {}
             self._project_order = order
-            for project in projects:
-                btn = _RailProjectButton(project, self.window)
-                self._project_buttons[project.path] = btn
+            for members in self._groups:
+                btn = _RailProjectButton(members, self.window)
+                self._project_buttons[members[0].path] = btn
                 self.projects_box.append(btn)
         else:
-            for project in projects:
-                btn = self._project_buttons.get(project.path)
+            for members in self._groups:
+                btn = self._project_buttons.get(members[0].path)
                 if btn is not None:
+                    btn.members = members
                     btn.refresh()
 
         active = self.window.active

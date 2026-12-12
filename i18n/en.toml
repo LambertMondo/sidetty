@@ -103,6 +103,9 @@
 "⊟ bas" = "⊟ below"
 "☰ commandes" = "☰ commands"
 "⌕ rechercher" = "⌕ search"
+"worktrees ({n})" = "worktrees ({n})"
+"Afficher les worktrees" = "Show worktrees"
+"Replier les worktrees" = "Fold worktrees"
 
 # Panneau git
 "CONTRÔLE DE SOURCE" = "SOURCE CONTROL"

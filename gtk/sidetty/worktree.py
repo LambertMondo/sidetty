@@ -173,6 +173,39 @@ def insert_index(projects: list[tuple[str, str | None]], main_repo: str) -> int:
     return pos
 
 
+def project_rows(projects: list[tuple[str, str | None]], expanded: list[str]) -> list[tuple]:
+    """Lignes de la liste des projets : chaque dépôt, suivi de ses worktrees. À partir de deux
+    worktrees, ils sont regroupés sous une ligne repliable, dépliée si le dépôt est dans
+    `expanded`. Un worktree dont le dépôt n'est pas ouvert reste un projet ordinaire.
+    Chaque ligne vaut `("project", indice)` ou `("worktrees", dépôt, nombre, déplié)`."""
+    open_paths = {path for path, _of in projects}
+    rows: list[tuple] = []
+    for i, (path, of) in enumerate(projects):
+        if of is not None and of in open_paths:
+            continue  # affiché sous son dépôt
+        rows.append(("project", i))
+        kids = [j for j, (_p, o) in enumerate(projects) if o == path]
+        if len(kids) >= 2:
+            is_open = path in expanded
+            rows.append(("worktrees", path, len(kids), is_open))
+            if not is_open:
+                continue
+        rows.extend(("project", j) for j in kids)
+    return rows
+
+
+def rail_groups(projects: list[tuple[str, str | None]]) -> list[list[int]]:
+    """Projets du rail (barre latérale rétractée) : un worktree dont le dépôt est ouvert n'y a pas
+    de ligne à lui (son initiale serait celle du dépôt), il compte avec son dépôt. Chaque élément :
+    l'indice du projet affiché, suivi de ceux des worktrees qu'il représente."""
+    open_paths = {path for path, _of in projects}
+    return [
+        [i] + [j for j, (_p, o) in enumerate(projects) if o == path]
+        for i, (path, of) in enumerate(projects)
+        if of is None or of not in open_paths
+    ]
+
+
 def filter_openable_worktrees(worktrees: list[Worktree], main_repo: str, open_paths: list[str]) -> list[Worktree]:
     """Filtre la sortie de `list_worktrees` pour « Ouvrir un worktree » : retire le dépôt nu,
     le dépôt principal et les worktrees déjà ouverts, tout en gardant les entrées `prunable`."""
@@ -214,6 +247,43 @@ def list_worktrees(repo_path: str | os.PathLike[str]) -> list[Worktree]:
         check=True,
     )
     return parse_porcelain(proc.stdout.decode("utf-8", "replace"))
+
+
+def linked_worktrees(root: str, git_dir: str) -> list[str] | None:
+    """Worktrees liés du dépôt principal `root` (dossiers existants, chemins réels), pour les
+    afficher sous leur dépôt même quand ils ont été créés hors de sidetty (par un agent, en
+    ligne de commande). Sans dossier `worktrees` dans `git_dir`, git n'est pas lancé. `None` si
+    git échoue : on ne conclut alors rien."""
+    if not os.path.isdir(os.path.join(git_dir, "worktrees")):
+        return []
+    try:
+        listed = list_worktrees(root)
+    except gitrepo.GitError:
+        return None
+    main = os.path.realpath(root)
+    result = []
+    for wt in listed:
+        if wt.bare or wt.prunable or not os.path.isdir(wt.path):
+            continue
+        path = os.path.realpath(wt.path)
+        if path != main:
+            result.append(path)
+    return result
+
+
+def sync_worktrees(
+    main_repo: str,
+    found: list[str],
+    projects: list[tuple[str, str | None]],
+    hidden: list[str],
+) -> tuple[list[str], list[str]]:
+    """Compare les worktrees trouvés (`found`) aux projets ouverts : renvoie ceux à ajouter sous
+    `main_repo` (ni déjà ouverts, ni retirés de la liste par l'utilisateur, `hidden`) et les
+    projets worktrees de `main_repo` qui n'existent plus (absents de `found` et du disque)."""
+    open_paths = {path for path, _of in projects}
+    add = [p for p in found if p not in open_paths and p not in hidden]
+    gone = [path for path, of in projects if of == main_repo and path not in found and not os.path.exists(path)]
+    return add, gone
 
 
 def add_worktree(

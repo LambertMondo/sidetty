@@ -192,6 +192,58 @@ pub fn insert_index(projects: &[(PathBuf, Option<PathBuf>)], main_repo: &Path) -
     pos
 }
 
+/// Ligne de la liste des projets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectRow {
+    /// Le projet d'indice donné.
+    Project(usize),
+    /// Ligne « worktrees (n) » sous un dépôt qui en a au moins deux : un clic les déroule.
+    Worktrees { main: PathBuf, count: usize, expanded: bool },
+}
+
+/// Lignes de la liste des projets : chaque dépôt, suivi de ses worktrees. À partir de deux
+/// worktrees, ils sont regroupés sous une ligne repliable, dépliée si le dépôt est dans
+/// `expanded`. Un worktree dont le dépôt n'est pas ouvert reste un projet ordinaire.
+pub fn project_rows(projects: &[(PathBuf, Option<PathBuf>)], expanded: &[PathBuf]) -> Vec<ProjectRow> {
+    let is_open = |main: &Path| projects.iter().any(|(path, _)| path == main);
+    let children = |main: &Path| -> Vec<usize> {
+        projects.iter().enumerate().filter(|(_, (_, of))| of.as_deref() == Some(main)).map(|(j, _)| j).collect()
+    };
+    let mut rows = Vec::with_capacity(projects.len() + 1);
+    for (i, (path, of)) in projects.iter().enumerate() {
+        if of.as_deref().is_some_and(is_open) {
+            continue; // affiché sous son dépôt
+        }
+        rows.push(ProjectRow::Project(i));
+        let kids = children(path);
+        if kids.len() >= 2 {
+            let open = expanded.contains(path);
+            rows.push(ProjectRow::Worktrees { main: path.clone(), count: kids.len(), expanded: open });
+            if !open {
+                continue;
+            }
+        }
+        rows.extend(kids.into_iter().map(ProjectRow::Project));
+    }
+    rows
+}
+
+/// Projets du rail (barre latérale rétractée) : un worktree dont le dépôt est ouvert n'y a pas
+/// de ligne à lui (son initiale serait celle du dépôt), il compte avec son dépôt. Chaque élément :
+/// le projet affiché, suivi des worktrees qu'il représente.
+pub fn rail_groups(projects: &[(PathBuf, Option<PathBuf>)]) -> Vec<Vec<usize>> {
+    let is_open = |main: &Path| projects.iter().any(|(path, _)| path == main);
+    projects
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, of))| !of.as_deref().is_some_and(is_open))
+        .map(|(i, (path, _))| {
+            let kids = projects.iter().enumerate().filter(|(_, (_, of))| of.as_deref() == Some(path.as_path()));
+            std::iter::once(i).chain(kids.map(|(j, _)| j)).collect()
+        })
+        .collect()
+}
+
 /// Filtre la sortie de `list_worktrees` pour « Ouvrir un worktree » : retire le dépôt nu,
 /// le dépôt principal et les worktrees déjà ouverts, tout en gardant les entrées `prunable`.
 pub fn filter_openable_worktrees(worktrees: Vec<Worktree>, main_repo: &Path, open_paths: &[PathBuf]) -> Vec<Worktree> {
@@ -244,6 +296,47 @@ pub fn list_worktrees(repo_path: &Path) -> GitResult<Vec<Worktree>> {
     let out = git::run_t(repo_path, &["worktree", "list", "--porcelain"], None, Duration::from_secs(15))?;
     let text = check_output(out, "worktree")?;
     Ok(parse_porcelain(&text))
+}
+
+/// Worktrees liés du dépôt principal `root` (dossiers existants, chemins canoniques), pour les
+/// afficher sous leur dépôt même quand ils ont été créés hors de sidetty (par un agent, en
+/// ligne de commande). Sans dossier `worktrees` dans `git_dir`, git n'est pas lancé. `None` si
+/// git échoue : on ne conclut alors rien.
+pub fn linked_worktrees(root: &Path, git_dir: &Path) -> Option<Vec<PathBuf>> {
+    if !git_dir.join("worktrees").is_dir() {
+        return Some(Vec::new());
+    }
+    let main = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let list = list_worktrees(root).ok()?;
+    Some(
+        list.into_iter()
+            .filter(|wt| !wt.bare && !wt.prunable && wt.path.is_dir())
+            .map(|wt| wt.path.canonicalize().unwrap_or(wt.path))
+            .filter(|p| *p != main)
+            .collect(),
+    )
+}
+
+/// Compare les worktrees trouvés (`found`) aux projets ouverts : renvoie ceux à ajouter sous
+/// `main_repo` (ni déjà ouverts, ni retirés de la liste par l'utilisateur, `hidden`) et les
+/// projets worktrees de `main_repo` qui n'existent plus (absents de `found` et du disque).
+pub fn sync_worktrees(
+    main_repo: &Path,
+    found: &[PathBuf],
+    projects: &[(PathBuf, Option<PathBuf>)],
+    hidden: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let add = found
+        .iter()
+        .filter(|p| !projects.iter().any(|(path, _)| path == *p) && !hidden.contains(p))
+        .cloned()
+        .collect();
+    let gone = projects
+        .iter()
+        .filter(|(path, of)| of.as_deref() == Some(main_repo) && !found.contains(path) && !path.exists())
+        .map(|(path, _)| path.clone())
+        .collect();
+    (add, gone)
 }
 
 /// Crée un worktree via `git worktree add` et renvoie la sortie d'erreur git en cas d'échec.
@@ -539,6 +632,15 @@ mod tests {
         assert!(branches.contains(&Some("local-feat")));
         assert!(branches.contains(&Some("feat/remote-x")));
 
+        // Découverte des worktrees liés (ceux créés hors de sidetty, par exemple par un agent).
+        let git_dir = main_repo.join(".git");
+        let linked = linked_worktrees(&main_repo, &git_dir).unwrap();
+        assert_eq!(linked.len(), 3);
+        for wt in [&wt_new, &wt_local, &wt_remote] {
+            assert!(linked.contains(&wt.canonicalize().unwrap()));
+        }
+        assert!(!linked.contains(&main_canon));
+
         // Refus de suppression quand le worktree contient des modifications.
         fs::write(wt_new.join("README.md"), "# modifié\n").unwrap();
         let err = remove_worktree(&main_repo, &wt_new).unwrap_err();
@@ -559,6 +661,71 @@ mod tests {
         let after = list_worktrees(&main_repo).unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].branch.as_deref(), Some("main"));
+        assert_eq!(linked_worktrees(&main_repo, &git_dir), Some(Vec::new()));
+    }
+
+    #[test]
+    fn project_rows_group_two_or_more_worktrees() {
+        let p = |s: &str| PathBuf::from(format!("/tmp/{s}"));
+        let projects = vec![
+            (p("acme-api"), None),
+            (p("acme-api-a"), Some(p("acme-api"))),
+            (p("acme-api-b"), Some(p("acme-api"))),
+            (p("billing-worker"), None),
+            (p("billing-worker-x"), Some(p("billing-worker"))),
+            (p("orphan-wt"), Some(p("closed-repo"))),
+        ];
+        let group = |expanded| ProjectRow::Worktrees { main: p("acme-api"), count: 2, expanded };
+        // Replié : la ligne de groupe remplace les deux worktrees ; un seul worktree reste affiché.
+        assert_eq!(
+            project_rows(&projects, &[]),
+            vec![
+                ProjectRow::Project(0),
+                group(false),
+                ProjectRow::Project(3),
+                ProjectRow::Project(4),
+                ProjectRow::Project(5),
+            ]
+        );
+        // Déplié : les worktrees suivent la ligne de groupe.
+        assert_eq!(
+            project_rows(&projects, &[p("acme-api")]),
+            vec![
+                ProjectRow::Project(0),
+                group(true),
+                ProjectRow::Project(1),
+                ProjectRow::Project(2),
+                ProjectRow::Project(3),
+                ProjectRow::Project(4),
+                ProjectRow::Project(5),
+            ]
+        );
+        // Rail : une ligne par dépôt, worktrees compris (déplié ou non) ; l'orphelin garde la sienne.
+        assert_eq!(rail_groups(&projects), vec![vec![0, 1, 2], vec![3, 4], vec![5]]);
+    }
+
+    #[test]
+    fn sync_worktrees_adds_new_and_reports_vanished() {
+        let tmp = TempDir::new("sync");
+        let main = tmp.path().join("acme-api");
+        let kept = tmp.path().join("acme-api-kept");
+        let fresh = tmp.path().join("acme-api-agent");
+        let dismissed = tmp.path().join("acme-api-dismissed");
+        let vanished = tmp.path().join("acme-api-vanished");
+        let other = tmp.path().join("billing-worker-wt");
+        for dir in [&main, &kept, &fresh, &dismissed] {
+            fs::create_dir(dir).unwrap();
+        }
+        let projects = vec![
+            (main.clone(), None),
+            (kept.clone(), Some(main.clone())),
+            (vanished.clone(), Some(main.clone())),
+            (other.clone(), Some(tmp.path().join("billing-worker"))),
+        ];
+        let found = vec![kept.clone(), fresh.clone(), dismissed.clone()];
+        let (add, gone) = sync_worktrees(&main, &found, &projects, &[dismissed.clone()]);
+        assert_eq!(add, vec![fresh]);
+        assert_eq!(gone, vec![vanished]);
     }
 
     #[test]
