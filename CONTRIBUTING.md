@@ -86,6 +86,29 @@ assistant does not intercept input.
 Please keep pull requests focused, describe how you tested them, and include a
 screenshot for visual changes.
 
+### Code layout
+
+Both flavours use the same folders, so a feature lives at the same place on each
+side (`tui/src/git/worktree.rs` and `gtk/sidetty/git/worktree.py`):
+
+| Folder | What it holds |
+| :--- | :--- |
+| `launch/` | Start-up: window or terminal mode (terminal flavour), sidetty launched inside sidetty, update check |
+| `config/` | `config.toml` settings, saved state and sessions, themes, the first-run assistant's logic |
+| `git/` | Git through its command line, without UI: status and branches, worktrees, commit graph lanes, diff model |
+| `agents/` | Agent discovery and the `agent` sub-command |
+| `files/` | A project's files: listing, fuzzy quick open, content search, opening in your editor |
+| `text/` | Markdown to the shared document model, links in terminal lines, syntax colouring |
+| `terminal/` | Embedded terminals: PTY and emulator, splits, keys (terminal flavour); history and long commands (desktop app) |
+| `ui/` | Drawing: `ui/mod.rs` (terminal flavour), GTK widgets in `sidebar/`, `tabs/` and `dialogs/` (desktop app) |
+| `window/` | The terminal flavour's native borderless window (winit, softbuffer, cosmic-text) |
+
+At the top stay the entry point (`main.rs`, `__main__.py`), the application state
+and events (`app.rs`; `app.py` and `window.py`), `i18n` and `util`. A folder's main
+module is its `mod.rs` or `__init__.py` (`crate::git`, `sidetty.git`). In the
+desktop app, only `ui/`, `app.py`, `window.py` and `util.py` import GTK, so the
+tests run without it: keep logic you want to test out of `ui/`.
+
 ---
 
 # Contribuer à sidetty
@@ -177,3 +200,27 @@ l'assistant de premier lancement n'intercepte pas les entrées.
 
 Merci de garder des pull requests ciblées, de décrire comment tu les as testées et
 de joindre une capture pour les changements visuels.
+
+### Organisation du code
+
+Les deux versions utilisent les mêmes dossiers : une fonction se trouve au même
+endroit de chaque côté (`tui/src/git/worktree.rs` et `gtk/sidetty/git/worktree.py`).
+
+| Dossier | Contenu |
+| :--- | :--- |
+| `launch/` | Démarrage : mode fenêtre ou terminal (version terminal), sidetty lancé dans sidetty, nouvelles versions |
+| `config/` | Réglages de `config.toml`, état et sessions sauvegardés, thèmes, logique de l'assistant de premier lancement |
+| `git/` | Git par sa ligne de commande, sans interface : état et branches, worktrees, couloirs du graphe, modèle de diff |
+| `agents/` | Découverte des agents et sous-commande `agent` |
+| `files/` | Les fichiers d'un projet : listage, ouverture rapide approximative, recherche dans le contenu, ouverture dans l'éditeur |
+| `text/` | Markdown vers le modèle commun, liens dans les lignes de terminal, coloration syntaxique |
+| `terminal/` | Terminaux intégrés : PTY et émulateur, divisions, touches (version terminal) ; historique et commandes longues (application de bureau) |
+| `ui/` | Dessin : `ui/mod.rs` (version terminal), widgets GTK dans `sidebar/`, `tabs/` et `dialogs/` (application de bureau) |
+| `window/` | La fenêtre native borderless de la version terminal (winit, softbuffer, cosmic-text) |
+
+Restent à la racine le point d'entrée (`main.rs`, `__main__.py`), l'état de
+l'application et ses événements (`app.rs` ; `app.py` et `window.py`), `i18n` et
+`util`. Le module principal d'un dossier est son `mod.rs` ou son `__init__.py`
+(`crate::git`, `sidetty.git`). Dans l'application de bureau, seuls `ui/`, `app.py`,
+`window.py` et `util.py` importent GTK, et les tests tournent sans : garde hors de
+`ui/` la logique que tu veux tester.
