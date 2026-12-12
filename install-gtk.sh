@@ -16,6 +16,8 @@
 #
 # Optional environment variable:
 #   SIDETTY_VERSION  Release tag to install (e.g. v0.6.0). Defaults to latest.
+# Set by the desktop app's update command (not meant to be set by hand):
+#   SIDETTY_RUNNING_VERSION  Version the open app runs from, kept by the cleanup below.
 #
 # Uninstall:
 #   curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh -s -- --uninstall
@@ -248,8 +250,11 @@ for file in install.sh bin/sidetty sidetty/__main__.py; do
 done
 
 # The version running now stays until the next update: its files must not vanish under it.
+# That is the linked one, and the one the app's update command names: after an update without
+# a restart, the open app still runs the version before the linked one.
 # (Reinstalling the same version replaces its files with identical ones.)
 PREVIOUS="$(linked_version)" || PREVIOUS=
+RUNNING="${SIDETTY_RUNNING_VERSION:-}"
 TARGET="$APP_DIR/$VERSION_TAG"
 if [ -e "$TARGET" ]; then
     mv "$TARGET" "$TMP_DIR/replaced"
@@ -259,7 +264,12 @@ mv "$EXTRACTED" "$TARGET"
 # Command, menu entry and icon (gtk/install.sh, run from its final place).
 if ! sh "$TARGET/install.sh"; then
     rm -rf "$TARGET"
-    [ -e "$TMP_DIR/replaced" ] && mv "$TMP_DIR/replaced" "$TARGET"
+    if [ -e "$TMP_DIR/replaced" ]; then
+        mv "$TMP_DIR/replaced" "$TARGET"
+    elif [ -n "$PREVIOUS" ] && [ -x "$APP_DIR/$PREVIOUS/bin/sidetty" ]; then
+        # install.sh moves the link last, but never leave it pointing at the removed folder.
+        ln -sf "$APP_DIR/$PREVIOUS/bin/sidetty" "$BIN_LINK"
+    fi
     exit 1
 fi
 
@@ -267,7 +277,7 @@ if [ "$VERSION_TAG" != "$PREVIOUS" ]; then
     for dir in "$APP_DIR"/v*; do
         [ -d "$dir" ] || continue
         name="$(basename "$dir")"
-        if [ "$name" != "$VERSION_TAG" ] && [ "$name" != "$PREVIOUS" ]; then
+        if [ "$name" != "$VERSION_TAG" ] && [ "$name" != "$PREVIOUS" ] && [ "$name" != "$RUNNING" ]; then
             rm -rf "$dir"
         fi
     done

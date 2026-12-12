@@ -47,7 +47,6 @@ fi
 
 mkdir -p "$BIN_DIR" "$APPS_DIR" "$ICON_DIR"
 chmod +x "$HERE/bin/sidetty"
-ln -sf "$HERE/bin/sidetty" "$BIN_DIR/sidetty"
 cp "$HERE/sidetty/data/icons/hicolor/scalable/apps/$APP_ID.svg" "$ICON_DIR/$APP_ID.svg"
 /usr/bin/python3 -c '
 import sys
@@ -64,6 +63,8 @@ with open(src, encoding="utf-8") as f:
 with open(dst, "w", encoding="utf-8") as f:
     f.write(text)
 ' "$HERE/data/$APP_ID.desktop.in" "$APPS_DIR/$APP_ID.desktop" "$BIN_DIR/sidetty"
+# Le lien en dernier : si une étape échoue avant, `sidetty` lance toujours la version d'avant.
+ln -sf "$HERE/bin/sidetty" "$BIN_DIR/sidetty"
 update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
 gtk-update-icon-cache -f -t "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
 

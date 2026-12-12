@@ -123,7 +123,9 @@ def install_command(package_dir, data_home=None, home=None):
     """Commande de mise à jour de l'application de bureau, d'après la façon dont elle a été
     installée : depuis un clone git (`gtk/install.sh`), on tire la dernière version ; depuis
     l'archive d'une release (`install-gtk.sh`, paquet dans `<releases_dir>/vX.Y.Z/sidetty`), on
-    relance l'installeur. Sinon None (on montre seulement les notes)."""
+    relance l'installeur, en lui nommant la version en cours : après une mise à jour sans
+    redémarrage, ce n'est plus celle du lien `sidetty`, et ses fichiers doivent rester. Sinon None
+    (on montre seulement les notes)."""
     package = Path(package_dir).resolve()
     root = package.parents[1]
     if (root / ".git").exists() and (root / "gtk" / "install.sh").is_file():
@@ -133,5 +135,6 @@ def install_command(package_dir, data_home=None, home=None):
     if home is None:
         home = os.path.expanduser("~")
     if package.parent.parent == releases_dir(data_home, home).resolve():
-        return f"curl -fsSL {INSTALLER_URL} | sh"
+        running = shlex.quote(package.parent.name)
+        return f"curl -fsSL {INSTALLER_URL} | SIDETTY_RUNNING_VERSION={running} sh"
     return None
