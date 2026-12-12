@@ -7859,7 +7859,9 @@ impl App {
                         if inside(&area) && !self.collapsed_cards.contains(&Card::from_section(section)) {
                             let saved = self.section;
                             self.section = section;
-                            self.move_selection(if up { -3 } else { 3 });
+                            // Modifications, Fichiers, Markdown : une ligne par cran, comme la palette.
+                            let step = if section == Section::Changes { 1 } else { 3 };
+                            self.move_selection(if up { -step } else { step });
                             self.section = saved;
                         }
                     }
@@ -9802,6 +9804,21 @@ pub(crate) mod tests {
         assert!(matches!(app.modal, Modal::Help { scroll: 4 }));
         app.handle(AppEvent::InputClosed);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn wheel_moves_the_git_card_selection_one_line_per_notch() {
+        let mut app = test_app_with_projects();
+        let change = |i: usize| Change { path: format!("f{i}"), code: 'M', group: Group::Unstaged, orig_path: None };
+        app.projects[0].status = Some(Status { unstaged: (0..6).map(change).collect(), ..Default::default() });
+        app.hit.changes_area = Rect::new(0, 10, 30, 10);
+        let wheel = |app: &mut App, kind| app.handle_mouse(MouseEvent { kind, column: 5, row: 12, modifiers: KeyModifiers::NONE });
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_eq!(app.sel_change, 1);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_eq!(app.sel_change, 2);
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert_eq!(app.sel_change, 1);
     }
 
     #[test]
