@@ -3143,6 +3143,13 @@ fn wrapped_lines(text: &str, width: usize) -> u16 {
     lines as u16
 }
 
+/// Texte secondaire de l'assistant (descriptions, étape, « Passer »…) : couleur de texte normale.
+/// Le gris de `dim()` (couleur 8 de la palette) est trop pâle sur fond sombre, et se confond
+/// avec le fond de certains thèmes (solarized-dark) ou de certains terminaux.
+fn setup_text() -> Style {
+    Style::new()
+}
+
 /// Dessine l'assistant de premier lancement en plein écran (carte centrée d'au plus 72 colonnes).
 /// Renvoie la zone de la carte, ou `None` si le terminal est trop petit (< 40 × 14).
 pub fn render_setup(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &mut HitMap, now: Instant) -> Option<Rect> {
@@ -3155,7 +3162,7 @@ pub fn render_setup(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &mut
         let lines_needed = wrapped_lines(msg, area.width as usize).min(area.height);
         let y = area.y + area.height.saturating_sub(lines_needed) / 2;
         let msg_area = Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y));
-        f.render_widget(Paragraph::new(Span::styled(msg, dim())).centered().wrap(Wrap { trim: true }), msg_area);
+        f.render_widget(Paragraph::new(Span::styled(msg, setup_text())).centered().wrap(Wrap { trim: true }), msg_area);
         return None;
     }
 
@@ -3207,7 +3214,7 @@ pub fn render_setup(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &mut
     let progress_line = Line::from(vec![
         Span::styled(setup.step.dots(), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
         Span::raw("  "),
-        Span::styled(step_label, dim()),
+        Span::styled(step_label, setup_text()),
     ]);
     f.render_widget(Paragraph::new(progress_line), progress_area);
 
@@ -3308,7 +3315,7 @@ fn render_setup_language(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mu
     let desc = i18n::tr("Choisis la langue de l'interface. L'aperçu change en direct.");
     let desc_h = wrapped_lines(desc, w).min(2).min(bottom.saturating_sub(y + 3));
     if desc_h > 0 {
-        f.render_widget(Paragraph::new(Span::styled(desc, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
+        f.render_widget(Paragraph::new(Span::styled(desc, setup_text())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
         y += desc_h;
     }
     if y + 4 <= bottom {
@@ -3352,7 +3359,7 @@ fn render_setup_opening(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut
     let desc = setup_opening_desc();
     let desc_h = wrapped_lines(desc, w).min(3).min(bottom.saturating_sub(y + 3));
     if desc_h > 0 {
-        f.render_widget(Paragraph::new(Span::styled(desc, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
+        f.render_widget(Paragraph::new(Span::styled(desc, setup_text())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
         y += desc_h;
     }
     if y + 4 <= bottom {
@@ -3407,7 +3414,7 @@ fn render_setup_theme(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &m
     let max_desc_h = bottom.saturating_sub(y + sample_h + min_list_h).min(2);
     let desc_h = wrapped_lines(desc, w).min(max_desc_h);
     if desc_h > 0 {
-        f.render_widget(Paragraph::new(Span::styled(desc, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
+        f.render_widget(Paragraph::new(Span::styled(desc, setup_text())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
         y += desc_h;
     }
 
@@ -3528,7 +3535,7 @@ fn render_setup_agents(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut 
     let desc_budget = bottom.saturating_sub(y + reserve_after).min(2);
     let desc_h = wrapped_lines(desc, w).min(desc_budget);
     if desc_h > 0 {
-        f.render_widget(Paragraph::new(Span::styled(desc, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
+        f.render_widget(Paragraph::new(Span::styled(desc, setup_text())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
         y += desc_h;
     }
 
@@ -3554,7 +3561,7 @@ fn render_setup_agents(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut 
     let sub_budget = bottom.saturating_sub(y + items_need).min(2);
     let sub_h = wrapped_lines(sub, w).min(sub_budget);
     if sub_h > 0 {
-        f.render_widget(Paragraph::new(Span::styled(sub, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, sub_h));
+        f.render_widget(Paragraph::new(Span::styled(sub, setup_text())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, sub_h));
         y += sub_h;
     }
 
@@ -3562,7 +3569,7 @@ fn render_setup_agents(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut 
         let empty = i18n::tr("Aucun fichier d'instructions trouvé. Tu pourras le faire plus tard : palette → Agents : instructions pour les IA.");
         let rem = bottom.saturating_sub(y);
         if rem > 0 {
-            f.render_widget(Paragraph::new(Span::styled(empty, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, rem));
+            f.render_widget(Paragraph::new(Span::styled(empty, setup_text())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, rem));
         }
         return;
     }
@@ -3582,11 +3589,11 @@ fn render_setup_agents(f: &mut Frame, area: Rect, setup: &SetupState, hit: &mut 
         };
         let label = format!("{} — {shown}{suffix}", item.label);
         let selected = setup.agents_sel == item_idx;
+        // Une entrée déjà ajoutée le dit dans son texte ; sélectionnée, elle n'est pas en gras.
         let style = match (selected, item.already_added) {
-            (true, true) => dim().add_modifier(Modifier::REVERSED),
+            (true, true) => Style::new().add_modifier(Modifier::REVERSED),
             (true, false) => Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD),
-            (false, true) => dim(),
-            (false, false) => Style::new(),
+            (false, _) => setup_text(),
         };
         y += render_setup_choice(f, area.x, y, area.width, avail, prefix, &label, style, item_idx, hit);
     }
@@ -3679,7 +3686,7 @@ fn render_setup_editor(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &
     let max_desc_h = bottom.saturating_sub(y + hint_h + min_list_h).min(3);
     let desc_h = wrapped_lines(desc, w).min(max_desc_h);
     if desc_h > 0 {
-        f.render_widget(Paragraph::new(Span::styled(desc, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
+        f.render_widget(Paragraph::new(Span::styled(desc, setup_text())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, desc_h));
         y += desc_h;
     }
 
@@ -3722,14 +3729,8 @@ fn render_setup_editor(f: &mut Frame, area: Rect, setup: &mut SetupState, hit: &
             let avail = (list_h - used_rows) as u16;
             let selected = idx == setup.editor_idx;
             let prefix = if selected { " (●) " } else { " ( ) " };
-            let missing_helix = setup.editor_choices[idx].kind == EditorChoiceKind::Helix && !setup.editor_choices[idx].installed;
-            let style = if selected {
-                Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-            } else if missing_helix {
-                dim()
-            } else {
-                Style::new()
-            };
+            // Un Helix absent le dit dans son libellé (téléchargement proposé).
+            let style = if selected { Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { setup_text() };
             let drawn = render_setup_choice(
                 f,
                 area.x,
@@ -3781,7 +3782,7 @@ fn render_setup_ready(f: &mut Frame, area: Rect) {
     let shortcuts = setup::essential_shortcuts();
     if bottom.saturating_sub(y) >= shortcuts.len() as u16 + 2 {
         let intro = fit(i18n::tr("Les raccourcis essentiels pour démarrer :"), w);
-        f.render_widget(Paragraph::new(Line::from(Span::styled(intro, dim()))), Rect::new(area.x, y, area.width, 1));
+        f.render_widget(Paragraph::new(Line::from(Span::styled(intro, setup_text()))), Rect::new(area.x, y, area.width, 1));
         y += 1;
     }
 
@@ -3819,9 +3820,9 @@ fn render_setup_ready(f: &mut Frame, area: Rect) {
         let note = i18n::tr("Tu peux relancer cet assistant à tout moment : palette → Réglages : assistant de configuration…");
         let note_h = bottom.saturating_sub(y);
         if note_h == 1 {
-            f.render_widget(Paragraph::new(Line::from(Span::styled(fit(note, w), dim()))), Rect::new(area.x, y, area.width, 1));
+            f.render_widget(Paragraph::new(Line::from(Span::styled(fit(note, w), setup_text()))), Rect::new(area.x, y, area.width, 1));
         } else if note_h > 1 {
-            f.render_widget(Paragraph::new(Span::styled(note, dim())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, note_h));
+            f.render_widget(Paragraph::new(Span::styled(note, setup_text())).wrap(Wrap { trim: true }), Rect::new(area.x, y, area.width, note_h));
         }
     }
 }
@@ -3837,10 +3838,11 @@ fn render_setup_footer(f: &mut Frame, area: Rect, step: Step, hit: &mut HitMap) 
     let skip_text = format!(" {} ", i18n::tr("Passer"));
 
     let back_w = (back_text.width() as u16).min(area.width);
+    // Couleurs fixes : le fond gris foncé garde un texte clair, quel que soit le thème.
     let back_style = if step == Step::Language {
         dim()
     } else {
-        Style::new().fg(Color::Reset).bg(Color::Indexed(236))
+        Style::new().fg(Color::Indexed(253)).bg(Color::Indexed(236))
     };
     buf.set_stringn(area.x, area.y, &back_text, back_w as usize, back_style);
     if step != Step::Language {
@@ -3850,7 +3852,7 @@ fn render_setup_footer(f: &mut Frame, area: Rect, step: Step, hit: &mut HitMap) 
     let skip_w = (skip_text.width() as u16).min(area.width.saturating_sub(back_w + 1));
     if skip_w > 0 {
         let skip_x = area.right() - skip_w;
-        buf.set_stringn(skip_x, area.y, &skip_text, skip_w as usize, dim());
+        buf.set_stringn(skip_x, area.y, &skip_text, skip_w as usize, setup_text());
         hit.setup_actions.push((SetupAction::Skip, Rect::new(skip_x, area.y, skip_w, 1)));
 
         let next_avail = skip_x.saturating_sub(area.x + back_w + 2);
