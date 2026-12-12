@@ -124,7 +124,7 @@ In borderless window mode:
   themes need 24-bit colour (truecolor), which all modern terminals support.
 - **Shortcuts**: sidetty-tui uses **Alt+Shift+letter** and **Ctrl+Space**. If
   your terminal binds one of those, change it there, or use the command palette
-  and the clickable buttons (◫ right, ⊟ below, ☰ commands).
+  and the clickable buttons (⌕ search, ☰ commands).
 - **Mouse**: sidetty-tui captures the mouse (clicks, wheel, resizing by dragging,
   selection). Hold **Shift** to use your terminal's own selection instead.
 - **Copying**: selected text goes to the desktop clipboard through X11/XWayland.

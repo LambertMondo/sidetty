@@ -126,7 +126,7 @@ En mode fenêtre borderless :
   récents gèrent.
 - **Raccourcis** : sidetty-tui utilise **Alt+Maj+lettre** et **Ctrl+Espace**. Si
   ton terminal en réserve un, change-le dans ses réglages, ou passe par la palette
-  de commandes et les boutons cliquables (◫ droite, ⊟ bas, ☰ commandes).
+  de commandes et les boutons cliquables (⌕ rechercher, ☰ commandes).
 - **Souris** : sidetty-tui capte la souris (clics, molette, redimensionnement par
   glisser, sélection). Garde **Maj** enfoncée pour utiliser la sélection de ton
   terminal à la place.

@@ -99,13 +99,15 @@
 "Copié ({n} caractères)" = "Copied ({n} characters)"
 "Impossible de lancer le shell : {err}" = "Could not start shell: {err}"
 "sidetty : impossible de lancer le shell ({err})" = "sidetty: could not start shell ({err})"
-"◫ droite" = "◫ right"
-"⊟ bas" = "⊟ below"
 "☰ commandes" = "☰ commands"
 "⌕ rechercher" = "⌕ search"
 "worktrees ({n})" = "worktrees ({n})"
 "Afficher les worktrees" = "Show worktrees"
 "Replier les worktrees" = "Fold worktrees"
+"Réduire" = "Minimize"
+"Maximiser" = "Maximize"
+"Restaurer" = "Restore"
+"Plein écran" = "Full screen"
 
 # Panneau git
 "CONTRÔLE DE SOURCE" = "SOURCE CONTROL"

@@ -1046,17 +1046,22 @@ impl App {
         let [tabs_row, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
         self.hit.main_area = content;
 
-        // Boutons à droite de la barre d'onglets.
-        let mut right = tabs_row.right();
-        for (label, action) in [
-            (i18n::tr("◫ droite"), Action::SplitRight),
-            (i18n::tr("⊟ bas"), Action::SplitDown),
+        // Boutons à droite de la barre d'onglets, puis réduire / maximiser en fenêtre borderless.
+        // Diviser à droite / en bas : Alt+Maj+D / E, rappelés dans la barre d'état.
+        let mut buttons: Vec<(&str, Action)> = vec![
             (i18n::tr("⌕ rechercher"), Action::SearchProject),
             (i18n::tr("☰ commandes"), Action::OpenPalette),
-        ]
-            .into_iter()
-            .rev()
-        {
+        ];
+        if util::is_window_mode() {
+            buttons.push(("─", Action::WindowMinimize));
+            buttons.push((if self.window_maximized { "❐" } else { "□" }, Action::WindowMaximize));
+        }
+        // Barre étroite : les boutons ne gardent que leur icône.
+        let full: u16 = buttons.iter().map(|(label, _)| label.width() as u16 + 3).sum();
+        let compact = full + 16 > tabs_row.width;
+        let mut right = tabs_row.right();
+        for (label, action) in buttons.into_iter().rev() {
+            let label = if compact { label.split_whitespace().next().unwrap_or(label) } else { label };
             let text = format!(" {label} ");
             let w = text.width() as u16;
             if right < tabs_row.x + w + 16 {

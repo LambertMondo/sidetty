@@ -621,6 +621,13 @@ pub enum ContextAction {
     ProjectNewWorktree,
     ProjectRemoveWorktree,
     ProjectRemove,
+    // Menu de la fenêtre borderless (clic droit sur un espace vide, quand le bureau n'a pas le sien).
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    WindowMinimize,
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    WindowMaximize,
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    WindowFullscreen,
 }
 
 /// Entrée de menu contextuel ; `shortcut` (traduit, vide s'il n'y en a pas) s'affiche à droite.
@@ -804,6 +811,18 @@ pub enum Action {
     EditorOpenProject,
     InstallHelix,
     RunCommand(usize),
+    /// Fenêtre borderless : réduire, maximiser ou restaurer.
+    WindowMinimize,
+    WindowMaximize,
+}
+
+/// Demande de l'application à la fenêtre native (traitée par `window::WindowApp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "window"), allow(dead_code))]
+pub enum WindowRequest {
+    Minimize,
+    ToggleMaximize,
+    ToggleFullscreen,
 }
 
 pub struct Entry {
@@ -1020,6 +1039,11 @@ pub struct App {
     pub cell_px: (u16, u16),
     /// Sonnerie déclenchée hors focus en mode fenêtre native.
     bell_triggered: bool,
+    /// Action demandée à la fenêtre native (boutons et menu de la fenêtre).
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    window_request: Option<WindowRequest>,
+    /// Fenêtre native maximisée (choisit le symbole du bouton maximiser / restaurer).
+    pub window_maximized: bool,
     last_others_poll: Instant,
     last_git_watch: Instant,
     /// Dernière empreinte (git_dir, mtime de git_dir, mtime de refs/heads) du projet actif.
@@ -1104,6 +1128,8 @@ impl App {
             enhanced_keys: false,
             cell_px: (8, 16),
             bell_triggered: false,
+            window_request: None,
+            window_maximized: false,
             last_others_poll: now,
             last_git_watch: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
             git_watch_state: None,
@@ -1798,6 +1824,31 @@ impl App {
     #[cfg(feature = "window")]
     pub fn take_bell_triggered(&mut self) -> bool {
         std::mem::replace(&mut self.bell_triggered, false)
+    }
+
+    #[cfg(feature = "window")]
+    pub fn take_window_request(&mut self) -> Option<WindowRequest> {
+        self.window_request.take()
+    }
+
+    fn request_window(&mut self, request: WindowRequest) {
+        self.window_request = Some(request);
+        self.dirty = true;
+    }
+
+    /// Menu de la fenêtre au clic droit sur un espace vide, quand le bureau ne fournit pas le
+    /// sien (X11) : réduire, maximiser ou restaurer, plein écran.
+    #[cfg(feature = "window")]
+    pub fn open_window_menu(&mut self, x: u16, y: u16) {
+        let maximize = if self.window_maximized { i18n::tr("Restaurer") } else { i18n::tr("Maximiser") };
+        let items = vec![
+            ContextEntry::Item { label: i18n::tr("Réduire"), shortcut: "", action: ContextAction::WindowMinimize, enabled: true },
+            ContextEntry::Item { label: maximize, shortcut: "", action: ContextAction::WindowMaximize, enabled: true },
+            ContextEntry::Item { label: i18n::tr("Plein écran"), shortcut: "F11", action: ContextAction::WindowFullscreen, enabled: true },
+        ];
+        self.clear_hover_link();
+        self.set_modal(Modal::ContextMenu { pane: None, x, y, link: None, items, selected: 0 });
+        self.dirty = true;
     }
 
     /// Vrai si `(col, row)` est une zone vide permettant de déplacer la fenêtre borderless :
@@ -3076,6 +3127,12 @@ impl App {
     fn run_context_action(&mut self, pane: Option<PaneId>, link: Option<Link>, action: ContextAction) {
         if self.run_project_menu_action(action) {
             return;
+        }
+        match action {
+            ContextAction::WindowMinimize => return self.request_window(WindowRequest::Minimize),
+            ContextAction::WindowMaximize => return self.request_window(WindowRequest::ToggleMaximize),
+            ContextAction::WindowFullscreen => return self.request_window(WindowRequest::ToggleFullscreen),
+            _ => {}
         }
         let Some(pane_id) = pane else { return };
         match action {
@@ -5436,6 +5493,8 @@ impl App {
             Action::SetupAssistant => self.open_setup(false),
             Action::Help => self.set_modal(Modal::Help { scroll: 0 }),
             Action::OpenPalette => self.open_palette(PaletteKind::Commands),
+            Action::WindowMinimize => self.request_window(WindowRequest::Minimize),
+            Action::WindowMaximize => self.request_window(WindowRequest::ToggleMaximize),
             Action::Quit => self.request_quit(),
             Action::SearchTerminal => self.open_search(),
             Action::RenameTab => self.open_rename_active_tab(),
@@ -7862,6 +7921,8 @@ pub(crate) mod tests {
             enhanced_keys: false,
             cell_px: (8, 16),
             bell_triggered: false,
+            window_request: None,
+            window_maximized: false,
             last_others_poll: now,
             last_git_watch: now,
             git_watch_state: None,
@@ -8196,6 +8257,8 @@ pub(crate) mod tests {
             enhanced_keys: false,
             cell_px: (8, 16),
             bell_triggered: false,
+            window_request: None,
+            window_maximized: false,
             last_others_poll: now,
             last_git_watch: now,
             git_watch_state: None,

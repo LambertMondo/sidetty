@@ -36,7 +36,7 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 #[cfg(target_os = "linux")]
 use winit::platform::x11::WindowAttributesExtX11;
 
-use crate::app::{App, AppEvent};
+use crate::app::{App, AppEvent, WindowRequest};
 use crate::config::Settings;
 use crate::util;
 
@@ -119,6 +119,8 @@ struct WindowState {
     last_cursor_icon: CursorIcon,
     last_logical_size: (u32, u32),
     maximized: bool,
+    /// Session Wayland : le compositeur fournit le menu de la fenêtre (`show_window_menu`).
+    wayland: bool,
 }
 
 struct WindowApp {
@@ -188,8 +190,10 @@ impl WindowApp {
         window.set_ime_allowed(true);
 
         // Active le presse-papiers Wayland natif (`wl_data_device`) si on est sur Wayland.
+        let mut wayland = false;
         if let Ok(handle) = window.display_handle() {
             if let RawDisplayHandle::Wayland(wl) = handle.as_raw() {
+                wayland = true;
                 unsafe { util::init_wayland_clipboard(wl.display.as_ptr()) };
             }
         }
@@ -225,7 +229,9 @@ impl WindowApp {
             last_cursor_icon: CursorIcon::Default,
             last_logical_size: (init_w, init_h),
             maximized: init_max,
+            wayland,
         });
+        self.app.window_maximized = init_max;
 
         self.app.dirty = true;
         self.draw_frame();
@@ -255,6 +261,7 @@ impl WindowApp {
         let maximized = st.window.is_maximized();
         let fullscreen = st.window.fullscreen().is_some();
         st.maximized = maximized;
+        self.app.window_maximized = maximized;
         if !maximized && !fullscreen {
             let logical = phys.to_logical::<u32>(st.window.scale_factor());
             if logical.width >= 400 && logical.height >= 260 {
@@ -297,6 +304,15 @@ impl WindowApp {
 
     fn draw_frame(&mut self) {
         let Some(st) = self.state.as_mut() else { return };
+        match self.app.take_window_request() {
+            Some(WindowRequest::Minimize) => st.window.set_minimized(true),
+            Some(WindowRequest::ToggleMaximize) => st.window.set_maximized(!st.window.is_maximized()),
+            Some(WindowRequest::ToggleFullscreen) => {
+                let next = if st.window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) };
+                st.window.set_fullscreen(next);
+            }
+            None => {}
+        }
         let _ = st.terminal.draw(|f| self.app.render(f));
 
         let title = self.app.window_title();
@@ -568,6 +584,19 @@ impl ApplicationHandler<AppEvent> for WindowApp {
                         let _ = st.window.drag_window();
                         return;
                     }
+                }
+                // Clic droit sur un espace vide : menu de la fenêtre du bureau (Wayland), sinon le
+                // petit menu de sidetty (X11, où winit ne sait pas demander celui du bureau).
+                if state == ElementState::Pressed
+                    && cbtn == MouseButton::Right
+                    && self.app.is_window_drag_cell(col, row, total_rows)
+                {
+                    if st.wayland {
+                        st.window.show_window_menu(self.cursor_px);
+                    } else {
+                        self.app.open_window_menu(col, row);
+                    }
+                    return;
                 }
 
                 let kind = match state {
