@@ -67,6 +67,8 @@
 
 ### Installation
 
+Les deux versions s'installent séparément : chaque release publie `sidetty-tui` (un binaire par architecture) et l'application de bureau (`sidetty-gtk-v*.tar.gz`) dans des fichiers distincts, tu ne télécharges que celle que tu utilises.
+
 **Version Rust (`sidetty-tui`)** — binaires précompilés pour Linux `x86_64` et `aarch64` ([guide complet](docs/build-tui.fr.md) · [english](docs/build-tui.md)) :
 
 ```sh
@@ -75,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install.s
 
 # Ou via npm / npx (sans installer Rust)
 npx sidetty
-# npm install -g sidetty
+# npm install -g sidetty   # ajoute la commande sidetty-tui
 
 # Ou via Cargo (binaire précompilé avec cargo-binstall, ou compilé depuis les sources) / Nix
 cargo binstall sidetty-tui
@@ -100,12 +102,26 @@ sidetty-tui --version
 
 </details>
 
-**Application de bureau (`sidetty`)** - Ubuntu 24.04+ / Debian 13+ ([guide Fedora & Arch](docs/build-gtk.fr.md) · [english](docs/build-gtk.md)) :
+**Application de bureau (`sidetty`)** — une petite archive pour toutes les architectures ; GTK 4, libadwaita et VTE viennent de ta distribution ([guide complet, Fedora & Arch](docs/build-gtk.fr.md) · [english](docs/build-gtk.md)) :
+
 ```sh
+# Dépendances sur Ubuntu 24.04+ / Debian 13+
 sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91 python3-pygments
-git clone https://github.com/LambertMondo/sidetty.git
-cd sidetty/gtk && ./install.sh
+
+# Installation en 1 ligne (télécharge seulement l'application de bureau depuis la dernière release GitHub et vérifie l'empreinte SHA-256)
+curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh
+# Désinstaller : curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh -s -- --uninstall
 ```
+
+<details>
+<summary><strong>Lancer l'application de bureau depuis un clone (contributeurs)</strong></summary>
+
+```sh
+git clone https://github.com/LambertMondo/sidetty.git
+cd sidetty/gtk && ./install.sh   # la commande `sidetty` lance le clone : `git pull` la met à jour
+```
+
+</details>
 
 ## Utilisation et raccourcis
 
@@ -149,6 +165,7 @@ sidetty-tui agent --name "Relecture" -- <cmd> # suit un outil en arrière-plan d
 | Renommer / réordonner un onglet | Double-clic / Glisser l'onglet |
 | Menu du projet (nouveau terminal, ouvrir un fichier, rechercher, worktrees, retirer) | Clic droit sur un projet (`Espace` ou `Maj+F10` dans la liste) |
 | Fenêtre borderless (`sidetty-tui`) : déplacer / maximiser / redimensionner | Glisser la zone vide des onglets ou la barre d'état · Double-clic barre d'onglets · Glisser les bords |
+| Fenêtre borderless (`sidetty-tui`) : réduire / maximiser / menu de la fenêtre | `─` / `□` à droite de la barre d'onglets · Clic droit sur la zone vide des onglets ou la barre d'état |
 | Fenêtre borderless (`sidetty-tui`) : plein écran / zoom / copier · coller | `F11` · `Ctrl++` / `Ctrl+-` / `Ctrl+0` (`Ctrl+à`) · `Ctrl+Maj+C` / `Ctrl+Maj+V` |
 
 #### Panneau Git (`Alt+Maj+G`, `Échap` pour revenir au terminal)
@@ -221,6 +238,8 @@ Facultatif : `~/.config/sidetty/config.toml` (partagé par les deux versions), a
 | `diff_side_by_side` | Les deux | Afficher les diffs côte à côte (avant \| après) quand la place le permet (`false` = une colonne) | `true` |
 | `[[commands]]` | Les deux | Commandes personnalisées dans la palette (`name`, `run`, `placement` facultatif : `"tab"` ou `"split"`) | Aucune |
 | `worktree_prefill` | Les deux | Commande préremplie sans Entrée dans le premier terminal d'un worktree créé (ex. `"claude"`) | Non défini |
+| `check_updates` | Les deux | Chercher une nouvelle version sur GitHub une fois par jour et l'annoncer dans un coin (`false` = jamais) | `true` |
+| `nested_launch` | Les deux | `sidetty-tui` lancé depuis un terminal de sidetty : `"ask"` (demander), `"here"` (le lancer dans ce terminal) ou `"window"` (ouvrir sa propre fenêtre) | `"ask"` |
 | `font` | Les deux | Police à chasse fixe (ex. `"JetBrains Mono 12"` ; utilisée par GTK et la fenêtre borderless) | Police système |
 | `theme` | Bureau | Thème de fenêtre : `"system"`, `"dark"` ou `"light"` | `"system"` |
 | `SIDETTY_NO_SETUP` | Les deux (env) | Toute valeur non vide saute l'assistant de premier lancement | Non définie |
@@ -248,6 +267,8 @@ syntax_highlight = true        # les deux versions
 helix_download = true          # les deux versions
 diff_side_by_side = true       # les deux versions
 # worktree_prefill = "claude"  # les deux versions : prérempli sans Entrée dans un nouveau worktree
+check_updates = true           # les deux versions
+nested_launch = "ask"          # les deux versions : "ask", "here" ou "window"
 
 # [[commands]]
 # name = "Docker"
@@ -265,10 +286,14 @@ diff_side_by_side = true       # les deux versions
 
 - **Éditeur (nano par défaut, Helix en option) :** par défaut, sidetty utilise `editor`, `$VISUAL`, `$EDITOR`, puis un Helix déjà téléchargé par sidetty (ou dans le `PATH` à côté), puis `nano` (préinstallé sur presque tous les systèmes Linux), puis Helix (`hx`/`helix`). Quand `nano` est lancé sans options ni `~/.nanorc` personnel, sidetty ajoute `-l -m -i` (numéros de ligne, souris, indentation auto) tout en conservant la coloration syntaxique de `/etc/nanorc`, ajoute `-F` (`--multibuffer`) quand `editor_reuse = true` pour ouvrir les fichiers suivants dans le même panneau `nano` (un `nano` lancé sans `-F` n'est jamais réutilisé : son `Ctrl+R` insérerait le fichier dans le texte en cours), et affiche un court rappel des commandes essentielles à l'ouverture d'un éditeur (`nano`, `hx`, `vim`/`nvim`, `micro`, `emacs`, `kak`). L'ouverture transmet `+ligne` à nano/Vim/Neovim/Kakoune/micro/Emacs et `fichier:ligne:col` à Helix (ou ton modèle `{file}:{line}:{col}`) dans un shell neuf, et réutilise l'éditeur déjà ouvert dans le projet quand `editor_reuse = true`. Tant que Helix (`hx`/`helix`) est au premier plan, `Alt+Maj+U` et `Alt+Maj+C` lui sont laissés (les étiquettes et le message de commit restent accessibles via la palette, `Ctrl+clic` ou `c` dans le panneau Git). Si tu choisis Helix dans l'assistant de configuration (ou dans la palette : `Éditeur : installer Helix…`), ou si aucun éditeur n'est trouvé, sidetty télécharge la version officielle de Helix (17 Mo environ, empreinte vérifiée) dans `~/.local/share/sidetty/helix`, sans `sudo`, puis ouvre le fichier ; une fenêtre montre la progression (`Masquer` laisse le téléchargement continuer, `Annuler` l'arrête). Ce Helix prend un thème qui suit celui de sidetty, clair ou sombre, avec les mêmes couleurs que l'aperçu ([`themes/helix.toml`](themes/helix.toml)) ; crée `~/.config/helix/config.toml` pour utiliser tes propres réglages de Helix. Avec `helix_download = false`, un terminal s'ouvre à la place avec la commande d'installation de ta distribution déjà tapée. Un Helix dans ton `PATH`, `$VISUAL`, `$EDITOR` ou `editor` passe toujours en premier.
 - **Recherche dans le projet (`rg`) :** la recherche dans le contenu (`Alt+Maj+M`) utilise [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) s'il est dans le `PATH`, sinon `git grep` dans les dépôts Git. Hors d'un dépôt Git, installe `rg` pour chercher dans les fichiers.
-- **Worktrees :** un worktree est une deuxième copie du projet sur une autre branche, pour travailler (ou lancer un agent) sans toucher à tes fichiers en cours. Chaque worktree Git s'ouvre comme un projet sidetty, indenté avec `⎇` sous son dépôt principal s'il est ouvert. Crée, ouvre ou supprime un worktree par un clic droit sur le projet, depuis la palette (`Projet : nouveau / ouvrir / supprimer le worktree…`) ou avec `Ctrl+W` dans la fenêtre des branches (`Entrée` sur une branche active ailleurs ouvre son worktree). Le dossier par défaut suit `<dépôt>.<branche>`, la suppression passe par `git worktree remove` sans `--force` et conserve la branche.
-- **Onglet Markdown :** les fichiers Markdown sont groupés par dossier (la racine du projet d'abord). Clique sur un dossier, ou utilise `→` et `←`, pour l'ouvrir ou le fermer ; une pastille verte signale un fichier modifié ces dernières minutes, même dans un dossier fermé.
+- **Worktrees :** un worktree est une deuxième copie du projet sur une autre branche, pour travailler (ou lancer un agent) sans toucher à tes fichiers en cours. Chaque worktree Git s'ouvre comme un projet sidetty, indenté avec `⎇` sous son dépôt principal s'il est ouvert. Crée, ouvre ou supprime un worktree par un clic droit sur le projet, depuis la palette (`Projet : nouveau / ouvrir / supprimer le worktree…`) ou avec `Ctrl+W` dans la fenêtre des branches (`Entrée` sur une branche active ailleurs ouvre son worktree). Le dossier par défaut suit `<dépôt>.<branche>`, la suppression passe par `git worktree remove` sans `--force` et conserve la branche. Les worktrees créés hors de sidetty (par un agent ou en ligne de commande) apparaissent d'eux-mêmes sous leur dépôt, et ceux qui ont disparu sont retirés ; à partir de deux, ils se replient sous une ligne `worktrees (n)` (clic, `Entrée`, `→`/`←`). Un worktree retiré de la liste à la main reste masqué jusqu'à ce que tu le rouvres.
+- **Branches :** à partir de deux branches locales, un dépôt les liste aussi sous une ligne `branches (n)` (les plus récentes d'abord ; clic, `Entrée`, `→`/`←`) : `✓` marque la branche du dossier du dépôt, `⎇` une branche ouverte dans un worktree. Un clic sur une branche, ou `Entrée`, ne bascule jamais le dossier : il ouvre le dépôt pour sa propre branche, le worktree qui a la branche, ou sinon un nouveau worktree (`<dépôt>.<branche>`, fenêtre de création préremplie). Son menu du clic droit (au clavier : `Maj+F10` dans l'application de bureau, `Espace` ou `F10` dans la version terminal) permet aussi de basculer le dossier du dépôt sur la branche. Si un programme tourne dans un de ses terminaux (un agent, un éditeur, une commande) ou si le panneau Agents y a un agent au travail, sidetty demande d'abord et propose un worktree à la place : la bascule remplacerait les fichiers sous lui, et ses prochains commits iraient sur l'autre branche. La liste des branches de la carte Git pose la même question. Les noms de branche arrivent à git après `--` : une branche nommée comme une option (`--orphan`, que `git update-ref` permet) n'est jamais lue comme telle, et les caractères de contrôle ou de sens de lecture d'un nom s'affichent `�`.
+- **Onglet Markdown :** les fichiers Markdown sont groupés par dossier (la racine du projet d'abord). Clique sur un dossier, ou utilise `→` et `←`, pour l'ouvrir ou le fermer ; une pastille verte signale un fichier modifié ces dernières minutes, même dans un dossier fermé. Les dossiers et fichiers cachés (dont le nom commence par un point, comme `.github/` ou les skills et agents des outils d'IA dans `.agents/` et `.claude/`) n'y figurent pas, pour ne pas noyer les documents du projet ; ouvre-les depuis l'onglet Fichiers ou l'ouverture rapide.
+- **Nouvelles versions :** une fois par jour au plus, sidetty demande à GitHub la dernière version publiée (une requête, hors du fil de l'interface ; le résultat est gardé dans `~/.config/sidetty/update-check.json`). Quand une version plus récente existe, une petite bulle en bas à droite propose `Installer`, `Nouveautés` et `Ignorer cette version` ; `×` la cache jusqu'au prochain lancement, et les mêmes actions restent dans la palette (`Mise à jour : …`). `Installer` ouvre un onglet de terminal avec la bonne commande déjà tapée, sans Entrée : l'installeur en une ligne, `npm install -g sidetty` ou `cargo binstall`/`cargo install` pour `sidetty-tui` selon la façon dont il a été installé ; pour l'application de bureau, son installeur (`install-gtk.sh`) si elle vient d'une release, `git pull` puis `gtk/install.sh` si elle tourne depuis un clone. Nix et les builds locaux n'ont que les notes de version. `check_updates = false` coupe la vérification.
+- **sidetty dans sidetty :** lancer `sidetty-tui` depuis un terminal de sidetty, sur un bureau, n'ouvre plus une nouvelle fenêtre sans prévenir. Le sidetty en cours demande s'il faut le lancer dans ce terminal ou dans une nouvelle fenêtre, avec une case `Mémoriser ce choix` ; le choix est enregistré dans `config.toml` sous `nested_launch`, et la commande de palette `Réglages : sidetty dans sidetty, redemander à chaque fois` l'oublie. `--window` et `--tty` sautent la question, et sans bureau il se lance dans le terminal comme avant. L'application de bureau ne peut s'ouvrir que dans une fenêtre : elle ne pose pas la question.
+- **Notifications :** quand les terminaux d'un projet ont écrit pendant 10 secondes ou plus, puis se taisent alors que tu regardes ailleurs (un autre projet ou une autre fenêtre), typiquement un agent qui a fini ou qui attend une réponse, sidetty envoie une notification du bureau ; un clic dessus ouvre le projet. La fin d'une longue commande est annoncée de la même façon quand la fenêtre n'a pas le focus. La version terminal passe par `notify-send`, et n'envoie rien en SSH.
 - **Agents et protocole :** spécification complète du lanceur et du protocole fichiers dans [docs/agents.fr.md](docs/agents.fr.md) ([english](docs/agents.md)).
-- **Aperçu :** Markdown CommonMark/GFM en lecture seule (tables, cases à cocher, texte barré, métadonnées YAML) et code coloré (moteur de bat dans la version terminal, Pygments dans l'application de bureau, couleurs de ton thème ; `syntax_highlight = false` la coupe). Le bouton `✎ éditeur (e)` ouvre le fichier dans ton éditeur, à la place de l'aperçu : quand tu quittes l'éditeur, l'aperçu revient, rechargé. Les fichiers de plus de 2 Mio et les binaires ne sont pas affichés.
+- **Aperçu :** Markdown CommonMark/GFM en lecture seule (tables, dont le texte des cellules passe à la ligne pour tenir dans la largeur, cases à cocher, texte barré, métadonnées YAML) et code coloré (moteur de bat dans la version terminal, Pygments dans l'application de bureau, couleurs de ton thème ; `syntax_highlight = false` la coupe). Le bouton `✎ éditeur (e)` ouvre le fichier dans ton éditeur, à la place de l'aperçu : quand tu quittes l'éditeur, l'aperçu revient, rechargé. Les fichiers de plus de 2 Mio et les binaires ne sont pas affichés.
 - **Fenêtre native borderless (`sidetty-tui`) :** sur un bureau Linux local (Wayland ou X11, hors SSH), `sidetty-tui` ouvre par défaut sa propre fenêtre native sans barre de titre qui dessine directement la grille `ratatui` (bordures Box Drawing, blocs et Braille tracés au pixel près, police système ou `font` de `config.toml`, presse-papiers Wayland natif). Lancé depuis un shell interactif autonome, il se détache (`setsid`) et ferme ce shell dès que la fenêtre est affichée (sans toucher au terminal si tu es dans `tmux`, un IDE, SSH, Sidetty, ou si d'autres tâches tournent ; passe `--keep-terminal` pour le garder ouvert, `--tty` pour rester dans le terminal courant, ou `--no-default-features` à la compilation pour un binaire 100 % terminal sans dépendances fenêtre).
 - **Terminaux hôtes (`--tty`) :** certains terminaux gardent `Maj+PgPréc/PgSuiv` pour eux (utilise la molette ou la recherche `Alt+Maj+S`) ; `Maj+Entrée` dans les panneaux TUI demande le protocole clavier de kitty (sinon `Alt+Entrée`). En mode fenêtre native, les touches étendues sont toujours actives. Dans la version terminal, un programme qui active le protocole clavier de kitty dans un panneau (Helix, par exemple) l'obtient : `Échap`, `Maj+Entrée` et les touches avec `Ctrl`/`Alt` lui arrivent sans ambiguïté ; les touches que le terminal hôte ne sait envoyer qu'à l'ancienne (`Ctrl+\`, `Ctrl+]`, `Ctrl+^`, `Ctrl+_`) passent telles quelles.
 - **Identifiants Git :** push et pull utilisent ton agent SSH ou ton gestionnaire d'identifiants git existant - sidetty ne demande jamais de mot de passe.
@@ -281,15 +306,16 @@ Les contributions sont les bienvenues - notamment les portages macOS/Windows de 
 <summary><strong>Organisation du dépôt</strong></summary>
 
 ```text
-gtk/         application de bureau (Python, GTK 4, libadwaita, VTE)
-tui/         version Rust (fenêtre native borderless + terminal TUI : ratatui, alacritty_terminal, winit)
-npm/         paquet npm/npx et scripts d'empaquetage binaire
-themes/      thèmes de couleurs partagés par les deux
-i18n/        traductions partagées par les deux
-tests/       données de test partagées (agents, Markdown, config.toml, liens, éditeur, fuzzy, recherche, worktrees, menu de projet)
-docs/        guides de compilation, protocole des agents, captures, logo
-install.sh   installateur Linux en 1 ligne (x86_64 et aarch64)
-flake.nix    Flake Nix pour sidetty-tui
+gtk/            application de bureau (Python, GTK 4, libadwaita, VTE)
+tui/            version Rust (fenêtre native borderless + terminal TUI : ratatui, alacritty_terminal, winit)
+npm/            paquet npm/npx et scripts d'empaquetage binaire
+themes/         thèmes de couleurs partagés par les deux
+i18n/           traductions partagées par les deux
+tests/          données de test partagées (agents, Markdown, config.toml, liens, éditeur, fuzzy, recherche, worktrees, branches, menu de projet)
+docs/           guides de compilation, protocole des agents, captures, logo
+install.sh      installateur en 1 ligne de sidetty-tui (x86_64 et aarch64)
+install-gtk.sh  installateur en 1 ligne de l'application de bureau
+flake.nix       Flake Nix pour sidetty-tui
 ```
 
 </details>

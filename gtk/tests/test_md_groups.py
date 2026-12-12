@@ -1,4 +1,5 @@
-"""Onglet Markdown groupé par dossier (mêmes cas partagés que tui/src/files.rs, sans gi)."""
+"""Onglet Markdown : fichiers retenus et groupés par dossier (mêmes cas partagés que
+tui/src/files/mod.rs, sans gi)."""
 
 from pathlib import Path
 import tomllib
@@ -28,6 +29,14 @@ class MarkdownGroupsTest(unittest.TestCase):
                     else:
                         got.append(["file", items[row[1]].rel_path])
                 self.assertEqual(got, case["rows"])
+
+    def test_shared_listed_paths(self):
+        listed = CASES["listed"]
+        self.assertTrue(listed["yes"] and listed["no"])
+        for rel in listed["yes"]:
+            self.assertTrue(files.in_markdown_tab(rel), rel)
+        for rel in listed["no"]:
+            self.assertFalse(files.in_markdown_tab(rel), rel)
 
     def test_row_keys(self):
         items = [_md("docs/a.md")]

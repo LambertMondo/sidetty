@@ -11,6 +11,30 @@ use crate::i18n;
 
 static IN_WINDOW_MODE: AtomicBool = AtomicBool::new(false);
 
+/// Envoie une notification du bureau avec `notify-send` et un bouton `action_label`. Rien en
+/// SSH (elle s'afficherait sur la machine distante) ni sans session de bureau. Attend que la
+/// notification soit fermée : à appeler hors du fil de l'interface. Vrai si elle a été cliquée.
+pub fn desktop_notify(title: &str, body: &str, action_label: &str) -> bool {
+    let in_ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].iter().any(|v| env::var_os(v).is_some());
+    let has_session = ["DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|v| env::var_os(v).is_some_and(|x| !x.is_empty()));
+    // Les tests n'envoient jamais de vraie notification.
+    if in_ssh || !has_session || cfg!(test) {
+        return false;
+    }
+    let output = std::process::Command::new("notify-send")
+        .args(["--app-name=Sidetty", "--icon=utilities-terminal"])
+        .arg(format!("--action=default={action_label}"))
+        .arg("--")
+        .arg(title)
+        .arg(body)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    output.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "default")
+}
+
 #[cfg(feature = "window")]
 pub fn set_window_mode(enabled: bool) {
     IN_WINDOW_MODE.store(enabled, Ordering::Relaxed);
@@ -62,6 +86,8 @@ const SCRUB_EXACT: &[&str] = &[
     "TERM_PROGRAM",
     "TERM_PROGRAM_VERSION",
     "ELECTRON_RUN_AS_NODE",
+    // Socket de l'instance qui nous a lancés : nos terminaux reçoivent le nôtre.
+    "SIDETTY_IPC",
 ];
 
 pub fn scrub_environment() {

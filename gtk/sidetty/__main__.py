@@ -7,6 +7,9 @@ import sys
 # perturberaient les shells ouverts dans Sidetty : par exemple `claude` refuse
 # de démarrer s'il croit tourner dans une autre session Claude Code.
 _SCRUB_EXACT = {
+    # Socket de l'instance qui nous a lancés (sert à sidetty-tui seulement : l'application de
+    # bureau ne s'ouvre que dans une fenêtre). Nos terminaux reçoivent le nôtre.
+    "SIDETTY_IPC",
     "CLAUDECODE",
     "CLAUDE_PID",
     "CLAUDE_EFFORT",
@@ -38,7 +41,8 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "agent":
         # Traité avant _scrub_environment() et avant tout import de gi :
         # l'environnement de la commande enveloppée reste intact et aucune dépendance GTK n'est requise.
-        from . import agent_cli, i18n
+        from .agents import cli as agent_cli
+        from . import i18n
 
         i18n.init()
         return agent_cli.run(sys.argv[2:])

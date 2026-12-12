@@ -1,10 +1,10 @@
-"""Tests du modèle de diff (mêmes cas partagés que tui/src/diff.rs, sans gi)."""
+"""Tests du modèle de diff (mêmes cas partagés que tui/src/git/diff.rs, sans gi)."""
 
 from pathlib import Path
 import tomllib
 import unittest
 
-from sidetty import diff_model
+from sidetty.git import diff as diff_model
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CASES = tomllib.loads((REPO_ROOT / "tests" / "fixtures" / "diff" / "cases.toml").read_text(encoding="utf-8"))
@@ -75,7 +75,7 @@ class DiffModelTest(unittest.TestCase):
         self.assertEqual(starts, [5])
 
     def test_syntax_spans_follow_each_side(self):
-        from sidetty import highlight
+        from sidetty.text import highlight
 
         if not highlight.AVAILABLE:
             self.skipTest("Pygments absent")
@@ -88,7 +88,7 @@ class DiffModelTest(unittest.TestCase):
         self.assertIsNone(syntax[0], "en-tête de fichier : pas de coloration")
 
     def test_syntax_spans_new_script_with_shebang(self):
-        from sidetty import highlight
+        from sidetty.text import highlight
 
         if not highlight.AVAILABLE:
             self.skipTest("Pygments absent")

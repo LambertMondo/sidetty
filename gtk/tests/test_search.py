@@ -1,4 +1,4 @@
-"""Tests de recherche dans le contenu (cas partagés avec tui/src/search.rs, sans gi)."""
+"""Tests de recherche dans le contenu (cas partagés avec tui/src/files/search.rs, sans gi)."""
 
 import json
 from pathlib import Path
@@ -7,7 +7,7 @@ import tempfile
 import threading
 import unittest
 
-from sidetty import search
+from sidetty.files import search
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures" / "search"

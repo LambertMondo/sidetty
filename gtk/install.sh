@@ -3,11 +3,16 @@
 # le menu des applications et icône. Aucun droit root requis (sauf pour apt).
 #   ./install.sh              installer ou mettre à jour
 #   ./install.sh --uninstall  désinstaller
+# Lancé depuis un clone (la commande pointe vers les sources : `git pull` met à jour), ou par
+# install-gtk.sh depuis l'archive d'une release, dont il fait partie.
 set -e
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APP_ID="io.github.LambertMondo.Sidetty"
-DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+case "${XDG_DATA_HOME:-}" in
+    /*) DATA_HOME="$XDG_DATA_HOME" ;;
+    *) DATA_HOME="$HOME/.local/share" ;;
+esac
 BIN_DIR="$HOME/.local/bin"
 APPS_DIR="$DATA_HOME/applications"
 ICON_DIR="$DATA_HOME/icons/hicolor/scalable/apps"

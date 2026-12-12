@@ -4,7 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
-from sidetty import markdown
+from sidetty.text import markdown
 
 FIXTURES_DIR = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "markdown"
 
@@ -84,6 +84,34 @@ class MarkdownFixturesTest(unittest.TestCase):
                 }
             ],
         )
+
+
+class TableLayoutTest(unittest.TestCase):
+    """Coupe des tableaux à la largeur visible (même règle que la version terminal)."""
+
+    def test_column_widths_shrink_widest_first(self):
+        self.assertEqual(markdown.table_column_widths([22, 16, 9], None), [22, 16, 9])
+        self.assertEqual(markdown.table_column_widths([22, 16, 9], 80), [22, 16, 9])
+        widths = markdown.table_column_widths([22, 16, 9], 32)
+        self.assertLessEqual(sum(widths) + 3 * 2, 32)
+        self.assertEqual(widths[2], 9, "une colonne courte garde sa largeur")
+        # Trop étroit : chaque colonne garde au moins 3 colonnes.
+        self.assertEqual(markdown.table_column_widths([22, 16, 9], 6), [3, 3, 3])
+
+    def test_wrap_segments_breaks_between_words_without_losing_text(self):
+        segs = [("valeur très longue ", []), ("ici", ["bold"])]
+        lines = markdown.wrap_segments(segs, 10)
+        texts = ["".join(t for t, _ in line) for line in lines]
+        self.assertEqual(texts, ["valeur", "très", "longue ici"])
+        self.assertIn(("ici", ["bold"]), lines[2])
+        for text in texts:
+            self.assertLessEqual(markdown.display_width(text), 10)
+
+    def test_wrap_segments_hard_breaks_long_words_and_keeps_empty_cells(self):
+        lines = markdown.wrap_segments([("tui/src/window/render.rs", ["inline-code"])], 10)
+        self.assertEqual(["".join(t for t, _ in line) for line in lines], ["tui/src/wi", "ndow/rende", "r.rs"])
+        self.assertEqual(markdown.wrap_segments([], 5), [[]])
+        self.assertEqual(markdown.wrap_segments([("日本語", [])], 4), [[("日本", [])], [("語", [])]])
 
 
 if __name__ == "__main__":

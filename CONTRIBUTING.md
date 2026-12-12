@@ -50,8 +50,8 @@ both flavours.
 To add a new language `<code>`:
 1. Create `i18n/<code>.toml` translating every key from `i18n/en.toml` (keeping the
    exact same `{placeholders}`), and add `i18n/commit_prompt.<code>.txt`.
-2. Register `<code>` in both flavours (`tui/src/i18n.rs`, `tui/src/config.rs`,
-   `gtk/sidetty/i18n.py`, `gtk/sidetty/config.py`) and add relative symlinks in
+2. Register `<code>` in both flavours (`tui/src/i18n.rs`, `tui/src/config/mod.rs`,
+   `gtk/sidetty/i18n.py`, `gtk/sidetty/config/__init__.py`) and add relative symlinks in
    `gtk/sidetty/data/i18n/` so wheels include the new files.
 3. Run the tests on both sides (`cargo test` in `tui/` and
    `python3 -m unittest discover -s tests -v` in `gtk/`): they check catalog
@@ -61,8 +61,8 @@ To add a new language `<code>`:
 
 - **macOS and Windows ports.** The terminal flavour is the natural candidate:
   `alacritty_terminal`, `crossterm` and `ratatui` already support both. The
-  Linux-specific parts are in `tui/src/pane.rs` (`/proc` for the current folder and
-  the foreground process, `tcgetpgrp`) and `tui/src/git.rs` (`setsid` before
+  Linux-specific parts are in `tui/src/terminal/pane.rs` (`/proc` for the current folder and
+  the foreground process, `tcgetpgrp`) and `tui/src/git/mod.rs` (`setsid` before
   running git). The desktop app depends on VTE, which does not exist on Windows.
 - **Translations.** English and French are supported; other languages are welcome.
 - Distribution packages (Flatpak, AUR, Debian…).
@@ -83,8 +83,35 @@ For scripts or automated tests that drive the UI with a fresh temporary
 configuration directory, export `SIDETTY_NO_SETUP=1` so the first-run setup
 assistant does not intercept input.
 
+Users get the desktop app from the release archive that `python3 gtk/package.py`
+builds (the CI builds it on every push): it holds the files of `gtk/sidetty/`
+tracked by git, so a new data file ships as soon as git tracks it.
+
 Please keep pull requests focused, describe how you tested them, and include a
 screenshot for visual changes.
+
+### Code layout
+
+Both flavours use the same folders, so a feature lives at the same place on each
+side (`tui/src/git/worktree.rs` and `gtk/sidetty/git/worktree.py`):
+
+| Folder | What it holds |
+| :--- | :--- |
+| `launch/` | Start-up: window or terminal mode (terminal flavour), sidetty launched inside sidetty, update check |
+| `config/` | `config.toml` settings, saved state and sessions, themes, the first-run assistant's logic |
+| `git/` | Git through its command line, without UI: status and branches, worktrees, commit graph lanes, diff model |
+| `agents/` | Agent discovery and the `agent` sub-command |
+| `files/` | A project's files: listing, fuzzy quick open, content search, opening in your editor |
+| `text/` | Markdown to the shared document model, links in terminal lines, syntax colouring |
+| `terminal/` | Embedded terminals: PTY and emulator, splits, keys (terminal flavour); history and long commands (desktop app) |
+| `ui/` | Drawing: `ui/mod.rs` (terminal flavour), GTK widgets in `sidebar/`, `tabs/` and `dialogs/` (desktop app) |
+| `window/` | The terminal flavour's native borderless window (winit, softbuffer, cosmic-text) |
+
+At the top stay the entry point (`main.rs`, `__main__.py`), the application state
+and events (`app.rs`; `app.py` and `window.py`), `i18n` and `util`. A folder's main
+module is its `mod.rs` or `__init__.py` (`crate::git`, `sidetty.git`). In the
+desktop app, only `ui/`, `app.py`, `window.py` and `util.py` import GTK, so the
+tests run without it: keep logic you want to test out of `ui/`.
 
 ---
 
@@ -141,8 +168,8 @@ partagé par les deux versions.
 Pour ajouter une langue `<code>` :
 1. Crée `i18n/<code>.toml` avec toutes les clés de `i18n/en.toml` (en gardant
    exactement les mêmes `{placeholders}`), ainsi que `i18n/commit_prompt.<code>.txt`.
-2. Enregistre `<code>` dans les deux versions (`tui/src/i18n.rs`, `tui/src/config.rs`,
-   `gtk/sidetty/i18n.py`, `gtk/sidetty/config.py`) et ajoute les liens symboliques
+2. Enregistre `<code>` dans les deux versions (`tui/src/i18n.rs`, `tui/src/config/mod.rs`,
+   `gtk/sidetty/i18n.py`, `gtk/sidetty/config/__init__.py`) et ajoute les liens symboliques
    relatifs dans `gtk/sidetty/data/i18n/` pour l'empaquetage en wheel.
 3. Lance les tests des deux côtés (`cargo test` dans `tui/` et
    `python3 -m unittest discover -s tests -v` dans `gtk/`) : ils vérifient la
@@ -152,8 +179,8 @@ Pour ajouter une langue `<code>` :
 
 - **Portages macOS et Windows.** La version terminal est la candidate naturelle :
   `alacritty_terminal`, `crossterm` et `ratatui` gèrent déjà les deux. Les parties
-  propres à Linux sont dans `tui/src/pane.rs` (`/proc` pour le dossier courant et
-  le programme au premier plan, `tcgetpgrp`) et `tui/src/git.rs` (`setsid` avant de
+  propres à Linux sont dans `tui/src/terminal/pane.rs` (`/proc` pour le dossier courant et
+  le programme au premier plan, `tcgetpgrp`) et `tui/src/git/mod.rs` (`setsid` avant de
   lancer git). L'application de bureau dépend de VTE, qui n'existe pas sous Windows.
 - **Traductions.** L'anglais et le français sont pris en charge ; d'autres langues
   sont les bienvenues.
@@ -175,5 +202,34 @@ Pour les scripts ou tests automatisés qui pilotent l'interface avec un dossier
 de configuration temporaire neuf, exporte `SIDETTY_NO_SETUP=1` afin que
 l'assistant de premier lancement n'intercepte pas les entrées.
 
+Les utilisateurs reçoivent l'application de bureau dans l'archive de release que
+construit `python3 gtk/package.py` (la CI la construit à chaque push) : elle
+contient les fichiers de `gtk/sidetty/` suivis par git, donc un nouveau fichier de
+données y entre dès que git le suit.
+
 Merci de garder des pull requests ciblées, de décrire comment tu les as testées et
 de joindre une capture pour les changements visuels.
+
+### Organisation du code
+
+Les deux versions utilisent les mêmes dossiers : une fonction se trouve au même
+endroit de chaque côté (`tui/src/git/worktree.rs` et `gtk/sidetty/git/worktree.py`).
+
+| Dossier | Contenu |
+| :--- | :--- |
+| `launch/` | Démarrage : mode fenêtre ou terminal (version terminal), sidetty lancé dans sidetty, nouvelles versions |
+| `config/` | Réglages de `config.toml`, état et sessions sauvegardés, thèmes, logique de l'assistant de premier lancement |
+| `git/` | Git par sa ligne de commande, sans interface : état et branches, worktrees, couloirs du graphe, modèle de diff |
+| `agents/` | Découverte des agents et sous-commande `agent` |
+| `files/` | Les fichiers d'un projet : listage, ouverture rapide approximative, recherche dans le contenu, ouverture dans l'éditeur |
+| `text/` | Markdown vers le modèle commun, liens dans les lignes de terminal, coloration syntaxique |
+| `terminal/` | Terminaux intégrés : PTY et émulateur, divisions, touches (version terminal) ; historique et commandes longues (application de bureau) |
+| `ui/` | Dessin : `ui/mod.rs` (version terminal), widgets GTK dans `sidebar/`, `tabs/` et `dialogs/` (application de bureau) |
+| `window/` | La fenêtre native borderless de la version terminal (winit, softbuffer, cosmic-text) |
+
+Restent à la racine le point d'entrée (`main.rs`, `__main__.py`), l'état de
+l'application et ses événements (`app.rs` ; `app.py` et `window.py`), `i18n` et
+`util`. Le module principal d'un dossier est son `mod.rs` ou son `__init__.py`
+(`crate::git`, `sidetty.git`). Dans l'application de bureau, seuls `ui/`, `app.py`,
+`window.py` et `util.py` importent GTK, et les tests tournent sans : garde hors de
+`ui/` la logique que tu veux tester.

@@ -161,6 +161,19 @@ class EditorConfigTest(unittest.TestCase):
         self.assertEqual(settings["commands"], [])
         self.assertIn("commands", stderr)
 
+    def test_update_and_nested_launch(self):
+        settings, stderr = self._load(None)
+        self.assertTrue(settings["check_updates"])
+        self.assertEqual(settings["nested_launch"], "ask")
+        settings, stderr = self._load('check_updates = false\nnested_launch = "Window"\n')
+        self.assertEqual(stderr, "")
+        self.assertFalse(settings["check_updates"])
+        self.assertEqual(settings["nested_launch"], "window")
+        settings, stderr = self._load('check_updates = "non"\nnested_launch = "toujours"\n')
+        self.assertTrue(settings["check_updates"])
+        self.assertEqual(settings["nested_launch"], "ask")
+        self.assertIn("toujours", stderr)
+
     def test_worktree_prefill(self):
         settings, stderr = self._load(None)
         self.assertEqual(stderr, "")

@@ -1,10 +1,10 @@
-"""Tests du menu d'un projet (mêmes cas partagés que tui/src/project_menu.rs, sans gi)."""
+"""Tests du menu d'un projet (mêmes cas partagés que tui/src/ui/project_menu.rs, sans gi)."""
 
 from pathlib import Path
 import tomllib
 import unittest
 
-from sidetty import project_menu
+from sidetty.ui.dialogs import project_menu
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CASES_PATH = REPO_ROOT / "tests" / "fixtures" / "project_menu" / "cases.toml"

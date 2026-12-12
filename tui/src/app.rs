@@ -1,9 +1,10 @@
 //! État de l'application et gestion des événements (clavier, souris, terminaux, git).
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -24,26 +25,29 @@ use ratatui::text::Line;
 
 use crate::agents::{self, Agent, InstructionTarget, LogEntry, LogTailer};
 use crate::config::{PathLinks, Placement, Settings};
-use crate::diff_view::{self, DiffDoc};
-use crate::editor;
+use crate::config::setup::{self, SetupAction, SetupOutcome, SetupState};
+use crate::config::state::{self, Session, SessionTab, State};
+use crate::config::themes::{self, Theme};
 use crate::files::{self, DirEntryItem, DirListing, FileStamp, MdFile, MdRow, PreviewData};
-use crate::fuzzy;
-use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
-use crate::graph::{self, GraphRow};
+use crate::files::editor;
+use crate::files::fuzzy;
+use crate::files::search::{self, Engine as SearchEngine, Match as SearchMatch, SearchResult};
+use crate::git::{self, Branch, Change, Commit, Group, LocalBranch, Repo, Status};
+use crate::git::graph::{self, GraphRow};
+use crate::git::worktree::{self, AddMode, ProjectRow, Worktree};
 use crate::i18n;
-use crate::keys;
-use crate::layout::{Dir, Node, Sep};
-use crate::links::{self, Link, LinkKind};
-use crate::markdown::{self, Block as MdBlock};
-use crate::themes::{self, Theme};
-use crate::pane::{Pane, PaneId, Size};
-use crate::project_menu;
-use crate::search::{self, Engine as SearchEngine, Match as SearchMatch, SearchResult};
-use crate::setup::{self, SetupAction, SetupOutcome, SetupState};
-use crate::state::{self, Session, SessionTab, State};
+use crate::launch::nested;
+use crate::launch::update::{self, Release};
+use crate::terminal::keys;
+use crate::ui::branch_menu;
+use crate::terminal::layout::{Dir, Node, Sep};
+use crate::terminal::pane::{Pane, PaneId, Size};
+use crate::text::links::{self, Link, LinkKind};
+use crate::text::markdown::{self, Block as MdBlock};
+use crate::ui::diff_view::{self, DiffDoc};
+use crate::ui::project_menu;
 use crate::ui;
 use crate::util;
-use crate::worktree::{self, AddMode, Worktree};
 
 const POLL_OTHERS: Duration = Duration::from_secs(30);
 const QUIET_AFTER: Duration = Duration::from_secs(4);
@@ -72,6 +76,8 @@ const PROJECT_SEARCH_MIN_CHARS: usize = 2;
 
 pub enum AppEvent {
     Input(Event),
+    /// Notification du bureau cliquée : affiche ce projet.
+    NotificationClicked(PathBuf),
     /// Le flux d'entrée du terminal s'est fermé (EOF ou déconnexion).
     InputClosed,
     Term(PaneId, TermEvent),
@@ -86,6 +92,30 @@ pub enum AppEvent {
     HelixProgress(u64, editor::HelixProgress),
     /// Fin du téléchargement de Helix par sidetty : chemin de `hx`, ou message d'erreur.
     HelixDownloaded(u64, Result<PathBuf, String>),
+    /// sidetty lancé depuis un de nos terminaux : où ouvrir ses dossiers (réponse sur le flux).
+    NestedLaunch(nested::Request, Option<UnixStream>),
+    /// Réponse de la vérification des mises à jour (`None` : échec, réessai le lendemain).
+    UpdateChecked(Option<Release>),
+}
+
+/// Nouvelle version publiée : bulle dans le coin et commandes de la palette.
+#[derive(Default)]
+pub struct UpdateState {
+    pub release: Option<Release>,
+    /// Bulle affichée (fermée par ×, revient au prochain lancement).
+    pub popup: bool,
+    checking: bool,
+    /// Dernière vérification lancée (`None` : jamais, pas de nouvelle vérification périodique).
+    last_check: Option<Instant>,
+}
+
+/// Boutons de la bulle de mise à jour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UpdateButton {
+    Install,
+    Notes,
+    Skip,
+    Close,
 }
 
 pub enum FilesMsg {
@@ -212,7 +242,16 @@ pub enum AgentsMsg {
 }
 
 pub enum GitMsg {
-    Status { project: PathBuf, repo: Option<Repo>, status: Option<Result<Status, String>>, cost: Duration },
+    /// `worktrees` et `branches` : worktrees liés et branches locales, pour un dépôt principal
+    /// ouvert à sa racine.
+    Status {
+        project: PathBuf,
+        repo: Option<Repo>,
+        status: Option<Result<Status, String>>,
+        worktrees: Option<Vec<PathBuf>>,
+        branches: Option<Vec<LocalBranch>>,
+        cost: Duration,
+    },
     Log { project: PathBuf, key: GraphKey, rows: Vec<GraphRow>, lanes: usize, count: usize },
     Done { project: PathBuf, desc: String, result: Result<String, String>, success: Option<String>, commit: bool },
     Branches { project: PathBuf, result: Result<Vec<Branch>, String> },
@@ -242,6 +281,19 @@ pub enum Activity {
     Bell,
 }
 
+impl Activity {
+    /// La plus importante des deux : cloche, puis sortie en cours, puis sortie terminée.
+    pub fn most_urgent(self, other: Activity) -> Activity {
+        let rank = |a: Activity| match a {
+            Activity::Bell => 3,
+            Activity::Running => 2,
+            Activity::Done => 1,
+            Activity::None => 0,
+        };
+        if rank(other) > rank(self) { other } else { self }
+    }
+}
+
 pub enum Tab {
     Term { root: Node, active: PaneId, zoomed: bool, done: bool, name: Option<String> },
     /// Diff ou commit : `diff` prépare les lignes (une colonne ou côte à côte), copiées dans `lines`.
@@ -267,12 +319,16 @@ pub struct Project {
     pub name: String,
     pub repo: Option<Repo>,
     pub worktree_of: Option<PathBuf>,
+    /// Branches locales d'un dépôt ouvert à sa racine (lignes sous le dépôt), ou None.
+    pub branches: Option<Vec<LocalBranch>>,
     pub discovered: bool,
     pub status: Option<Status>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     pub activity: Activity,
     pub last_output: Instant,
+    /// Début de la série de sorties en cours de ses terminaux (pour notifier la fin d'un travail).
+    busy_since: Option<Instant>,
     pub draft: String,
     pub graph: Vec<GraphRow>,
     pub graph_lanes: usize,
@@ -328,6 +384,7 @@ impl Project {
         Project {
             repo: None,
             worktree_of: None,
+            branches: None,
             discovered: false,
             path,
             name,
@@ -336,6 +393,7 @@ impl Project {
             active_tab: 0,
             activity: Activity::None,
             last_output: now,
+            busy_since: None,
             draft: String::new(),
             graph: Vec::new(),
             graph_lanes: 1,
@@ -581,6 +639,14 @@ pub enum Pending {
     RemoveWorktree { path: PathBuf, main_repo: PathBuf, check_running: bool },
 }
 
+/// Choix de la fenêtre « basculer ce dossier ? », quand un programme ou un agent y travaille.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SwitchChoice {
+    Worktree,
+    Switch,
+    Cancel,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ContextAction {
     Copy,
@@ -601,6 +667,18 @@ pub enum ContextAction {
     ProjectNewWorktree,
     ProjectRemoveWorktree,
     ProjectRemove,
+    // Menu d'une branche de la liste des projets (la branche visée est dans `branch_menu_target`).
+    BranchOpenProject,
+    BranchOpenWorktree,
+    BranchNewWorktree,
+    BranchSwitch,
+    // Menu de la fenêtre borderless (clic droit sur un espace vide, quand le bureau n'a pas le sien).
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    WindowMinimize,
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    WindowMaximize,
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    WindowFullscreen,
 }
 
 /// Entrée de menu contextuel ; `shortcut` (traduit, vide s'il n'y en a pas) s'affiche à droite.
@@ -648,6 +726,8 @@ pub enum Modal {
     },
     OpenWorktree { list: Vec<Worktree>, selected: usize, loading: bool, main_repo: PathBuf },
     Confirm { title: String, body: String, action: Pending },
+    /// Basculer le dossier du projet actif sur `branch` alors qu'un programme ou un agent y travaille.
+    SwitchGuard { branch: String, remote: bool, title: String, body: String, selected: SwitchChoice },
     Error { title: String, body: String, scroll: u16 },
     Help { scroll: u16 },
     Instructions { targets: Vec<InstructionTarget>, selected: usize },
@@ -657,6 +737,14 @@ pub enum Modal {
     Setup(Box<SetupState>),
     /// Fenêtre de progression du téléchargement de Helix (état dans `App::helix_dl`).
     HelixDownload,
+    /// sidetty-tui lancé depuis un de nos terminaux : le lancer dans ce terminal ou dans une
+    /// nouvelle fenêtre.
+    NestedLaunch {
+        dirs: Vec<PathBuf>,
+        stream: Option<UnixStream>,
+        remember: bool,
+        selected: nested::Choice,
+    },
     Search { pane: PaneId, input: TextInput, not_found: bool },
     RenameTab { index: usize, input: TextInput },
     PaneMode { kind: PaneModeKind, changed: bool },
@@ -784,6 +872,26 @@ pub enum Action {
     EditorOpenProject,
     InstallHelix,
     RunCommand(usize),
+    /// Fenêtre borderless : réduire, maximiser ou restaurer.
+    WindowMinimize,
+    WindowMaximize,
+    /// Nouvelle version : installer, voir les nouveautés, ignorer cette version.
+    UpdateInstall,
+    UpdateNotes,
+    UpdateSkip,
+    /// sidetty-tui lancé dans sidetty : oublier le choix mémorisé, redemander à chaque fois.
+    NestedAskAgain,
+}
+
+/// Demande de l'application à la fenêtre native (traitée par `window::WindowApp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "window"), allow(dead_code))]
+pub enum WindowRequest {
+    Minimize,
+    ToggleMaximize,
+    ToggleFullscreen,
+    /// Ramène la fenêtre au premier plan (clic sur une notification).
+    Focus,
 }
 
 pub struct Entry {
@@ -891,6 +999,13 @@ pub struct HitMap {
     pub tab_close: Vec<(usize, Rect)>,
     pub new_tab: Option<Rect>,
     pub projects: Vec<(usize, Rect)>,
+    /// Lignes « worktrees (n) » de la liste des projets (dépôt principal).
+    pub worktree_groups: Vec<(PathBuf, Rect)>,
+    /// Lignes « branches (n) » (dépôt principal) et lignes de branche (dépôt, branche).
+    pub branch_groups: Vec<(PathBuf, Rect)>,
+    pub branches: Vec<(PathBuf, String, Rect)>,
+    /// Boutons de la fenêtre « basculer ce dossier ? ».
+    pub switch_buttons: Vec<(SwitchChoice, Rect)>,
     pub add_project: Option<Rect>,
     pub collapse_sidebar: Option<Rect>,
     pub rail_items: Vec<(RailHit, Rect)>,
@@ -928,6 +1043,10 @@ pub struct HitMap {
     pub setup_items: Vec<(usize, Rect)>,
     pub setup_actions: Vec<(SetupAction, Rect)>,
     pub helix_buttons: Vec<(HelixButton, Rect)>,
+    pub update_buttons: Vec<(UpdateButton, Rect)>,
+    pub update_rect: Option<Rect>,
+    pub nested_buttons: Vec<(nested::Choice, Rect)>,
+    pub nested_remember: Option<Rect>,
     pub scroll_badges: Vec<(PaneId, Rect)>,
     pub search_bar: Option<Rect>,
 }
@@ -942,6 +1061,7 @@ pub struct App {
     pub focus: Focus,
     pub section: Section,
     pub git_tab: GitTab,
+    /// Ligne sélectionnée de la liste des projets (indice dans `project_rows()`).
     pub sel_project: usize,
     pub sel_agent: usize,
     pub sel_change: usize,
@@ -972,6 +1092,8 @@ pub struct App {
     pub ai_busy: bool,
     pub ai_available: bool,
     pub hit: HitMap,
+    /// Branche (dépôt, nom) visée par le menu ouvert sur une ligne de branche.
+    branch_menu_target: Option<(PathBuf, String)>,
     pub focused_window: bool,
     pub theme: Option<Theme>,
     pub graph_height: Option<u16>,
@@ -997,6 +1119,11 @@ pub struct App {
     pub cell_px: (u16, u16),
     /// Sonnerie déclenchée hors focus en mode fenêtre native.
     bell_triggered: bool,
+    /// Action demandée à la fenêtre native (boutons et menu de la fenêtre).
+    #[cfg_attr(not(feature = "window"), allow(dead_code))]
+    window_request: Option<WindowRequest>,
+    /// Fenêtre native maximisée (choisit le symbole du bouton maximiser / restaurer).
+    pub window_maximized: bool,
     last_others_poll: Instant,
     last_git_watch: Instant,
     /// Dernière empreinte (git_dir, mtime de git_dir, mtime de refs/heads) du projet actif.
@@ -1013,10 +1140,17 @@ pub struct App {
     last_viewer_check: Instant,
     last_cmd_watch: Instant,
     last_tab_click: Option<(usize, Instant)>,
+    pub update: UpdateState,
+    /// Demandes de sidetty lancés dans nos terminaux, en attente d'une fenêtre libre.
+    nested_queue: VecDeque<(nested::Request, Option<UnixStream>)>,
 }
 
 impl App {
     pub fn new(tx: Sender<AppEvent>, args: Vec<PathBuf>, settings: Settings, config_warning: Option<String>) -> App {
+        // Avant le premier terminal : ils reçoivent le chemin du socket dans `SIDETTY_IPC`.
+        if !cfg!(test) {
+            nested::listen(tx.clone(), |req, stream| AppEvent::NestedLaunch(req, Some(stream)));
+        }
         let state = State::load();
         let ai_available = settings.commit_message_command.is_some() || git::claude_available();
         let agents_enabled = settings.agents;
@@ -1060,6 +1194,7 @@ impl App {
             ai_busy: false,
             ai_available,
             hit: HitMap::default(),
+            branch_menu_target: None,
             focused_window: true,
             theme: state.theme.as_deref().and_then(themes::find),
             graph_height: state.graph_height,
@@ -1081,6 +1216,8 @@ impl App {
             enhanced_keys: false,
             cell_px: (8, 16),
             bell_triggered: false,
+            window_request: None,
+            window_maximized: false,
             last_others_poll: now,
             last_git_watch: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
             git_watch_state: None,
@@ -1095,6 +1232,8 @@ impl App {
             last_viewer_check: now,
             last_cmd_watch: now,
             last_tab_click: None,
+            update: UpdateState::default(),
+            nested_queue: VecDeque::new(),
         };
         if agents_enabled {
             let dir = agents::agents_dir();
@@ -1134,6 +1273,9 @@ impl App {
             app.open_setup(true);
         }
         app.reported_focus = app.focused_pane();
+        if !cfg!(test) {
+            app.start_update_check();
+        }
         app
     }
 
@@ -1216,22 +1358,27 @@ impl App {
                     .as_deref()
                     .map(|m| worktree::insert_index(&pairs, m))
                     .unwrap_or(self.projects.len());
-                let mut proj = Project::new(path);
+                let mut proj = Project::new(path.clone());
                 proj.worktree_of = main_canon;
+                let selected = self.selected_project_row();
                 self.projects.insert(insert_at, proj);
                 if let Some(a) = self.active {
                     if a >= insert_at {
                         self.active = Some(a + 1);
                     }
                 }
-                if self.sel_project >= insert_at {
-                    self.sel_project += 1;
-                }
+                let selected = selected.map(|row| match row {
+                    ProjectRow::Project(i) if i >= insert_at => ProjectRow::Project(i + 1),
+                    other => other,
+                });
+                self.restore_project_row(selected);
                 (insert_at, true)
             }
         };
         self.request_refresh(index, Duration::ZERO, false);
         if activate {
+            // Ouvert explicitement : il peut de nouveau être affiché automatiquement.
+            self.state.hidden_worktrees.retain(|p| *p != path);
             self.activate(index);
             if newly_added {
                 if let Some(cmd) = prefill.filter(|s| !s.is_empty()) {
@@ -1267,7 +1414,9 @@ impl App {
         }
         self.active = Some(index);
         self.git_watch_state = None;
-        self.sel_project = index;
+        // Worktree d'un groupe replié : on déplie le groupe pour le montrer.
+        self.reveal_active_project();
+        self.sel_project = self.project_rows().iter().position(|r| *r == ProjectRow::Project(index)).unwrap_or(0);
         self.sel_agent = 0;
         self.agent_offset = 0;
         self.sel_change = 0;
@@ -1310,8 +1459,248 @@ impl App {
         self.dirty = true;
     }
 
+    /// Affiche sous `main` (dépôt principal ouvert) les worktrees créés hors de sidetty, et retire
+    /// ceux qui ont disparu, s'ils n'ont aucun terminal ouvert et ne sont pas le projet actif.
+    fn sync_discovered_worktrees(&mut self, main: &Path, found: &[PathBuf]) {
+        self.state.hidden_worktrees.retain(|p| p.exists());
+        let pairs: Vec<(PathBuf, Option<PathBuf>)> =
+            self.projects.iter().map(|p| (p.path.clone(), p.worktree_of.clone())).collect();
+        let (add, gone) = worktree::sync_worktrees(main, found, &pairs, &self.state.hidden_worktrees);
+        for path in &add {
+            self.add_worktree_project(path, Some(main), None, false);
+        }
+        let mut removed = false;
+        for path in &gone {
+            let Some(index) = self.project_index(path) else { continue };
+            if Some(index) == self.active || self.pane_project.values().any(|p| p == path) {
+                continue;
+            }
+            let selected = self.selected_project_row();
+            self.projects.remove(index);
+            self.state.sessions.remove(&path.to_string_lossy().into_owned());
+            if let Some(a) = self.active {
+                if a > index {
+                    self.active = Some(a - 1);
+                }
+            }
+            let selected = selected.and_then(|row| match row {
+                ProjectRow::Project(i) if i == index => None,
+                ProjectRow::Project(i) if i > index => Some(ProjectRow::Project(i - 1)),
+                other => Some(other),
+            });
+            self.restore_project_row(selected);
+            removed = true;
+        }
+        if removed {
+            self.save_state();
+        }
+    }
+
+    /// Lignes de la liste des projets (worktrees et branches regroupés sous leur dépôt).
+    pub fn project_rows(&self) -> Vec<ProjectRow> {
+        let pairs: Vec<(PathBuf, Option<PathBuf>)> =
+            self.projects.iter().map(|p| (p.path.clone(), p.worktree_of.clone())).collect();
+        let branches: HashMap<PathBuf, Vec<String>> = self
+            .projects
+            .iter()
+            .filter(|p| p.worktree_of.is_none())
+            .filter_map(|p| p.branches.as_ref().map(|bs| (p.path.clone(), bs.iter().map(|b| b.name.clone()).collect())))
+            .collect();
+        worktree::project_rows(&pairs, &self.state.expanded_worktrees, &branches, &self.state.expanded_branches)
+    }
+
+    /// Branche locale `name` du dépôt ouvert `main`, si elle existe encore.
+    fn local_branch(&self, main: &Path, name: &str) -> Option<(usize, LocalBranch)> {
+        let index = self.project_index(main)?;
+        let branch = self.projects[index].branches.as_ref()?.iter().find(|b| b.name == name)?.clone();
+        Some((index, branch))
+    }
+
+    /// Déplie ou replie les branches de `main` dans la liste des projets.
+    fn toggle_branch_group(&mut self, main: &Path) {
+        let selected = self.selected_project_row();
+        if let Some(pos) = self.state.expanded_branches.iter().position(|p| p == main) {
+            self.state.expanded_branches.remove(pos);
+        } else {
+            self.state.expanded_branches.push(main.to_path_buf());
+        }
+        // La ligne de groupe garde la sélection ; une branche masquée la lui cède.
+        let selected = match selected {
+            Some(ProjectRow::Branch { main: m, .. }) if m == main => {
+                Some(ProjectRow::Branches { main: main.to_path_buf(), count: 0, expanded: false })
+            }
+            other => other,
+        };
+        self.restore_project_row(selected);
+        self.save_state();
+        self.dirty = true;
+    }
+
+    /// Action d'une ligne de branche ; sans `action`, celle d'un clic (la première du menu) :
+    /// ouvrir le dépôt, ouvrir le worktree de la branche, ou en créer un. Jamais une bascule.
+    fn run_branch_action(&mut self, main: &Path, name: &str, action: Option<&str>) {
+        let Some((index, branch)) = self.local_branch(main, name) else { return };
+        let ids = branch_menu::entry_ids(branch.current, branch.worktree_path.is_some());
+        let action = action.unwrap_or(ids[0]);
+        if !ids.contains(&action) {
+            return;
+        }
+        if self.active != Some(index) {
+            self.activate(index);
+        }
+        match action {
+            "open-project" => self.focus = Focus::Main,
+            "open-worktree" => {
+                if let Some(path) = branch.worktree_path {
+                    self.open_or_activate_worktree(&path);
+                }
+            }
+            "new-worktree" => self.open_new_worktree(Some(&branch.name), None),
+            "switch" => self.request_switch(branch.name, false),
+            _ => {}
+        }
+    }
+
+    /// Menu d'une ligne de branche (clic droit, `Espace` ou `F10`) : active son dépôt, comme le menu
+    /// d'un projet, puis propose les actions de la branche.
+    pub fn open_branch_menu(&mut self, main: PathBuf, name: String, x: u16, y: u16) {
+        let Some((index, branch)) = self.local_branch(&main, &name) else { return };
+        if self.active != Some(index) {
+            self.activate(index);
+        }
+        self.section = Section::Projects;
+        let items: Vec<ContextEntry> = branch_menu::entry_ids(branch.current, branch.worktree_path.is_some())
+            .into_iter()
+            .map(|id| {
+                let action = match id {
+                    "open-project" => ContextAction::BranchOpenProject,
+                    "open-worktree" => ContextAction::BranchOpenWorktree,
+                    "new-worktree" => ContextAction::BranchNewWorktree,
+                    _ => ContextAction::BranchSwitch,
+                };
+                ContextEntry::Item { label: branch_menu::label(id), shortcut: "", action, enabled: true }
+            })
+            .collect();
+        self.branch_menu_target = Some((main, name));
+        self.clear_hover_link();
+        self.set_modal(Modal::ContextMenu { pane: None, x, y, link: None, items, selected: 0 });
+        self.dirty = true;
+    }
+
+    /// Bascule le dossier du projet actif sur `name` (distante si `remote`). Si un programme tourne
+    /// dans un de ses terminaux ou qu'un agent y travaille, demande d'abord : ses fichiers
+    /// changeraient sous lui et ses prochains commits iraient sur l'autre branche ; un worktree
+    /// ouvre la branche dans un autre dossier sans rien déranger.
+    fn request_switch(&mut self, name: String, remote: bool) {
+        let Some(project) = self.project() else { return };
+        let path = project.path.clone();
+        let folder = project.name.clone();
+        let agents = project.active_agents_count();
+        let mut running: Vec<String> = self
+            .pane_project
+            .iter()
+            .filter(|(_, pp)| **pp == path)
+            .filter_map(|(id, _)| self.panes.get(id).and_then(|pane| pane.foreground_process()))
+            .map(|name| git::display_ref(&name))
+            .collect();
+        running.sort();
+        running.dedup();
+        if running.is_empty() && agents == 0 {
+            return self.switch_now(name, remote);
+        }
+        if agents > 0 {
+            running.push(i18n::tr_n("{n} agent en cours", "{n} agents en cours", agents as u64, &[]));
+        }
+        let title = i18n::trf("Basculer {folder} sur {branch} ?", &[("folder", &git::display_ref(&folder)), ("branch", &git::display_ref(&name))]);
+        let body = i18n::trf(
+            "Ce dossier est en cours d'utilisation : {what}. Changer de branche remplace ses fichiers pendant que ces programmes travaillent, et leurs prochains commits iraient sur cette branche. Un worktree ouvre la branche dans un autre dossier sans rien déranger.",
+            &[("what", &running.join(", "))],
+        );
+        self.set_modal(Modal::SwitchGuard { branch: name, remote, title, body, selected: SwitchChoice::Worktree });
+        self.dirty = true;
+    }
+
+    fn switch_now(&mut self, name: String, remote: bool) {
+        let shown = git::display_ref(&name);
+        let desc = i18n::trf("Basculer sur {name}", &[("name", &shown)]);
+        let success = Some(i18n::trf("Sur {name}", &[("name", &shown)]));
+        if remote {
+            self.git_op(&desc, success, false, move |r| r.switch_remote(&name));
+        } else {
+            self.git_op(&desc, success, false, move |r| r.switch(&name));
+        }
+    }
+
+    fn confirm_switch(&mut self, branch: String, remote: bool, choice: SwitchChoice) {
+        match choice {
+            SwitchChoice::Switch => self.switch_now(branch, remote),
+            SwitchChoice::Worktree => self.open_new_worktree(Some(&branch), None),
+            SwitchChoice::Cancel => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Déplie le groupe de worktrees qui cache le projet actif, s'il y en a un.
+    fn reveal_active_project(&mut self) {
+        let Some(index) = self.active else { return };
+        if self.project_rows().contains(&ProjectRow::Project(index)) {
+            return;
+        }
+        if let Some(main) = self.projects[index].worktree_of.clone() {
+            if !self.state.expanded_worktrees.contains(&main) {
+                self.state.expanded_worktrees.push(main);
+            }
+        }
+    }
+
+    fn selected_project_row(&self) -> Option<ProjectRow> {
+        self.project_rows().get(self.sel_project).cloned()
+    }
+
+    /// Resélectionne `row` après un changement de la liste (ou la ligne la plus proche).
+    fn restore_project_row(&mut self, row: Option<ProjectRow>) {
+        let rows = self.project_rows();
+        let key = |r: &ProjectRow| match r {
+            ProjectRow::Project(i) => (0, *i, None, None),
+            ProjectRow::Worktrees { main, .. } => (1, 0, Some(main.clone()), None),
+            ProjectRow::Branches { main, .. } => (2, 0, Some(main.clone()), None),
+            ProjectRow::Branch { main, name } => (3, 0, Some(main.clone()), Some(name.clone())),
+        };
+        let found = row
+            .and_then(|row| rows.iter().position(|r| key(r) == key(&row)))
+            .or_else(|| self.active.and_then(|a| rows.iter().position(|r| *r == ProjectRow::Project(a))));
+        self.sel_project = found.unwrap_or(self.sel_project).min(rows.len().saturating_sub(1));
+    }
+
+    /// Déplie ou replie les worktrees de `main` dans la liste des projets.
+    fn toggle_worktree_group(&mut self, main: &Path) {
+        let selected = self.selected_project_row();
+        if let Some(pos) = self.state.expanded_worktrees.iter().position(|p| p == main) {
+            self.state.expanded_worktrees.remove(pos);
+        } else {
+            self.state.expanded_worktrees.push(main.to_path_buf());
+        }
+        // La ligne de groupe garde la sélection ; un worktree masqué la lui cède.
+        let selected = match selected {
+            Some(ProjectRow::Project(i)) if !self.project_rows().contains(&ProjectRow::Project(i)) => {
+                Some(ProjectRow::Worktrees { main: main.to_path_buf(), count: 0, expanded: false })
+            }
+            other => other,
+        };
+        self.restore_project_row(selected);
+        self.save_state();
+        self.dirty = true;
+    }
+
     fn remove_project(&mut self, path: &Path) {
         let Some(index) = self.project_index(path) else { return };
+        // Un worktree retiré à la main n'est plus réaffiché automatiquement.
+        if self.projects[index].worktree_of.is_some() && path.exists() {
+            let path = path.to_path_buf();
+            if !self.state.hidden_worktrees.contains(&path) {
+                self.state.hidden_worktrees.push(path);
+            }
+        }
         let ids: Vec<PaneId> = self.pane_project.iter().filter(|(_, p)| p.as_path() == path).map(|(id, _)| *id).collect();
         for id in ids {
             if matches!(self.modal, Modal::Search { pane, .. } if pane == id) {
@@ -1667,6 +2056,31 @@ impl App {
     #[cfg(feature = "window")]
     pub fn take_bell_triggered(&mut self) -> bool {
         std::mem::replace(&mut self.bell_triggered, false)
+    }
+
+    #[cfg(feature = "window")]
+    pub fn take_window_request(&mut self) -> Option<WindowRequest> {
+        self.window_request.take()
+    }
+
+    fn request_window(&mut self, request: WindowRequest) {
+        self.window_request = Some(request);
+        self.dirty = true;
+    }
+
+    /// Menu de la fenêtre au clic droit sur un espace vide, quand le bureau ne fournit pas le
+    /// sien (X11) : réduire, maximiser ou restaurer, plein écran.
+    #[cfg(feature = "window")]
+    pub fn open_window_menu(&mut self, x: u16, y: u16) {
+        let maximize = if self.window_maximized { i18n::tr("Restaurer") } else { i18n::tr("Maximiser") };
+        let items = vec![
+            ContextEntry::Item { label: i18n::tr("Réduire"), shortcut: "", action: ContextAction::WindowMinimize, enabled: true },
+            ContextEntry::Item { label: maximize, shortcut: "", action: ContextAction::WindowMaximize, enabled: true },
+            ContextEntry::Item { label: i18n::tr("Plein écran"), shortcut: "F11", action: ContextAction::WindowFullscreen, enabled: true },
+        ];
+        self.clear_hover_link();
+        self.set_modal(Modal::ContextMenu { pane: None, x, y, link: None, items, selected: 0 });
+        self.dirty = true;
     }
 
     /// Vrai si `(col, row)` est une zone vide permettant de déplacer la fenêtre borderless :
@@ -2374,11 +2788,35 @@ impl App {
         }
     }
 
+    /// Notification du bureau quand les terminaux d'un projet ont écrit longtemps puis se sont
+    /// tus (un agent qui a fini, ou qui attend une réponse), si l'utilisateur ne regarde pas.
+    fn notify_work_done(&mut self, project_idx: usize, busy: Duration) {
+        let project = &self.projects[project_idx];
+        let title = format!("Sidetty — {}", project.name);
+        let body = i18n::trf(
+            "Activité terminée ({duration})",
+            &[("duration", &crate::terminal::pane::format_duration(busy.as_secs()))],
+        );
+        self.send_desktop_notification(project.path.clone(), title, body);
+    }
+
+    fn send_desktop_notification(&mut self, path: PathBuf, title: String, body: String) {
+        let tx = self.tx.clone();
+        let action = i18n::tr("Ouvrir");
+        thread::spawn(move || {
+            if util::desktop_notify(&title, &body, action) {
+                let _ = tx.send(AppEvent::NotificationClicked(path));
+            }
+        });
+    }
+
     fn notify_command_done(&mut self, project_idx: usize, tab_idx: usize, name: &str, secs: u64) {
         if let Some(Tab::Term { done, .. }) = self.projects[project_idx].tabs.get_mut(tab_idx) {
             *done = true;
         }
-        let duration = crate::pane::format_duration(secs);
+        // La fin de la commande est déjà signalée : pas de seconde notification pour ses sorties.
+        self.projects[project_idx].busy_since = None;
+        let duration = crate::terminal::pane::format_duration(secs);
         let is_active_project = self.active == Some(project_idx);
         let msg = if is_active_project {
             i18n::trf("{name} terminé ({duration})", &[("name", name), ("duration", &duration)])
@@ -2389,6 +2827,7 @@ impl App {
                 &[("name", name), ("project", &project_name), ("duration", &duration)],
             )
         };
+        let msg_for_notification = msg.to_string();
         self.toast(msg);
         if !is_active_project && self.projects[project_idx].activity != Activity::Bell {
             self.projects[project_idx].activity = Activity::Done;
@@ -2397,6 +2836,8 @@ impl App {
             let mut out = std::io::stdout();
             let _ = out.write_all(b"\x07");
             let _ = out.flush();
+            let title = format!("Sidetty — {}", self.projects[project_idx].name);
+            self.send_desktop_notification(self.projects[project_idx].path.clone(), title, msg_for_notification);
         }
         self.dirty = true;
     }
@@ -2591,6 +3032,9 @@ impl App {
     pub fn shutdown(&mut self) {
         // Quitter pendant l'assistant : annule les aperçus et ne marque pas l'assistant comme terminé.
         self.set_modal(Modal::None);
+        if !cfg!(test) {
+            nested::cleanup();
+        }
         self.save_state();
         for pane in self.panes.values() {
             pane.shutdown();
@@ -2724,6 +3168,143 @@ impl App {
     pub fn toast_error(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), true, Instant::now()));
         self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------ //
+    // sidetty lancé dans sidetty
+    // ------------------------------------------------------------------ //
+
+    /// Un sidetty-tui lancé dans un de nos terminaux allait ouvrir sa propre fenêtre : choix
+    /// mémorisé (`nested_launch`), sinon fenêtre de choix (après celle déjà ouverte) entre ce
+    /// terminal et une nouvelle fenêtre. Le lanceur applique lui-même la réponse.
+    fn nested_launch(&mut self, req: nested::Request, stream: Option<UnixStream>) {
+        if let Some(choice) = self.settings.nested_launch.remembered() {
+            nested::reply(stream, choice);
+            return;
+        }
+        if !matches!(self.modal, Modal::None | Modal::Palette { .. } | Modal::ContextMenu { .. } | Modal::Help { .. } | Modal::Hints { .. }) {
+            self.nested_queue.push_back((req, stream));
+            return;
+        }
+        self.set_modal(Modal::NestedLaunch { dirs: req.dirs, stream, remember: false, selected: nested::Choice::Here });
+        self.dirty = true;
+    }
+
+    /// Oublie le choix mémorisé : la question sera reposée au prochain lancement.
+    fn nested_ask_again(&mut self) {
+        self.settings.nested_launch = nested::Policy::Ask;
+        if self.persist {
+            if let Err(err) = crate::config::set_config_values(&util::config_dir().join("config.toml"), &[("nested_launch", Some("\"ask\""))]) {
+                self.toast_error(err);
+                return;
+            }
+        }
+        self.toast(i18n::tr("sidetty dans sidetty : la question sera posée à chaque fois"));
+    }
+
+    /// Valide la fenêtre de choix : mémorise le choix si demandé, puis répond au lanceur.
+    fn confirm_nested(&mut self, stream: Option<UnixStream>, remember: bool, choice: nested::Choice) {
+        if remember {
+            if let Some(value) = nested::Policy::config_value(choice) {
+                self.settings.nested_launch = if choice == nested::Choice::Here { nested::Policy::Here } else { nested::Policy::Window };
+                if self.persist {
+                    if let Err(err) = crate::config::set_config_values(&util::config_dir().join("config.toml"), &[("nested_launch", Some(value))]) {
+                        self.toast_error(err);
+                    }
+                }
+            }
+        }
+        nested::reply(stream, choice);
+    }
+
+    // ------------------------------------------------------------------ //
+    // Mises à jour
+    // ------------------------------------------------------------------ //
+
+    /// Montre la version connue (cache) puis, au plus une fois par jour, interroge GitHub
+    /// hors du fil de l'interface (`check_updates = false` : jamais).
+    fn start_update_check(&mut self) {
+        if !self.settings.check_updates || self.update.checking {
+            return;
+        }
+        self.update.last_check = Some(Instant::now());
+        let cache = update::load_cache(&update::cache_path());
+        if let Some(release) = update::pending(&cache, env!("CARGO_PKG_VERSION")) {
+            self.show_update(release);
+        }
+        if !update::due(&cache, util::now_secs()) {
+            return;
+        }
+        self.update.checking = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(AppEvent::UpdateChecked(update::fetch().ok()));
+        });
+    }
+
+    fn update_checked(&mut self, release: Option<Release>) {
+        self.update.checking = false;
+        let path = update::cache_path();
+        let mut cache = if self.persist { update::load_cache(&path) } else { update::Cache::default() };
+        update::record(&mut cache, release.as_ref(), util::now_secs());
+        if self.persist {
+            update::save_cache(&path, &cache);
+        }
+        if let Some(release) = update::pending(&cache, env!("CARGO_PKG_VERSION")) {
+            self.show_update(release);
+        }
+    }
+
+    fn show_update(&mut self, release: Release) {
+        if self.update.release.as_ref() != Some(&release) {
+            self.update.release = Some(release);
+            self.update.popup = true;
+            self.dirty = true;
+        }
+    }
+
+    /// Commande d'installation de la nouvelle version, selon la façon dont sidetty est installé.
+    pub fn update_install_command(&self) -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        let exe = exe.canonicalize().unwrap_or(exe);
+        update::install_command(&exe, &util::home_dir(), editor::in_path, update::dir_writable)
+    }
+
+    pub fn update_button(&mut self, button: UpdateButton) {
+        let Some(release) = self.update.release.clone() else { return };
+        self.dirty = true;
+        match button {
+            UpdateButton::Close => self.update.popup = false,
+            UpdateButton::Notes => self.open_uri(&release.url),
+            UpdateButton::Skip => {
+                if self.persist {
+                    let path = update::cache_path();
+                    let mut cache = update::load_cache(&path);
+                    cache.skipped = Some(release.version.clone());
+                    update::save_cache(&path, &cache);
+                }
+                self.update.release = None;
+                self.update.popup = false;
+                self.toast(i18n::trf("Version {version} ignorée", &[("version", &release.version)]));
+            }
+            UpdateButton::Install => {
+                let Some(cmd) = self.update_install_command() else {
+                    self.open_uri(&release.url);
+                    return;
+                };
+                if self.active.is_none() {
+                    self.toast(i18n::trf("Pour mettre à jour sidetty, lance dans un terminal : {cmd}", &[("cmd", &cmd)]));
+                    return;
+                }
+                let name = i18n::trf("Mettre à jour sidetty {version}", &[("version", &release.version)]);
+                let Some(id) = self.new_tab_named(None, Some(name), false) else { return };
+                if let Some(pane) = self.panes.get(&id) {
+                    pane.write(cmd.into_bytes());
+                }
+                self.update.popup = false;
+                self.toast(i18n::tr("Appuie sur Entrée dans ce terminal pour installer la mise à jour, puis redémarre sidetty."));
+            }
+        }
     }
 
     fn open_uri(&mut self, uri: &str) {
@@ -2946,6 +3527,25 @@ impl App {
         if self.run_project_menu_action(action) {
             return;
         }
+        let branch_action = match action {
+            ContextAction::BranchOpenProject => Some("open-project"),
+            ContextAction::BranchOpenWorktree => Some("open-worktree"),
+            ContextAction::BranchNewWorktree => Some("new-worktree"),
+            ContextAction::BranchSwitch => Some("switch"),
+            _ => None,
+        };
+        if let Some(id) = branch_action {
+            if let Some((main, name)) = self.branch_menu_target.take() {
+                self.run_branch_action(&main, &name, Some(id));
+            }
+            return;
+        }
+        match action {
+            ContextAction::WindowMinimize => return self.request_window(WindowRequest::Minimize),
+            ContextAction::WindowMaximize => return self.request_window(WindowRequest::ToggleMaximize),
+            ContextAction::WindowFullscreen => return self.request_window(WindowRequest::ToggleFullscreen),
+            _ => {}
+        }
         let Some(pane_id) = pane else { return };
         match action {
             ContextAction::Copy => {
@@ -3073,7 +3673,10 @@ impl App {
             let start = Instant::now();
             let repo = repo.or_else(|| Repo::discover(&path));
             let status = repo.as_ref().map(|r| r.status());
-            let _ = tx.send(AppEvent::Git(GitMsg::Status { project: path, repo, status, cost: start.elapsed() }));
+            let main_root = repo.as_ref().filter(|r| r.worktree_of.is_none() && is_repo_root(&path, r));
+            let worktrees = main_root.and_then(|r| worktree::linked_worktrees(&r.root, &r.git_dir));
+            let branches = main_root.and_then(|r| r.local_branches().ok());
+            let _ = tx.send(AppEvent::Git(GitMsg::Status { project: path, repo, status, worktrees, branches, cost: start.elapsed() }));
         });
     }
 
@@ -4183,6 +4786,15 @@ impl App {
                 return;
             }
             AppEvent::Term(id, ev) => self.handle_term(id, ev),
+            AppEvent::NestedLaunch(req, stream) => self.nested_launch(req, stream),
+            AppEvent::UpdateChecked(release) => self.update_checked(release),
+            AppEvent::NotificationClicked(path) => {
+                if let Some(index) = self.project_index(&path) {
+                    self.activate(index);
+                    self.focus = Focus::Main;
+                    self.request_window(WindowRequest::Focus);
+                }
+            }
             AppEvent::Git(msg) => self.handle_git(msg),
             AppEvent::Agents(msg) => self.handle_agents(msg),
             AppEvent::Files(msg) => self.handle_files(msg),
@@ -4254,6 +4866,7 @@ impl App {
                         let now = Instant::now();
                         let project = &mut self.projects[index];
                         project.last_output = now;
+                        project.busy_since.get_or_insert(now);
                         if Some(index) != self.active && project.activity != Activity::Bell {
                             project.activity = Activity::Running;
                         }
@@ -4323,12 +4936,25 @@ impl App {
     fn handle_git(&mut self, msg: GitMsg) {
         self.dirty = true;
         match msg {
-            GitMsg::Status { project, repo, status, cost } => {
+            GitMsg::Status { project, repo, status, worktrees, branches, cost } => {
                 let Some(index) = self.project_index(&project) else { return };
+                if self.projects[index].branches != branches {
+                    let selected = self.selected_project_row();
+                    self.projects[index].branches = branches;
+                    self.restore_project_row(selected);
+                }
+                let worktree_of = repo.as_ref().and_then(|r| r.worktree_of.clone());
+                if self.projects[index].worktree_of != worktree_of {
+                    // Le projet rejoint (ou quitte) le groupe de son dépôt : la liste change de
+                    // lignes, la sélection doit rester sur la même ligne.
+                    let selected = self.selected_project_row();
+                    self.projects[index].worktree_of = worktree_of;
+                    self.reveal_active_project();
+                    self.restore_project_row(selected.or_else(|| self.active.map(ProjectRow::Project)));
+                }
                 let p = &mut self.projects[index];
                 p.inflight = false;
                 p.discovered = true;
-                p.worktree_of = repo.as_ref().and_then(|r| r.worktree_of.clone());
                 p.repo = repo;
                 p.next_auto = Instant::now() + (cost * 6).min(Duration::from_secs(30));
                 match status {
@@ -4360,6 +4986,9 @@ impl App {
                         self.sel_change = n.saturating_sub(1);
                     }
                     self.reload_graph(false);
+                }
+                if let Some(found) = worktrees {
+                    self.sync_discovered_worktrees(&project, &found);
                 }
             }
             GitMsg::Log { project, key, rows, lanes, count } => {
@@ -4523,6 +5152,14 @@ impl App {
     /// Appelé régulièrement : rafraîchissements git, pastilles d'activité, messages.
     pub fn tick(&mut self) {
         let now = Instant::now();
+        if matches!(self.modal, Modal::None) {
+            if let Some((req, stream)) = self.nested_queue.pop_front() {
+                self.nested_launch(req, stream);
+            }
+        }
+        if self.update.last_check.is_some_and(|t| now.duration_since(t).as_secs() >= update::CHECK_INTERVAL as u64) {
+            self.start_update_check();
+        }
         if let Modal::Setup(setup) = &self.modal {
             if setup.is_logo_animating(now) {
                 self.dirty = true;
@@ -4593,7 +5230,7 @@ impl App {
         // La pastille « en cours » clignote et l'indicateur des onglets tourne :
         // on redessine tant qu'un terminal vient d'écrire (et une fois juste après).
         if self.projects.iter().any(|p| p.activity == Activity::Running)
-            || self.panes.values().any(|p| p.last_output.elapsed() < crate::pane::BUSY_WINDOW + Duration::from_millis(400))
+            || self.panes.values().any(|p| p.last_output.elapsed() < crate::terminal::pane::BUSY_WINDOW + Duration::from_millis(400))
         {
             self.dirty = true;
         }
@@ -4605,6 +5242,13 @@ impl App {
             if p.activity == Activity::Running && now.duration_since(p.last_output) > QUIET_AFTER {
                 p.activity = Activity::Done;
                 self.dirty = true;
+            }
+            if let Some(busy) = busy_burst_ended(p.busy_since, p.last_output, now) {
+                p.busy_since = None;
+                let unseen = !self.focused_window || self.active != Some(i);
+                if unseen && busy >= Duration::from_secs(crate::terminal::pane::LONG_COMMAND_SECS) {
+                    self.notify_work_done(i, busy);
+                }
             }
         }
         if let Some((_, error, at)) = &self.toast {
@@ -5096,7 +5740,16 @@ impl App {
         v.push(e(i18n::tr("Affichage : réduire le graphe"), "", Action::GraphSmaller));
         v.push(e(i18n::tr("Affichage : thème…"), "", Action::ThemeMenu));
         v.push(e(i18n::tr("Réglages : assistant de configuration…"), "", Action::SetupAssistant));
+        if self.settings.nested_launch.remembered().is_some() {
+            v.push(e(i18n::tr("Réglages : sidetty dans sidetty, redemander à chaque fois"), "", Action::NestedAskAgain));
+        }
         v.push(e(i18n::tr("Aide : raccourcis clavier"), i18n::tr("Alt+Maj+H"), Action::Help));
+        if let Some(release) = &self.update.release {
+            let version = [("version", release.version.as_str())];
+            v.push(e(i18n::trf("Mise à jour : installer sidetty {version}", &version), "", Action::UpdateInstall));
+            v.push(e(i18n::trf("Mise à jour : nouveautés de sidetty {version}", &version), "", Action::UpdateNotes));
+            v.push(e(i18n::trf("Mise à jour : ignorer la version {version}", &version), "", Action::UpdateSkip));
+        }
         v.push(e(i18n::tr("Quitter sidetty"), i18n::tr("Alt+Maj+Q"), Action::Quit));
         v
     }
@@ -5291,6 +5944,12 @@ impl App {
             Action::SetupAssistant => self.open_setup(false),
             Action::Help => self.set_modal(Modal::Help { scroll: 0 }),
             Action::OpenPalette => self.open_palette(PaletteKind::Commands),
+            Action::WindowMinimize => self.request_window(WindowRequest::Minimize),
+            Action::WindowMaximize => self.request_window(WindowRequest::ToggleMaximize),
+            Action::UpdateInstall => self.update_button(UpdateButton::Install),
+            Action::UpdateNotes => self.update_button(UpdateButton::Notes),
+            Action::UpdateSkip => self.update_button(UpdateButton::Skip),
+            Action::NestedAskAgain => self.nested_ask_again(),
             Action::Quit => self.request_quit(),
             Action::SearchTerminal => self.open_search(),
             Action::RenameTab => self.open_rename_active_tab(),
@@ -5700,19 +6359,54 @@ impl App {
             _ => {}
         }
         match self.section {
-            Section::Projects => match key.code {
-                KeyCode::Enter => {
-                    let i = self.sel_project;
+            Section::Projects => match (self.selected_project_row(), key.code) {
+                // Ligne « worktrees (n) » : Entrée, espace ou ←/→ déplient ou replient.
+                (Some(ProjectRow::Worktrees { main, expanded, .. }), code) => {
+                    let wanted = match code {
+                        KeyCode::Enter | KeyCode::Char(' ') => Some(!expanded),
+                        KeyCode::Right => Some(true),
+                        KeyCode::Left => Some(false),
+                        _ => None,
+                    };
+                    if wanted.is_some_and(|w| w != expanded) {
+                        self.toggle_worktree_group(&main);
+                    }
+                }
+                // Ligne « branches (n) » : comme « worktrees (n) ».
+                (Some(ProjectRow::Branches { main, expanded, .. }), code) => {
+                    let wanted = match code {
+                        KeyCode::Enter | KeyCode::Char(' ') => Some(!expanded),
+                        KeyCode::Right => Some(true),
+                        KeyCode::Left => Some(false),
+                        _ => None,
+                    };
+                    if wanted.is_some_and(|w| w != expanded) {
+                        self.toggle_branch_group(&main);
+                    }
+                }
+                // Une branche : Entrée l'ouvre (jamais une bascule), Espace ou F10 ouvre son menu,
+                // ← replie les branches du dépôt.
+                (Some(ProjectRow::Branch { main, name }), KeyCode::Enter) => self.run_branch_action(&main, &name, None),
+                (Some(ProjectRow::Branch { main, name }), KeyCode::Char(' ') | KeyCode::F(10)) => {
+                    let (x, y) = self
+                        .hit
+                        .branches
+                        .iter()
+                        .find(|(m, n, _)| *m == main && *n == name)
+                        .map(|(_, _, r)| (r.x + 4, r.y + 1))
+                        .unwrap_or((2, 2));
+                    self.open_branch_menu(main, name, x, y);
+                }
+                (Some(ProjectRow::Branch { main, .. }), KeyCode::Left) => self.toggle_branch_group(&main),
+                (Some(ProjectRow::Project(i)), KeyCode::Enter) => {
                     self.activate(i);
                     self.focus = Focus::Main;
                 }
-                KeyCode::Delete | KeyCode::Char('x') | KeyCode::Char('d') => {
-                    let i = self.sel_project;
+                (Some(ProjectRow::Project(i)), KeyCode::Delete | KeyCode::Char('x') | KeyCode::Char('d')) => {
                     self.ask_remove_project(i);
                 }
                 // Menu du projet (comme le clic droit) ; `m` est déjà pris par le message de commit.
-                KeyCode::Char(' ') | KeyCode::F(10) => {
-                    let i = self.sel_project;
+                (Some(ProjectRow::Project(i)), KeyCode::Char(' ') | KeyCode::F(10)) => {
                     let (x, y) = self.hit.projects.iter().find(|(j, _)| *j == i).map(|(_, r)| (r.x + 2, r.y + 1)).unwrap_or((2, 2));
                     self.open_project_menu(i, x, y);
                 }
@@ -5814,7 +6508,7 @@ impl App {
             if len == 0 { 0 } else { (value as isize + delta).clamp(0, len as isize - 1) as usize }
         };
         match self.section {
-            Section::Projects => self.sel_project = clamp(self.sel_project, self.projects.len()),
+            Section::Projects => self.sel_project = clamp(self.sel_project, self.project_rows().len()),
             Section::Agents => {
                 let now = util::now_secs();
                 let n = self.project().map(|p| p.visible_agents(now).len()).unwrap_or(0);
@@ -5872,6 +6566,33 @@ impl App {
                     _ => {}
                 }
             }
+            Modal::SwitchGuard { branch, remote, title, body, mut selected } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q') => {}
+                KeyCode::Enter => self.confirm_switch(branch, remote, selected),
+                KeyCode::Char('w' | 'W') => self.confirm_switch(branch, remote, SwitchChoice::Worktree),
+                KeyCode::Char('b' | 'B' | 's' | 'S') => self.confirm_switch(branch, remote, SwitchChoice::Switch),
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l') => {
+                    let order = [SwitchChoice::Worktree, SwitchChoice::Switch, SwitchChoice::Cancel];
+                    let at = order.iter().position(|c| *c == selected).unwrap_or(0);
+                    let back = matches!(key.code, KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h'));
+                    selected = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
+                    self.modal = Modal::SwitchGuard { branch, remote, title, body, selected };
+                }
+                _ => self.modal = Modal::SwitchGuard { branch, remote, title, body, selected },
+            },
+            Modal::NestedLaunch { dirs, stream, mut remember, mut selected } => match key.code {
+                KeyCode::Esc => nested::reply(stream, nested::Choice::Cancel),
+                KeyCode::Enter => self.confirm_nested(stream, remember, selected),
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l') => {
+                    selected = if selected == nested::Choice::Here { nested::Choice::Window } else { nested::Choice::Here };
+                    self.modal = Modal::NestedLaunch { dirs, stream, remember, selected };
+                }
+                KeyCode::Char(' ') => {
+                    remember = !remember;
+                    self.modal = Modal::NestedLaunch { dirs, stream, remember, selected };
+                }
+                _ => self.modal = Modal::NestedLaunch { dirs, stream, remember, selected },
+            },
             Modal::Palette { mut filter, mut selected, kind } => {
                 let entries = filter_entries(self.palette_entries(kind), &filter.text);
                 match key.code {
@@ -6538,15 +7259,9 @@ impl App {
         }
     }
 
+    /// Branche choisie dans la liste des branches : même protection que la liste des projets.
     fn switch_branch(&mut self, branch: Branch) {
-        let name = branch.name.clone();
-        let desc = i18n::trf("Basculer sur {name}", &[("name", &name)]);
-        let success = Some(i18n::trf("Sur {name}", &[("name", &name)]));
-        if branch.remote {
-            self.git_op(&desc, success, false, move |r| r.switch_remote(&name));
-        } else {
-            self.git_op(&desc, success, false, move |r| r.switch(&name));
-        }
+        self.request_switch(branch.name, branch.remote);
     }
 
     fn create_branch(&mut self, name: String) {
@@ -6750,6 +7465,32 @@ impl App {
                 }
                 return;
             }
+            if matches!(self.modal, Modal::SwitchGuard { .. }) {
+                if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                    if let Some(choice) = self.hit.switch_buttons.iter().find(|(_, r)| inside(r)).map(|(c, _)| *c) {
+                        if let Modal::SwitchGuard { branch, remote, .. } = std::mem::replace(&mut self.modal, Modal::None) {
+                            self.confirm_switch(branch, remote, choice);
+                        }
+                    }
+                }
+                return;
+            }
+            if matches!(self.modal, Modal::NestedLaunch { .. }) {
+                if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                    let choice = self.hit.nested_buttons.iter().find(|(_, r)| inside(r)).map(|(c, _)| *c);
+                    if let Some(choice) = choice {
+                        if let Modal::NestedLaunch { stream, remember, .. } = std::mem::replace(&mut self.modal, Modal::None) {
+                            self.confirm_nested(stream, remember, choice);
+                        }
+                    } else if self.hit.nested_remember.is_some_and(|r| inside(&r)) {
+                        if let Modal::NestedLaunch { remember, .. } = &mut self.modal {
+                            *remember = !*remember;
+                            self.dirty = true;
+                        }
+                    }
+                }
+                return;
+            }
             if matches!(self.modal, Modal::Setup(_)) {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
@@ -6915,6 +7656,20 @@ impl App {
             }
             return;
         }
+        // Bulle de mise à jour : ses boutons, et aucun clic ne passe au terminal dessous (un
+        // glisser commencé ailleurs continue, pour ne pas bloquer une sélection en cours).
+        let pointing = matches!(
+            mouse.kind,
+            MouseEventKind::Down(_) | MouseEventKind::Moved | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        );
+        if pointing && self.hit.update_rect.is_some_and(|r| inside(&r)) {
+            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                if let Some(button) = self.hit.update_buttons.iter().find(|(_, r)| inside(r)).map(|(b, _)| *b) {
+                    self.update_button(button);
+                }
+            }
+            return;
+        }
         // Bordure ou onglet en cours de déplacement.
         if let Some(mut drag) = self.drag.clone() {
             match mouse.kind {
@@ -7069,6 +7824,21 @@ impl App {
                     self.activate(i);
                     return;
                 }
+                if let Some((main, _)) = self.hit.worktree_groups.iter().find(|(_, r)| inside(r)).cloned() {
+                    self.section = Section::Projects;
+                    self.toggle_worktree_group(&main);
+                    return;
+                }
+                if let Some((main, _)) = self.hit.branch_groups.iter().find(|(_, r)| inside(r)).cloned() {
+                    self.section = Section::Projects;
+                    self.toggle_branch_group(&main);
+                    return;
+                }
+                if let Some((main, name, _)) = self.hit.branches.iter().find(|(_, _, r)| inside(r)).cloned() {
+                    self.section = Section::Projects;
+                    self.run_branch_action(&main, &name, None);
+                    return;
+                }
                 if let Some((i, _)) = self.hit.agents.iter().find(|(_, r)| inside(r)) {
                     let i = *i;
                     self.focus = Focus::Sidebar;
@@ -7195,6 +7965,10 @@ impl App {
             MouseEventKind::Down(MouseButton::Right) => {
                 if let Some((i, _)) = self.hit.projects.iter().find(|(_, r)| inside(r)).copied() {
                     self.open_project_menu(i, x, y);
+                    return;
+                }
+                if let Some((main, name, _)) = self.hit.branches.iter().find(|(_, _, r)| inside(r)).cloned() {
+                    self.open_branch_menu(main, name, x, y);
                     return;
                 }
                 if let Some((id, rect)) = pane_at {
@@ -7329,7 +8103,9 @@ impl App {
                         if inside(&area) && !self.collapsed_cards.contains(&Card::from_section(section)) {
                             let saved = self.section;
                             self.section = section;
-                            self.move_selection(if up { -3 } else { 3 });
+                            // Modifications, Fichiers, Markdown : une ligne par cran, comme la palette.
+                            let step = if section == Section::Changes { 1 } else { 3 };
+                            self.move_selection(if up { -step } else { step });
                             self.section = saved;
                         }
                     }
@@ -7571,6 +8347,19 @@ fn default_worktree_folder_text(main_repo: &Path, branch: &str, branches: &[Bran
     util::shorten_home(&worktree::default_folder(main_repo, fb))
 }
 
+/// Vrai si le projet `path` est ouvert à la racine du dépôt `repo` (et pas dans un sous-dossier).
+fn is_repo_root(path: &Path, repo: &Repo) -> bool {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    canon(path) == canon(&repo.root)
+}
+
+/// Fin d'une série de sorties : les terminaux se sont tus depuis `QUIET_AFTER`. Renvoie la durée
+/// de la série (du premier au dernier octet écrit).
+fn busy_burst_ended(busy_since: Option<Instant>, last_output: Instant, now: Instant) -> Option<Duration> {
+    let since = busy_since?;
+    (now.duration_since(last_output) > QUIET_AFTER).then(|| last_output.saturating_duration_since(since))
+}
+
 fn git_dir_mtimes(git_dir: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
     let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     (mtime(git_dir.to_path_buf()), mtime(git_dir.join("refs/heads")))
@@ -7676,6 +8465,7 @@ pub(crate) mod tests {
             ai_busy: false,
             ai_available: false,
             hit: HitMap::default(),
+            branch_menu_target: None,
             focused_window: true,
             theme: themes::find("nord"),
             graph_height: None,
@@ -7697,6 +8487,8 @@ pub(crate) mod tests {
             enhanced_keys: false,
             cell_px: (8, 16),
             bell_triggered: false,
+            window_request: None,
+            window_maximized: false,
             last_others_poll: now,
             last_git_watch: now,
             git_watch_state: None,
@@ -7711,6 +8503,8 @@ pub(crate) mod tests {
             last_viewer_check: now,
             last_cmd_watch: now,
             last_tab_click: None,
+            update: UpdateState::default(),
+            nested_queue: VecDeque::new(),
         };
 
         let items = vec![setup::InstructionItem {
@@ -7857,6 +8651,226 @@ pub(crate) mod tests {
         assert!(matches!(app.modal, Modal::None));
     }
 
+    #[test]
+    fn worktree_group_folds_and_unfolds_from_the_keyboard() {
+        let mut app = test_app_with_projects();
+        let main = PathBuf::from("/tmp/alpha");
+        for name in ["alpha-a", "alpha-b"] {
+            let mut wt = Project::new(PathBuf::from(format!("/tmp/{name}")));
+            wt.worktree_of = Some(main.clone());
+            app.projects.insert(1, wt);
+        }
+        // Replié par défaut : alpha, « worktrees (2) », beta.
+        let rows = app.project_rows();
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(&rows[1], ProjectRow::Worktrees { count: 2, expanded: false, .. }));
+
+        app.focus = Focus::Sidebar;
+        app.section = Section::Projects;
+        app.sel_project = 1;
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(app.project_rows().len(), 5, "déplié");
+        assert_eq!(app.sel_project, 1, "la ligne de groupe reste sélectionnée");
+
+        // Replier depuis un worktree sélectionné : la sélection revient sur la ligne de groupe.
+        app.sel_project = 3;
+        app.toggle_worktree_group(&main);
+        assert_eq!(app.project_rows().len(), 3);
+        assert_eq!(app.sel_project, 1);
+    }
+
+    #[test]
+    fn project_selection_survives_worktrees_joining_their_group() {
+        // Au démarrage, les worktrees ne sont pas encore reconnus : une ligne par projet.
+        let status_for = |project: &str, of: Option<&str>| GitMsg::Status {
+            project: PathBuf::from(project),
+            repo: Some(Repo {
+                root: PathBuf::from(project),
+                git_dir: PathBuf::from(format!("{project}/.git")),
+                worktree_of: of.map(PathBuf::from),
+            }),
+            status: None,
+            worktrees: None,
+            branches: None,
+            cost: Duration::from_millis(1),
+        };
+        let setup = |active: usize| {
+            let mut app = test_app_with_projects();
+            for name in ["alpha-b", "alpha-a"] {
+                app.projects.insert(1, Project::new(PathBuf::from(format!("/tmp/{name}"))));
+            }
+            app.active = Some(active);
+            app.sel_project = active;
+            app
+        };
+
+        // Projet actif après le groupe : il garde sa ligne, et le cadre ne défile pas dans le vide.
+        let mut app = setup(3);
+        app.handle_git(status_for("/tmp/alpha-a", Some("/tmp/alpha")));
+        app.handle_git(status_for("/tmp/alpha-b", Some("/tmp/alpha")));
+        assert_eq!(app.project_rows().len(), 3, "alpha, worktrees (2), beta");
+        assert_eq!(app.project_rows()[app.sel_project], ProjectRow::Project(3));
+
+        // Projet actif dans le groupe : le groupe se déplie pour le montrer.
+        let mut app = setup(2);
+        app.handle_git(status_for("/tmp/alpha-a", Some("/tmp/alpha")));
+        app.handle_git(status_for("/tmp/alpha-b", Some("/tmp/alpha")));
+        assert_eq!(app.project_rows().len(), 5);
+        assert_eq!(app.project_rows()[app.sel_project], ProjectRow::Project(2));
+    }
+
+    #[test]
+    fn busy_burst_ends_after_quiet_period() {
+        let start = Instant::now();
+        let last = start + Duration::from_secs(30);
+        assert_eq!(busy_burst_ended(None, last, last + Duration::from_secs(10)), None);
+        // Toujours en train d'écrire (silence plus court que QUIET_AFTER).
+        assert_eq!(busy_burst_ended(Some(start), last, last + Duration::from_secs(1)), None);
+        // Silence : la série a duré du premier au dernier octet écrit.
+        assert_eq!(
+            busy_burst_ended(Some(start), last, last + QUIET_AFTER + Duration::from_secs(1)),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    #[test]
+    fn worktrees_created_outside_sidetty_appear_under_their_repo() {
+        let mut app = test_app_with_projects();
+        let tmp = std::env::temp_dir().join(format!("sidetty-wt-discovery-{}", std::process::id()));
+        let wt = tmp.join("acme-api-agent");
+        std::fs::create_dir_all(&wt).unwrap();
+        let wt = wt.canonicalize().unwrap();
+        let main = PathBuf::from("/tmp/alpha");
+        let status = |found: Vec<PathBuf>| GitMsg::Status {
+            project: main.clone(),
+            repo: None,
+            status: None,
+            worktrees: Some(found),
+            branches: None,
+            cost: Duration::from_millis(1),
+        };
+        let paths = |app: &App| app.projects.iter().map(|p| p.path.clone()).collect::<Vec<_>>();
+
+        // Ajouté sous son dépôt, sans changer le projet actif.
+        app.handle_git(status(vec![wt.clone()]));
+        assert_eq!(paths(&app), vec![main.clone(), wt.clone(), PathBuf::from("/tmp/beta")]);
+        assert_eq!(app.projects[1].worktree_of.as_deref(), Some(main.as_path()));
+        assert_eq!(app.active, Some(0));
+
+        // Retiré à la main : n'est plus réajouté.
+        app.projects.remove(1);
+        app.state.hidden_worktrees.push(wt.clone());
+        app.handle_git(status(vec![wt.clone()]));
+        assert_eq!(app.projects.len(), 2);
+
+        // Réaffiché, puis retiré tout seul quand le worktree disparaît.
+        app.state.hidden_worktrees.clear();
+        app.handle_git(status(vec![wt.clone()]));
+        assert_eq!(app.projects.len(), 3);
+        app.active = Some(2);
+        std::fs::remove_dir_all(&tmp).unwrap();
+        app.handle_git(status(Vec::new()));
+        assert_eq!(paths(&app), vec![main.clone(), PathBuf::from("/tmp/beta")]);
+        assert_eq!(app.active, Some(1), "le projet actif reste le même après le retrait");
+    }
+
+    /// Réponse reçue par le lanceur à l'autre bout du flux.
+    fn nested_reply(client: &mut UnixStream) -> Option<nested::Choice> {
+        use std::io::Read;
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut buf = String::new();
+        let _ = client.read_to_string(&mut buf);
+        nested::decode_reply(&buf)
+    }
+
+    #[test]
+    fn nested_launch_asks_where_the_launcher_runs_and_remembers_the_choice() {
+        let request = || nested::Request { v: 1, dirs: vec![PathBuf::from("/tmp/acme-api")] };
+
+        // La fenêtre s'ouvre sur « Dans ce terminal » ; Entrée répond, sans toucher aux projets.
+        let mut app = test_app_with_projects();
+        let (host, mut client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        assert!(matches!(app.modal, Modal::NestedLaunch { selected: nested::Choice::Here, remember: false, .. }));
+        app.handle_key(press(KeyCode::Enter));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(nested_reply(&mut client), Some(nested::Choice::Here));
+        assert_eq!(app.projects.len(), 2, "le lanceur tourne dans son terminal, l'hôte n'ouvre rien");
+        assert_eq!(app.settings.nested_launch, nested::Policy::Ask, "rien de mémorisé");
+
+        // Nouvelle fenêtre, mémorisée : la demande suivante reçoit la réponse sans fenêtre.
+        let mut app = test_app_with_projects();
+        let (host, mut client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        app.handle_key(press(KeyCode::Right));
+        app.handle_key(press(KeyCode::Char(' ')));
+        assert!(matches!(app.modal, Modal::NestedLaunch { selected: nested::Choice::Window, remember: true, .. }));
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(nested_reply(&mut client), Some(nested::Choice::Window));
+        assert_eq!(app.settings.nested_launch, nested::Policy::Window);
+        let (host, mut client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(nested_reply(&mut client), Some(nested::Choice::Window));
+
+        // « Dans ce terminal » mémorisé : même chose.
+        let mut app = test_app_with_projects();
+        let ask_again = |app: &App| {
+            app.palette_entries(PaletteKind::Commands).iter().any(|e| matches!(e.action, Action::NestedAskAgain))
+        };
+        assert!(!ask_again(&app), "rien à oublier : pas de commande");
+        app.settings.nested_launch = nested::Policy::Here;
+        let (host, mut client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(nested_reply(&mut client), Some(nested::Choice::Here));
+        // La palette fait oublier ce choix : la question revient.
+        assert!(ask_again(&app));
+        app.run_action(Action::NestedAskAgain);
+        assert_eq!(app.settings.nested_launch, nested::Policy::Ask);
+        assert!(!ask_again(&app));
+        let (host, _client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        assert!(matches!(app.modal, Modal::NestedLaunch { .. }));
+
+        // Échap : annulé.
+        let mut app = test_app_with_projects();
+        let (host, mut client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        app.handle_key(press(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(nested_reply(&mut client), Some(nested::Choice::Cancel));
+
+        // Une autre fenêtre est ouverte (ajout de projet) : la demande attend qu'elle se ferme.
+        let mut app = test_app_with_projects();
+        app.modal = Modal::AddProject { input: TextInput::default() };
+        let (host, _client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        assert!(matches!(app.modal, Modal::AddProject { .. }));
+        app.modal = Modal::None;
+        app.tick();
+        assert!(matches!(app.modal, Modal::NestedLaunch { .. }));
+    }
+
+    #[test]
+    fn update_popup_shows_a_newer_release_and_can_be_skipped() {
+        let mut app = test_app_with_projects();
+        app.handle(AppEvent::UpdateChecked(Some(Release { version: "0.0.1".into(), url: update::release_url("0.0.1") })));
+        assert!(app.update.release.is_none(), "version plus ancienne : rien à proposer");
+        let newer = Release { version: "999.0.0".into(), url: update::release_url("999.0.0") };
+        app.handle(AppEvent::UpdateChecked(Some(newer.clone())));
+        assert_eq!(app.update.release.as_ref(), Some(&newer));
+        assert!(app.update.popup);
+        let labels: Vec<String> = app.palette_entries(PaletteKind::Commands).into_iter().map(|e| e.label).collect();
+        assert!(labels.iter().any(|l| l.contains("999.0.0")), "{labels:?}");
+        app.update_button(UpdateButton::Close);
+        assert!(!app.update.popup);
+        assert!(app.update.release.is_some(), "× ferme la bulle, la palette garde les commandes");
+        app.update_button(UpdateButton::Skip);
+        assert!(app.update.release.is_none());
+        assert!(!app.palette_entries(PaletteKind::Commands).iter().any(|e| e.label.contains("999.0.0")));
+    }
+
     pub(crate) fn test_app_with_projects() -> App {
         use std::sync::mpsc;
 
@@ -7903,6 +8917,7 @@ pub(crate) mod tests {
             ai_busy: false,
             ai_available: false,
             hit: HitMap::default(),
+            branch_menu_target: None,
             focused_window: true,
             theme: None,
             graph_height: None,
@@ -7924,6 +8939,8 @@ pub(crate) mod tests {
             enhanced_keys: false,
             cell_px: (8, 16),
             bell_triggered: false,
+            window_request: None,
+            window_maximized: false,
             last_others_poll: now,
             last_git_watch: now,
             git_watch_state: None,
@@ -7938,6 +8955,8 @@ pub(crate) mod tests {
             last_viewer_check: now,
             last_cmd_watch: now,
             last_tab_click: None,
+            update: UpdateState::default(),
+            nested_queue: VecDeque::new(),
         }
     }
 
@@ -8788,6 +9807,8 @@ pub(crate) mod tests {
             project: proj_path.clone(),
             repo: None,
             status: Some(Ok(st1.clone())),
+            worktrees: None,
+            branches: None,
             cost: Duration::from_millis(5),
         });
         assert!(app.projects[0].project_files.is_some(), "cache préservé si état git identique");
@@ -8798,6 +9819,8 @@ pub(crate) mod tests {
             project: proj_path.clone(),
             repo: None,
             status: Some(Ok(st2)),
+            worktrees: None,
+            branches: None,
             cost: Duration::from_millis(5),
         });
         assert!(app.projects[0].project_files.is_none(), "cache invalidé quand l'état git change");
@@ -9031,6 +10054,21 @@ pub(crate) mod tests {
         assert!(matches!(app.modal, Modal::Help { scroll: 4 }));
         app.handle(AppEvent::InputClosed);
         assert!(app.quit);
+    }
+
+    #[test]
+    fn wheel_moves_the_git_card_selection_one_line_per_notch() {
+        let mut app = test_app_with_projects();
+        let change = |i: usize| Change { path: format!("f{i}"), code: 'M', group: Group::Unstaged, orig_path: None };
+        app.projects[0].status = Some(Status { unstaged: (0..6).map(change).collect(), ..Default::default() });
+        app.hit.changes_area = Rect::new(0, 10, 30, 10);
+        let wheel = |app: &mut App, kind| app.handle_mouse(MouseEvent { kind, column: 5, row: 12, modifiers: KeyModifiers::NONE });
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_eq!(app.sel_change, 1);
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_eq!(app.sel_change, 2);
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert_eq!(app.sel_change, 1);
     }
 
     #[test]

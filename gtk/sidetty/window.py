@@ -7,33 +7,35 @@ import time
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from . import agents as agent_mod
-from . import editor as editor_mod
+from .files import editor as editor_mod
 from . import files as files_mod
-from . import links as links_mod
-from . import project_menu
-from . import worktree as worktree_mod
-from .agents_panel import AgentsPanel
-from .command_watch import format_duration
-from .config import safe_float, safe_int
-from .git_panel import GitPanel
-from .gitrepo import GitError, Repo
-from .i18n import tr
-from .helix_dialog import HelixDownload
-from .md_view import PreviewPanel
-from .project_view import ProjectView
-from . import themes as theme_store
-from .logo import LogoArea
-from .palette import CommandPalette
-from .projects_panel import ProjectsPanel
-from .quick_open import QuickOpenDialog
-from .search_dialog import ProjectSearchDialog
-from .sidebar_logic import normalize_collapsed_cards, serialize_collapsed_cards
-from .sidebar_rail import SidebarRail
-from .terminal import Terminal, TerminalTab
+from .text import links as links_mod
+from .launch import nested
+from .ui.dialogs import branch_menu, project_menu
+from .launch import update as update_mod
+from .git import worktree as worktree_mod
+from .ui.sidebar.agents_panel import AgentsPanel
+from .terminal.command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, busy_burst_ended, format_duration
+from .config import CONFIG_DIR, safe_float, safe_int
+from .config.edit import set_config_values
+from .ui.sidebar.git_panel import GitPanel
+from .git import GitError, Repo, display_ref
+from .i18n import tr, tr_n
+from .ui.dialogs.helix_dialog import HelixDownload
+from .ui.tabs.md_view import PreviewPanel
+from .ui.tabs.project_view import ProjectView
+from .config import themes as theme_store
+from .ui.logo import LogoArea
+from .ui.dialogs.palette import CommandPalette
+from .ui.sidebar.projects_panel import ProjectsPanel
+from .ui.dialogs.quick_open import QuickOpenDialog
+from .ui.dialogs.search_dialog import ProjectSearchDialog
+from .ui.sidebar.sidebar_logic import normalize_collapsed_cards, serialize_collapsed_cards
+from .ui.sidebar.sidebar_rail import SidebarRail
+from .ui.tabs.terminal import Terminal, TerminalTab
 from .util import format_date, run_async, safe_text, shorten_home
 
 ZOOM_STEPS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0]
-ACTIVITY_QUIET_SECONDS = 4
 OTHER_PROJECTS_POLL_SECONDS = 30
 EDITOR_ESC_DELAY_MS = 60
 _HINT_MODIFIER_KEYVALS = {
@@ -58,9 +60,13 @@ class Project:
         self.name = os.path.basename(path.rstrip(os.sep)) or path
         self.repo = Repo(path)
         self.worktree_of = None
+        # Branches locales (`LocalBranch`) d'un dépôt ouvert à sa racine, ou None.
+        self.branches = None
         self.status = None
         self.activity = None  # None | running | done | bell
         self.last_output = 0.0
+        # Début de la série de sorties en cours de ses terminaux (pour notifier la fin d'un travail).
+        self.busy_since = None
         self.draft = ""
         self.graph_key = None
         self.next_auto_refresh = 0.0
@@ -203,17 +209,28 @@ class GitController:
         repo = project.repo
         was_repo = repo.is_repo
 
+        found = {}
+
         def work():
             if not repo.is_repo:
                 repo.discover()
             if not repo.is_repo:
                 return None
             try:
-                return repo.status()
+                status = repo.status()
             except Exception:
                 # Dossier supprimé, dépôt cassé… : on réévalue la découverte dans le thread.
                 repo.discover()
                 raise
+            # Dépôt principal ouvert à sa racine : ses worktrees, même créés hors de sidetty, et
+            # ses branches locales.
+            if repo.worktree_of is None and os.path.realpath(project.path) == os.path.realpath(repo.root):
+                found["worktrees"] = worktree_mod.linked_worktrees(repo.root, repo.git_dir)
+                try:
+                    found["branches"] = repo.local_branches()
+                except GitError:
+                    found["branches"] = None
+            return status
 
         started = time.monotonic()
 
@@ -229,9 +246,13 @@ class GitController:
             if project._git_status_sig != new_sig:
                 project.project_files = None
                 project._git_status_sig = new_sig
-            if project.worktree_of != prev_wt:
+            branches = found.get("branches") if status is not None else None
+            if project.worktree_of != prev_wt or branches != project.branches:
+                project.branches = branches
                 self.window.projects_panel.refresh_all()
             self.window.on_status(project)
+            if found.get("worktrees") is not None:
+                self.window.sync_discovered_worktrees(project, found["worktrees"])
             if repo.is_repo and not was_repo and project is self.window.active:
                 self.watch(project)
             if project.path in self.again:
@@ -308,6 +329,9 @@ class SidettyWindow(Adw.ApplicationWindow):
         # doit prendre sa place.
         self._pending_editor_target = None
         self._hints = None
+        # Nouvelle version publiée : (version, url), ou None.
+        self._update_release = None
+        self._update_checking = False
 
         width, height = 1300, 820
         raw_size = self.state.get("window_size", [1300, 820])
@@ -334,6 +358,9 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.connect("notify::is-active", self._on_active_changed)
         Adw.StyleManager.get_default().connect("notify::dark", self._on_theme_changed)
         GLib.timeout_add_seconds(1, self._tick_activity)
+        if self.settings.get("check_updates", True):
+            GLib.idle_add(lambda: (self._check_updates(), False)[1])
+            GLib.timeout_add_seconds(update_mod.CHECK_INTERVAL, lambda: (self._check_updates(), True)[1])
 
         raw_projects = self.state.get("projects", [])
         if isinstance(raw_projects, list):
@@ -462,7 +489,11 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._apply_collapsed_cards()
 
         self.toast_overlay = Adw.ToastOverlay()
-        self.toast_overlay.set_child(self.paned)
+        overlay = Gtk.Overlay()
+        overlay.set_child(self.paned)
+        self.update_popup = self._build_update_popup()
+        overlay.add_overlay(self.update_popup)
+        self.toast_overlay.set_child(overlay)
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
         toolbar.set_content(self.toast_overlay)
@@ -569,10 +600,193 @@ class SidettyWindow(Adw.ApplicationWindow):
         if newly_added and prefill:
             self._pending_prefill[path] = prefill
         if activate:
+            # Ouvert explicitement : il peut de nouveau être affiché automatiquement.
+            hidden = self._hidden_worktrees()
+            if path in hidden:
+                self.state.set("hidden_worktrees", [p for p in hidden if p != path])
             self.activate_project(project)
         if save:
             self.save_state()
         return project
+
+    def expanded_worktrees(self):
+        """Dépôts dont la ligne « worktrees (n) » est dépliée dans la liste des projets."""
+        raw = self.state.get("expanded_worktrees")
+        return [p for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
+
+    def toggle_worktree_group(self, main):
+        expanded = self.expanded_worktrees()
+        if main in expanded:
+            expanded.remove(main)
+        else:
+            expanded.append(main)
+        self.state.set("expanded_worktrees", expanded)
+        self.projects_panel.refresh_all()
+        if self.active is not None:
+            row = self.projects_panel.rows.get(self.active.path)
+            if row is not None and row.get_visible():
+                self.projects_panel.list.select_row(row)
+        self.save_state()
+
+    def expanded_branches(self):
+        """Dépôts dont la ligne « branches (n) » est dépliée dans la liste des projets."""
+        raw = self.state.get("expanded_branches")
+        return [p for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
+
+    def toggle_branch_group(self, main):
+        expanded = self.expanded_branches()
+        if main in expanded:
+            expanded.remove(main)
+        else:
+            expanded.append(main)
+        self.state.set("expanded_branches", expanded)
+        self.projects_panel.refresh_all()
+        group = self.projects_panel.branch_groups.get(main)
+        if group is not None:
+            self.projects_panel.list.select_row(group)
+        self.save_state()
+
+    def project_branches(self):
+        """Branches à afficher sous chaque dépôt : `{chemin du dépôt: [LocalBranch, …]}`."""
+        return {p.path: p.branches for p in self.projects if p.branches is not None and p.worktree_of is None}
+
+    def _branch_target(self, main, name):
+        """Le projet du dépôt `main` et sa branche locale `name`, s'ils existent encore."""
+        project = next((p for p in self.projects if p.path == main), None)
+        if project is None or not project.branches:
+            return None, None
+        return project, next((b for b in project.branches if b.name == name), None)
+
+    def run_branch_action(self, main, name, action=None):
+        """Action d'une ligne de branche ; sans `action`, celle d'un clic (la première du menu) :
+        ouvrir le dépôt, ouvrir le worktree de la branche, ou en créer un. Jamais une bascule."""
+        project, branch = self._branch_target(main, name)
+        if branch is None:
+            return
+        ids = branch_menu.entry_ids(branch.current, branch.worktree_path is not None)
+        action = action or ids[0]
+        if action not in ids:
+            return
+        if action == "open-project":
+            self.activate_project(project)
+        elif action == "open-worktree":
+            self.open_or_activate_worktree(branch.worktree_path)
+        elif action == "new-worktree":
+            self.activate_project(project)
+            self.show_new_worktree(initial_branch=branch.name)
+        elif action == "switch":
+            self.switch_project_branch(project, branch.name)
+
+    def show_branch_menu(self, main, name, widget, x, y):
+        """Menu d'une ligne de branche (clic droit, Maj+F10 ou touche Menu)."""
+        _project, branch = self._branch_target(main, name)
+        if branch is None:
+            return
+        menu = Gio.Menu()
+        group = Gio.SimpleActionGroup()
+        for entry in branch_menu.entry_ids(branch.current, branch.worktree_path is not None):
+            action = Gio.SimpleAction.new(entry, None)
+            action.connect("activate", lambda _a, _p, e=entry: self.run_branch_action(main, name, e))
+            group.add_action(action)
+            label = branch_menu.LABELS[entry]  # marqué par N_
+            menu.append(tr(label), f"branch.{entry}")
+        widget.insert_action_group("branch", group)
+        if self._project_popover is not None:
+            self._project_popover.unparent()
+        popover = Gtk.PopoverMenu.new_from_model(menu)
+        popover.set_has_arrow(False)
+        popover.set_parent(widget)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        popover.set_pointing_to(rect)
+
+        def on_closed(pop):
+            def drop():
+                if self._project_popover is pop:
+                    pop.unparent()
+                    self._project_popover = None
+                return False
+
+            GLib.idle_add(drop)
+
+        popover.connect("closed", on_closed)
+        self._project_popover = popover
+        popover.popup()
+
+    def switch_project_branch(self, project, name, remote=False):
+        """Bascule le dossier de `project` sur la branche `name` (distante si `remote`). Si un
+        programme tourne dans un de ses terminaux ou qu'un agent y travaille, demande d'abord : ses
+        fichiers changeraient sous lui et ses prochains commits iraient sur l'autre branche ; un
+        worktree ouvre la branche dans un autre dossier sans rien déranger."""
+        view = self.views.get(project.path)
+        running = sorted(set(view.running_processes())) if view else []
+        agents = getattr(project, "active_agents", 0)
+        repo = project.repo
+
+        def switch():
+            func = (lambda: repo.switch_remote(name)) if remote else (lambda: repo.switch(name))
+            self.git_panel.run_git(tr("Basculer sur {name}", name=name), func, project=project)
+
+        if not running and not agents:
+            switch()
+            return
+        what = [safe_text(n) for n in running]
+        if agents:
+            what.append(tr_n("{n} agent en cours", "{n} agents en cours", agents))
+        dialog = Adw.AlertDialog(
+            heading=tr("Basculer {folder} sur {branch} ?", folder=safe_text(project.name), branch=display_ref(name)),
+            body=tr(
+                "Ce dossier est en cours d'utilisation : {what}. Changer de branche remplace ses fichiers "
+                "pendant que ces programmes travaillent, et leurs prochains commits iraient sur cette "
+                "branche. Un worktree ouvre la branche dans un autre dossier sans rien déranger.",
+                what=", ".join(what),
+            ),
+        )
+        dialog.add_response("cancel", tr("Annuler"))
+        dialog.add_response("worktree", tr("Ouvrir dans un worktree"))
+        dialog.add_response("switch", tr("Basculer quand même"))
+        dialog.set_response_appearance("worktree", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_response_appearance("switch", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("worktree")
+        dialog.set_close_response("cancel")
+
+        def on_response(_dialog, response):
+            if response == "switch":
+                switch()
+            elif response == "worktree" and project in self.projects:
+                self.activate_project(project)
+                self.show_new_worktree(initial_branch=name)
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _hidden_worktrees(self):
+        """Worktrees retirés de la liste par l'utilisateur : plus ajoutés automatiquement."""
+        raw = self.state.get("hidden_worktrees")
+        return [p for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
+
+    def sync_discovered_worktrees(self, main_project, found):
+        """Affiche sous `main_project` les worktrees créés hors de sidetty, et retire ceux qui ont
+        disparu, s'ils n'ont aucun terminal ouvert et ne sont pas le projet actif."""
+        if main_project not in self.projects:
+            return
+        hidden = [p for p in self._hidden_worktrees() if os.path.exists(p)]
+        if hidden != self._hidden_worktrees():
+            self.state.set("hidden_worktrees", hidden)
+        pairs = [(p.path, p.worktree_of) for p in self.projects]
+        add, gone = worktree_mod.sync_worktrees(main_project.path, found, pairs, hidden)
+        for path in add:
+            self.add_worktree_project(path, main_repo=main_project.path, activate=False, save=False)
+        for path in gone:
+            project = next((p for p in self.projects if p.path == path), None)
+            if project is None or project is self.active:
+                continue
+            view = self.views.get(path)
+            if view is not None and view.terminals():
+                continue
+            self._do_remove_project(project)
+        if add:
+            self.save_state()
 
     def open_or_activate_worktree(self, wt_path):
         path = os.path.realpath(wt_path)
@@ -715,15 +929,23 @@ class SidettyWindow(Adw.ApplicationWindow):
         view = self.views.get(project.path)
         running = view.running_processes() if view else []
 
+        def remove():
+            # Un worktree retiré à la main n'est plus réaffiché automatiquement.
+            if project.worktree_of is not None and os.path.exists(project.path):
+                hidden = self._hidden_worktrees()
+                if project.path not in hidden:
+                    self.state.set("hidden_worktrees", hidden + [project.path])
+            self._do_remove_project(project)
+
         if running:
             self.confirm(
                 tr("Retirer « {name} » ?", name=project.name),
                 tr("Ses terminaux seront fermés. Toujours en cours : {list}.", list=", ".join(sorted(set(running)))),
                 tr("Retirer"),
-                lambda: self._do_remove_project(project),
+                remove,
             )
         else:
-            self._do_remove_project(project)
+            remove()
 
     def choose_project(self):
         dialog = Gtk.FileDialog(title=tr("Choisir le dossier d'un projet"), modal=True)
@@ -767,6 +989,8 @@ class SidettyWindow(Adw.ApplicationWindow):
                 self._notify(project)
         else:
             project.last_output = time.monotonic()
+            if project.busy_since is None:
+                project.busy_since = project.last_output
             if project is not self.active and project.activity != "bell":
                 if project.activity != "running":
                     project.activity = "running"
@@ -783,6 +1007,12 @@ class SidettyWindow(Adw.ApplicationWindow):
                 project.activity = "done"
                 self.projects_panel.update(project)
                 changed = True
+            busy = busy_burst_ended(project.busy_since, project.last_output, now)
+            if busy is not None:
+                project.busy_since = None
+                unseen = not self.is_active() or project is not self.active
+                if unseen and busy >= LONG_COMMAND_SECS:
+                    self._notify_work_done(project, busy)
         if changed:
             self.sidebar_rail.refresh()
         return True
@@ -795,7 +1025,17 @@ class SidettyWindow(Adw.ApplicationWindow):
         notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
         self.app.send_notification(f"bell-{project.path}", notification)
 
+    def _notify_work_done(self, project, busy_secs):
+        """Notification du bureau quand les terminaux d'un projet ont écrit longtemps puis se sont
+        tus (un agent qui a fini, ou qui attend une réponse), si l'utilisateur ne regarde pas."""
+        notification = Gio.Notification.new(f"Sidetty — {safe_text(project.name)}")
+        notification.set_body(tr("Activité terminée ({duration})", duration=format_duration(busy_secs)))
+        notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
+        self.app.send_notification(f"done-{project.path}", notification)
+
     def on_long_command_done(self, project, name, secs):
+        # La fin de la commande est déjà signalée : pas de seconde notification pour ses sorties.
+        project.busy_since = None
         duration = format_duration(secs)
         safe_name = safe_text(name)
         safe_proj = safe_text(project.name)
@@ -1214,7 +1454,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         safe_name = safe_text(project.name)
         subtitle = safe_text(shorten_home(project.path))
         if st is not None and st.branch:
-            subtitle += f"  ·  {safe_text(st.branch)}"
+            subtitle += f"  ·  {display_ref(st.branch)}"
         self.title_widget.set_title(safe_name)
         self.title_widget.set_subtitle(subtitle)
         self.set_title(f"{safe_name} — Sidetty")
@@ -1623,7 +1863,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.sidebar_rail.refresh()
 
     def show_setup_assistant(self):
-        from .setup_window import SetupWindow
+        from .ui.dialogs.setup_window import SetupWindow
 
         def on_done(*, skipped, outcome, lang_changed, errors):
             if skipped:
@@ -1854,9 +2094,18 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Affichage : réduire le graphe"), "", act("win.graph-smaller")),
             (tr("Affichage : thème…"), "", act("win.theme-menu")),
             (tr("Réglages : assistant de configuration…"), "", act("win.setup-assistant")),
-            (tr("Aide : raccourcis clavier"), tr("Alt+Maj+H"), act("win.shortcuts")),
-            (tr("Quitter sidetty"), tr("Alt+Maj+Q"), lambda: self.close()),
         ]
+        if nested.remembered(self.settings.get("nested_launch")) is not None:
+            entries.append((tr("Réglages : sidetty dans sidetty, redemander à chaque fois"), "", self._nested_ask_again))
+        entries.append((tr("Aide : raccourcis clavier"), tr("Alt+Maj+H"), act("win.shortcuts")))
+        if self._update_release is not None:
+            version = self._update_release[0]
+            entries += [
+                (tr("Mise à jour : installer sidetty {version}", version=version), "", self._install_update),
+                (tr("Mise à jour : nouveautés de sidetty {version}", version=version), "", self._open_update_notes),
+                (tr("Mise à jour : ignorer la version {version}", version=version), "", self._skip_update),
+            ]
+        entries.append((tr("Quitter sidetty"), tr("Alt+Maj+Q"), lambda: self.close()))
         return entries
 
     def show_palette(self):
@@ -1996,7 +2245,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 row = Gtk.ListBoxRow()
                 row.branch_name = br.name
                 row_box = Gtk.Box(spacing=8, margin_start=6, margin_end=6, margin_top=3, margin_bottom=3)
-                lbl = Gtk.Label(label=safe_text(br.name), xalign=0, hexpand=True)
+                lbl = Gtk.Label(label=display_ref(br.name), xalign=0, hexpand=True)
                 row_box.append(lbl)
                 if br.worktree_path:
                     wt_name = os.path.basename(br.worktree_path.rstrip(os.sep)) or br.worktree_path
@@ -2305,6 +2554,173 @@ class SidettyWindow(Adw.ApplicationWindow):
                 terminal.set_font_scale(self.zoom)
         self.state.set("zoom", self.zoom)
         self.save_state()
+
+    # -- sidetty lancé dans sidetty ----------------------------------------- #
+
+    def handle_nested_request(self, dirs, conn):
+        """sidetty-tui, lancé dans un de nos terminaux, allait ouvrir sa propre fenêtre : choix
+        mémorisé (`nested_launch`), sinon une fenêtre de choix entre ce terminal et une nouvelle
+        fenêtre. Le lanceur applique lui-même la réponse."""
+        choice = nested.remembered(self.settings.get("nested_launch"))
+        if choice is not None:
+            nested.reply(conn, choice)
+            return
+        names = ", ".join(shorten_home(d) for d in dirs)
+        dialog = Adw.AlertDialog(
+            heading=tr("sidetty lancé dans sidetty"),
+            body=tr("sidetty a été lancé dans un terminal de sidetty. Où l'ouvrir ?") + "\n" + names,
+        )
+        extra = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        remember = Gtk.CheckButton(label=tr("Mémoriser ce choix"))
+        hint = Gtk.Label(label=tr("Modifiable ensuite dans config.toml : nested_launch"), xalign=0, wrap=True)
+        hint.add_css_class("dim-label")
+        hint.add_css_class("caption")
+        extra.append(remember)
+        extra.append(hint)
+        dialog.set_extra_child(extra)
+        dialog.add_response("cancel", tr("Annuler"))
+        dialog.add_response("window", tr("Dans une nouvelle fenêtre"))
+        dialog.add_response("here", tr("Dans ce terminal"))
+        dialog.set_response_appearance("here", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("here")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", lambda _d, response: self._confirm_nested(conn, response, remember.get_active()))
+        dialog.present(self)
+
+    def _nested_ask_again(self):
+        """Oublie le choix mémorisé : la question sera reposée au prochain lancement."""
+        self.settings["nested_launch"] = "ask"
+        try:
+            set_config_values(CONFIG_DIR / "config.toml", [("nested_launch", '"ask"')])
+        except (OSError, ValueError) as exc:
+            self.toast(str(exc))
+            return
+        self.toast(tr("sidetty dans sidetty : la question sera posée à chaque fois"))
+
+    def _confirm_nested(self, conn, choice, remember):
+        if remember and choice in ("here", "window"):
+            self.settings["nested_launch"] = choice
+            try:
+                set_config_values(CONFIG_DIR / "config.toml", [("nested_launch", f'"{choice}"')])
+            except (OSError, ValueError) as exc:
+                self.toast(str(exc))
+        nested.reply(conn, choice)
+
+    # -- mises à jour ------------------------------------------------------- #
+
+    def _build_update_popup(self):
+        """Bulle « nouvelle version » en bas à droite : texte, boutons, et × pour la fermer
+        jusqu'au prochain lancement (la palette garde les commandes)."""
+        popup = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.END, valign=Gtk.Align.END)
+        popup.add_css_class("card")
+        popup.add_css_class("update-popup")
+        for side in ("start", "end", "top", "bottom"):
+            getattr(popup, f"set_margin_{side}")(12)
+        popup.set_visible(False)
+        header = Gtk.Box(spacing=8)
+        title = Gtk.Label(label=tr("Mise à jour"), xalign=0, hexpand=True)
+        title.add_css_class("heading")
+        close = Gtk.Button(icon_name="window-close-symbolic", tooltip_text=tr("Fermer"))
+        close.add_css_class("flat")
+        close.add_css_class("circular")
+        close.connect("clicked", lambda *_: popup.set_visible(False))
+        header.append(title)
+        header.append(close)
+        self._update_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
+        buttons = Gtk.Box(spacing=6)
+        self._update_install_button = Gtk.Button(label=tr("Installer"))
+        self._update_install_button.add_css_class("suggested-action")
+        self._update_install_button.connect("clicked", lambda *_: self._install_update())
+        notes = Gtk.Button(label=tr("Nouveautés"))
+        notes.connect("clicked", lambda *_: self._open_update_notes())
+        skip = Gtk.Button(label=tr("Ignorer cette version"))
+        skip.add_css_class("flat")
+        skip.connect("clicked", lambda *_: self._skip_update())
+        for button in (self._update_install_button, notes, skip):
+            buttons.append(button)
+        for widget in (header, self._update_label, buttons):
+            widget.set_margin_start(12)
+            widget.set_margin_end(12)
+            popup.append(widget)
+        header.set_margin_top(8)
+        buttons.set_margin_bottom(12)
+        return popup
+
+    def _check_updates(self):
+        """Montre la version connue (cache), puis, au plus une fois par jour, interroge GitHub
+        hors du fil de l'interface."""
+        from . import __version__
+
+        if self._update_checking:
+            return
+        path = update_mod.cache_path(CONFIG_DIR)
+        cache = update_mod.load_cache(path)
+        found = update_mod.pending(cache, __version__)
+        if found is not None:
+            self._show_update(found)
+        if not update_mod.due(cache, int(time.time())):
+            return
+        self._update_checking = True
+
+        def done(release, error):
+            self._update_checking = False
+            cache = update_mod.load_cache(path)
+            update_mod.record(cache, release if error is None else None, int(time.time()))
+            update_mod.save_cache(path, cache)
+            found = update_mod.pending(cache, __version__)
+            if found is not None:
+                self._show_update(found)
+
+        run_async(lambda: update_mod.fetch(__version__), done)
+
+    def _show_update(self, release):
+        from . import __version__
+
+        if self._update_release == tuple(release):
+            return
+        self._update_release = tuple(release)
+        self._update_label.set_label(
+            tr("sidetty {version} est disponible (version actuelle : {current}).", version=release[0], current=__version__)
+        )
+        self._update_install_button.set_visible(self._update_command() is not None)
+        self.update_popup.set_visible(True)
+
+    def _update_command(self):
+        return update_mod.install_command(os.path.dirname(os.path.abspath(__file__)))
+
+    def _open_update_notes(self):
+        if self._update_release is not None:
+            Gtk.UriLauncher.new(self._update_release[1]).launch(self, None, None, None)
+
+    def _skip_update(self):
+        if self._update_release is None:
+            return
+        version = self._update_release[0]
+        path = update_mod.cache_path(CONFIG_DIR)
+        cache = update_mod.load_cache(path)
+        cache["skipped"] = version
+        update_mod.save_cache(path, cache)
+        self._update_release = None
+        self.update_popup.set_visible(False)
+        self.toast(tr("Version {version} ignorée", version=version))
+
+    def _install_update(self):
+        if self._update_release is None:
+            return
+        version = self._update_release[0]
+        cmd = self._update_command()
+        if cmd is None:
+            self._open_update_notes()
+            return
+        view = self.current_view()
+        if self.active is None or view is None:
+            self.toast(tr("Pour mettre à jour sidetty, lance dans un terminal : {cmd}", cmd=cmd))
+            return
+        view.new_tab(
+            view.project_dir(), save=False, initial_input=cmd, custom_name=tr("Mettre à jour sidetty {version}", version=version)
+        )
+        self.update_popup.set_visible(False)
+        self.toast(tr("Appuie sur Entrée dans ce terminal pour installer la mise à jour, puis redémarre sidetty."))
 
     # -- dialogues et notifications ---------------------------------------- #
 

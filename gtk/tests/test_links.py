@@ -7,7 +7,7 @@ import tempfile
 import tomllib
 import unittest
 
-from sidetty import links
+from sidetty.text import links
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CASES_PATH = REPO_ROOT / "tests" / "fixtures" / "links" / "cases.toml"

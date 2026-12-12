@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install.s
 
 # Ou via npm / npx (optionalDependencies, sans script postinstall)
 npx sidetty
-# npm install -g sidetty
+# npm install -g sidetty   # ajoute la commande sidetty-tui
 
 # Ou via Cargo (binaire précompilé via cargo-binstall) / Nix
 cargo binstall sidetty-tui
@@ -126,7 +126,7 @@ En mode fenêtre borderless :
   récents gèrent.
 - **Raccourcis** : sidetty-tui utilise **Alt+Maj+lettre** et **Ctrl+Espace**. Si
   ton terminal en réserve un, change-le dans ses réglages, ou passe par la palette
-  de commandes et les boutons cliquables (◫ droite, ⊟ bas, ☰ commandes).
+  de commandes et les boutons cliquables (⌕ rechercher, ☰ commandes).
 - **Souris** : sidetty-tui capte la souris (clics, molette, redimensionnement par
   glisser, sélection). Garde **Maj** enfoncée pour utiliser la sélection de ton
   terminal à la place.
@@ -139,27 +139,24 @@ En mode fenêtre borderless :
 ```
 tui/
   Cargo.toml
+  assets/        icône, thèmes et traductions intégrés au binaire (liens vers les fichiers partagés)
   src/
     main.rs      point d'entrée, sélection fenêtre borderless / terminal et boucle TTY
-    launch.rs    analyse CLI, détection desktop/SSH, détachement (`setsid`) et fermeture du shell appelant
-    window/      fenêtre native borderless (`winit`, `softbuffer`, `cosmic-text`, dessin procédural, entrées)
     app.rs       état, clavier, souris, palette, opérations git en arrière-plan
-    ui.rs        dessin : barre latérale, onglets, terminaux, fenêtres, diffs
-    pane.rs      terminal intégré (PTY + émulateur Alacritty), sélection
-    keys.rs      touches et souris → séquences envoyées aux programmes
-    layout.rs    arbre de division (n panneaux redimensionnables par niveau)
-    links.rs     repérage des URL, chemins et commits, étiquettes clavier
-    git.rs       appels à git et analyse de leurs sorties
-    agents.rs    découverte des agents, lecture des journaux et rendu des discussions
-    agent_cli.rs lanceur `sidetty-tui agent` pour les outils en arrière-plan
-    files.rs     listage de dossiers, ignorés git, documents Markdown, lecture d'aperçu
-    markdown.rs  analyse Markdown (pulldown-cmark) et rendu ratatui
-    graph.rs     graphe des commits en caractères de dessin
-    config.rs    lit et met à jour ~/.config/sidetty/config.toml
-    setup.rs     état et logique de l'assistant de premier lancement
-    state.rs     état persistant de l'interface (~/.config/sidetty/tui-state.json)
-    themes.rs    lit assets/themes.toml (lien vers ../themes/themes.toml, intégré au binaire)
-    i18n.rs      lit assets/i18n/ (liens vers ../i18n/, intégrés au binaire)
+    launch/      analyse CLI, détection desktop/SSH, détachement (`setsid`) et fermeture du shell
+                 appelant, sidetty-tui lancé depuis un terminal de sidetty, nouvelles versions
+    window/      fenêtre native borderless (`winit`, `softbuffer`, `cosmic-text`, dessin procédural,
+                 entrées, icône dans la barre des tâches)
+    terminal/    terminal intégré (PTY + émulateur Alacritty), sélection, touches, arbre de division
+    ui/          dessin : barre latérale, onglets, terminaux, fenêtres, diffs, menu de projet, logo
+    git/         appels à git et analyse de leurs sorties, worktrees, graphe des commits, modèle de diff
+    agents/      découverte des agents, lecture des journaux, rendu des discussions, lanceur `sidetty-tui agent`
+    files/       listage des fichiers, documents Markdown, lecture d'aperçu, ouverture rapide, recherche, éditeur
+    text/        analyse Markdown (pulldown-cmark) et rendu, liens, coloration syntaxique
+    config/      config.toml, état persistant de l'interface (tui-state.json), thèmes, assistant de premier lancement
+    i18n.rs      lit assets/i18n/ (intégré au binaire)
     util.rs      chemins, dates relatives, nettoyage de l'environnement, presse-papiers
-    logo.rs      le logo dessiné dans les espaces vides
 ```
+
+Voir [CONTRIBUTING.md](../CONTRIBUTING.md#organisation-du-code) pour les dossiers
+communs avec l'application de bureau.

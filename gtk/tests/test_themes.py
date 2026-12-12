@@ -2,7 +2,7 @@
 
 import unittest
 
-from sidetty import themes
+from sidetty.config import themes
 
 
 class ThemesTest(unittest.TestCase):
