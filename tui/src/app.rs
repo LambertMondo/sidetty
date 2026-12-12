@@ -72,6 +72,8 @@ const PROJECT_SEARCH_MIN_CHARS: usize = 2;
 
 pub enum AppEvent {
     Input(Event),
+    /// Notification du bureau cliquée : affiche ce projet.
+    NotificationClicked(PathBuf),
     /// Le flux d'entrée du terminal s'est fermé (EOF ou déconnexion).
     InputClosed,
     Term(PaneId, TermEvent),
@@ -293,6 +295,8 @@ pub struct Project {
     pub active_tab: usize,
     pub activity: Activity,
     pub last_output: Instant,
+    /// Début de la série de sorties en cours de ses terminaux (pour notifier la fin d'un travail).
+    busy_since: Option<Instant>,
     pub draft: String,
     pub graph: Vec<GraphRow>,
     pub graph_lanes: usize,
@@ -356,6 +360,7 @@ impl Project {
             active_tab: 0,
             activity: Activity::None,
             last_output: now,
+            busy_since: None,
             draft: String::new(),
             graph: Vec::new(),
             graph_lanes: 1,
@@ -823,6 +828,8 @@ pub enum WindowRequest {
     Minimize,
     ToggleMaximize,
     ToggleFullscreen,
+    /// Ramène la fenêtre au premier plan (clic sur une notification).
+    Focus,
 }
 
 pub struct Entry {
@@ -2556,10 +2563,34 @@ impl App {
         }
     }
 
+    /// Notification du bureau quand les terminaux d'un projet ont écrit longtemps puis se sont
+    /// tus (un agent qui a fini, ou qui attend une réponse), si l'utilisateur ne regarde pas.
+    fn notify_work_done(&mut self, project_idx: usize, busy: Duration) {
+        let project = &self.projects[project_idx];
+        let title = format!("Sidetty — {}", project.name);
+        let body = i18n::trf(
+            "Activité terminée ({duration})",
+            &[("duration", &crate::pane::format_duration(busy.as_secs()))],
+        );
+        self.send_desktop_notification(project.path.clone(), title, body);
+    }
+
+    fn send_desktop_notification(&mut self, path: PathBuf, title: String, body: String) {
+        let tx = self.tx.clone();
+        let action = i18n::tr("Ouvrir");
+        thread::spawn(move || {
+            if util::desktop_notify(&title, &body, action) {
+                let _ = tx.send(AppEvent::NotificationClicked(path));
+            }
+        });
+    }
+
     fn notify_command_done(&mut self, project_idx: usize, tab_idx: usize, name: &str, secs: u64) {
         if let Some(Tab::Term { done, .. }) = self.projects[project_idx].tabs.get_mut(tab_idx) {
             *done = true;
         }
+        // La fin de la commande est déjà signalée : pas de seconde notification pour ses sorties.
+        self.projects[project_idx].busy_since = None;
         let duration = crate::pane::format_duration(secs);
         let is_active_project = self.active == Some(project_idx);
         let msg = if is_active_project {
@@ -2571,6 +2602,7 @@ impl App {
                 &[("name", name), ("project", &project_name), ("duration", &duration)],
             )
         };
+        let msg_for_notification = msg.to_string();
         self.toast(msg);
         if !is_active_project && self.projects[project_idx].activity != Activity::Bell {
             self.projects[project_idx].activity = Activity::Done;
@@ -2579,6 +2611,8 @@ impl App {
             let mut out = std::io::stdout();
             let _ = out.write_all(b"\x07");
             let _ = out.flush();
+            let title = format!("Sidetty — {}", self.projects[project_idx].name);
+            self.send_desktop_notification(self.projects[project_idx].path.clone(), title, msg_for_notification);
         }
         self.dirty = true;
     }
@@ -4374,6 +4408,13 @@ impl App {
                 return;
             }
             AppEvent::Term(id, ev) => self.handle_term(id, ev),
+            AppEvent::NotificationClicked(path) => {
+                if let Some(index) = self.project_index(&path) {
+                    self.activate(index);
+                    self.focus = Focus::Main;
+                    self.request_window(WindowRequest::Focus);
+                }
+            }
             AppEvent::Git(msg) => self.handle_git(msg),
             AppEvent::Agents(msg) => self.handle_agents(msg),
             AppEvent::Files(msg) => self.handle_files(msg),
@@ -4445,6 +4486,7 @@ impl App {
                         let now = Instant::now();
                         let project = &mut self.projects[index];
                         project.last_output = now;
+                        project.busy_since.get_or_insert(now);
                         if Some(index) != self.active && project.activity != Activity::Bell {
                             project.activity = Activity::Running;
                         }
@@ -4807,6 +4849,13 @@ impl App {
             if p.activity == Activity::Running && now.duration_since(p.last_output) > QUIET_AFTER {
                 p.activity = Activity::Done;
                 self.dirty = true;
+            }
+            if let Some(busy) = busy_burst_ended(p.busy_since, p.last_output, now) {
+                p.busy_since = None;
+                let unseen = !self.focused_window || self.active != Some(i);
+                if unseen && busy >= Duration::from_secs(crate::pane::LONG_COMMAND_SECS) {
+                    self.notify_work_done(i, busy);
+                }
             }
         }
         if let Some((_, error, at)) = &self.toast {
@@ -7795,6 +7844,13 @@ fn is_repo_root(path: &Path, repo: &Repo) -> bool {
     canon(path) == canon(&repo.root)
 }
 
+/// Fin d'une série de sorties : les terminaux se sont tus depuis `QUIET_AFTER`. Renvoie la durée
+/// de la série (du premier au dernier octet écrit).
+fn busy_burst_ended(busy_since: Option<Instant>, last_output: Instant, now: Instant) -> Option<Duration> {
+    let since = busy_since?;
+    (now.duration_since(last_output) > QUIET_AFTER).then(|| last_output.saturating_duration_since(since))
+}
+
 fn git_dir_mtimes(git_dir: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
     let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     (mtime(git_dir.to_path_buf()), mtime(git_dir.join("refs/heads")))
@@ -8148,6 +8204,20 @@ pub(crate) mod tests {
         app.handle_git(status_for("/tmp/alpha-b", Some("/tmp/alpha")));
         assert_eq!(app.project_rows().len(), 5);
         assert_eq!(app.project_rows()[app.sel_project], ProjectRow::Project(2));
+    }
+
+    #[test]
+    fn busy_burst_ends_after_quiet_period() {
+        let start = Instant::now();
+        let last = start + Duration::from_secs(30);
+        assert_eq!(busy_burst_ended(None, last, last + Duration::from_secs(10)), None);
+        // Toujours en train d'écrire (silence plus court que QUIET_AFTER).
+        assert_eq!(busy_burst_ended(Some(start), last, last + Duration::from_secs(1)), None);
+        // Silence : la série a duré du premier au dernier octet écrit.
+        assert_eq!(
+            busy_burst_ended(Some(start), last, last + QUIET_AFTER + Duration::from_secs(1)),
+            Some(Duration::from_secs(30))
+        );
     }
 
     #[test]

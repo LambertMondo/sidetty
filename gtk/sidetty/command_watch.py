@@ -3,6 +3,16 @@
 from .i18n import tr
 
 LONG_COMMAND_SECS = 10
+# Silence après lequel un terminal qui écrivait est considéré au repos (pastille verte).
+ACTIVITY_QUIET_SECONDS = 4
+
+
+def busy_burst_ended(busy_since, last_output, now, quiet=ACTIVITY_QUIET_SECONDS):
+    """Fin d'une série de sorties : les terminaux se sont tus depuis `quiet` secondes. Renvoie la
+    durée de la série (du premier au dernier octet écrit), ou `None` si elle continue."""
+    if busy_since is None or now - last_output <= quiet:
+        return None
+    return max(0.0, last_output - busy_since)
 
 
 def format_duration(secs):

@@ -13,7 +13,7 @@ from . import links as links_mod
 from . import project_menu
 from . import worktree as worktree_mod
 from .agents_panel import AgentsPanel
-from .command_watch import format_duration
+from .command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, busy_burst_ended, format_duration
 from .config import safe_float, safe_int
 from .git_panel import GitPanel
 from .gitrepo import GitError, Repo
@@ -33,7 +33,6 @@ from .terminal import Terminal, TerminalTab
 from .util import format_date, run_async, safe_text, shorten_home
 
 ZOOM_STEPS = [0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.75, 2.0]
-ACTIVITY_QUIET_SECONDS = 4
 OTHER_PROJECTS_POLL_SECONDS = 30
 EDITOR_ESC_DELAY_MS = 60
 _HINT_MODIFIER_KEYVALS = {
@@ -61,6 +60,8 @@ class Project:
         self.status = None
         self.activity = None  # None | running | done | bell
         self.last_output = 0.0
+        # Début de la série de sorties en cours de ses terminaux (pour notifier la fin d'un travail).
+        self.busy_since = None
         self.draft = ""
         self.graph_key = None
         self.next_auto_refresh = 0.0
@@ -834,6 +835,8 @@ class SidettyWindow(Adw.ApplicationWindow):
                 self._notify(project)
         else:
             project.last_output = time.monotonic()
+            if project.busy_since is None:
+                project.busy_since = project.last_output
             if project is not self.active and project.activity != "bell":
                 if project.activity != "running":
                     project.activity = "running"
@@ -850,6 +853,12 @@ class SidettyWindow(Adw.ApplicationWindow):
                 project.activity = "done"
                 self.projects_panel.update(project)
                 changed = True
+            busy = busy_burst_ended(project.busy_since, project.last_output, now)
+            if busy is not None:
+                project.busy_since = None
+                unseen = not self.is_active() or project is not self.active
+                if unseen and busy >= LONG_COMMAND_SECS:
+                    self._notify_work_done(project, busy)
         if changed:
             self.sidebar_rail.refresh()
         return True
@@ -862,7 +871,17 @@ class SidettyWindow(Adw.ApplicationWindow):
         notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
         self.app.send_notification(f"bell-{project.path}", notification)
 
+    def _notify_work_done(self, project, busy_secs):
+        """Notification du bureau quand les terminaux d'un projet ont écrit longtemps puis se sont
+        tus (un agent qui a fini, ou qui attend une réponse), si l'utilisateur ne regarde pas."""
+        notification = Gio.Notification.new(f"Sidetty — {safe_text(project.name)}")
+        notification.set_body(tr("Activité terminée ({duration})", duration=format_duration(busy_secs)))
+        notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
+        self.app.send_notification(f"done-{project.path}", notification)
+
     def on_long_command_done(self, project, name, secs):
+        # La fin de la commande est déjà signalée : pas de seconde notification pour ses sorties.
+        project.busy_since = None
         duration = format_duration(secs)
         safe_name = safe_text(name)
         safe_proj = safe_text(project.name)

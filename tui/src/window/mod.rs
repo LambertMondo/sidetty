@@ -307,6 +307,7 @@ impl WindowApp {
         match self.app.take_window_request() {
             Some(WindowRequest::Minimize) => st.window.set_minimized(true),
             Some(WindowRequest::ToggleMaximize) => st.window.set_maximized(!st.window.is_maximized()),
+            Some(WindowRequest::Focus) => st.window.focus_window(),
             Some(WindowRequest::ToggleFullscreen) => {
                 let next = if st.window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) };
                 st.window.set_fullscreen(next);

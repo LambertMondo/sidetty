@@ -690,6 +690,8 @@
 "{h} h {m} min" = "{h} h {m} min"
 "{name} terminé ({duration})" = "{name} finished ({duration})"
 "{name} terminé dans {project} ({duration})" = "{name} finished in {project} ({duration})"
+"Activité terminée ({duration})" = "Activity finished ({duration})"
+"Ouvrir" = "Open"
 
 # --- Défilement dans l'historique (repère et aide) ---
 "↑ {n} ligne · Maj+Fin pour revenir" = "↑ {n} line · Shift+End to return"
