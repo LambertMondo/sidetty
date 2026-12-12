@@ -1,37 +1,41 @@
-**sidetty v0.5.0** — *The terminal in the middle. Git on the side.*
+**sidetty v0.6.0** — *The terminal in the middle. Git on the side.*
 
-This release introduces a **native borderless window backend** for `sidetty-tui` on local Linux desktops (while keeping ~10 MB pure terminal mode over SSH / `--tty`) and adds **one-line installation & multi-architecture Linux distribution** (`x86_64` and `aarch64`).
-
----
-
-## Highlights
-
-### Native borderless window & detached launch (`sidetty-tui`)
-- **Zero-chrome native window on desktop:** on Wayland or X11 (outside SSH), `sidetty-tui` now opens by default in its own titlebar-free window (~30 MB RAM) rendering the `ratatui` grid directly via `winit`, `softbuffer`, and `cosmic-text` — with pixel-exact procedural Box Drawing, Block Elements, and Braille glyphs, shared `font` support from `config.toml`, and native Wayland clipboard (`smithay-clipboard`).
-- **Seamless shell handoff:** when started from a standalone interactive shell, `sidetty-tui` detaches cleanly (`setsid`) and closes the calling shell once the window is ready (never touching `tmux`, `zellij`, `screen`, IDE terminals, SSH, Sidetty itself, or shells with background jobs).
-- **Flexible launch modes:**
-  - `sidetty-tui` — auto: borderless window on desktop, terminal over SSH/console
-  - `sidetty-tui --window` / `--tty` — force native window or classic terminal mode
-  - `sidetty-tui --keep-terminal` / `--foreground` / `--replace-terminal` — fine-grained detach control
-  - `sidetty-tui shell-init bash|zsh|fish` — optional shell wrapper
-- **Window controls:** drag empty tab bar or status bar to move, double-click empty tab bar to maximize/restore, drag any edge/corner to resize, `F11` fullscreen, `Ctrl++` / `Ctrl+-` / `Ctrl+0` zoom, `Ctrl+Shift+C` / `Ctrl+Shift+V` clipboard.
-- **No extra build-time libraries:** Wayland/X11 are loaded via `dlopen`. Build a strictly terminal-only binary with `cargo build --release --locked --no-default-features`.
-
-### Remote Development & SSH
-- Because `sidetty-tui` runs inside any terminal at **~10 MB of RAM**, it works natively over SSH — turning a headless Linux server or cloud VM into a full agentic workspace without heavy remote IDE daemons or file-syncing tunnels.
-
-### Multi-arch Linux releases & one-line installation
-- **Linux `x86_64` and `aarch64` binaries** built automatically on every release.
-- **1-line `curl | sh` installer** (`install.sh`) with automatic architecture detection and SHA-256 verification.
-- **npm / `npx` distribution** (`sidetty` + `sidetty-linux-x64` / `sidetty-linux-arm64` via `optionalDependencies`, no `postinstall` scripts).
-- **crates.io & `cargo-binstall` packaging** (`tui/assets/` symlinks + `[package.metadata.binstall]`).
-- **Nix Flake** (`flake.nix`) for `nix run github:LambertMondo/sidetty`.
+Each flavour now has its own download. The desktop app gets a 1-line installer that fetches only its own archive (about 220 KB), next to the `sidetty-tui` binaries, so you install only the flavour you use. This release also brings update notices, desktop notifications, worktrees that show up on their own, Markdown tables that wrap, and a source tree grouped by subject.
 
 ---
 
-## Install / Upgrade (Linux `x86_64` & `aarch64`)
+## What's new
 
-### `sidetty-tui` (Rust — native borderless window on desktop, ~10 MB terminal over SSH)
+### Both flavours
+- **Separate downloads per flavour:** the release assets now hold `sidetty-tui-v0.6.0-<arch>-linux.tar.gz` for the terminal flavour and `sidetty-gtk-v0.6.0.tar.gz` for the desktop app. `install-gtk.sh` checks the system dependencies, downloads only the desktop archive, verifies its SHA-256 checksum, and adds the `sidetty` command, the applications menu entry and the icon. A clone is no longer needed to install the desktop app (it remains the way to contribute).
+- **New versions:** once a day at most, sidetty asks GitHub for the latest release, outside the interface thread. When a newer one exists, a small box in the bottom-right corner offers `Install`, `What's new` and `Skip this version` (also in the palette, `Update: …`). `Install` opens a terminal tab with the command that matches how sidetty was installed, typed but not run: `install.sh`, npm or Cargo for `sidetty-tui`; `install-gtk.sh`, or `git pull` for a clone, for the desktop app. `check_updates = false` turns it off.
+- **Notifications:** when the terminals of a project have been writing for 10 seconds or more, then fall silent while you look elsewhere (typically an agent that finished or waits for an answer), sidetty sends a desktop notification; click it to open the project. The end of a long command is announced the same way when the window is not focused.
+- **Worktrees created outside sidetty:** a repository now lists its linked worktrees, also those created by an agent or on the command line, and drops the ones that disappeared. From two worktrees on, they fold under a `worktrees (n)` row (click, `Enter`, `→`/`←`). A worktree removed from the list by hand stays hidden until you open it again.
+- **sidetty inside sidetty:** running `sidetty-tui` from a sidetty terminal on a desktop asks the running sidetty whether to run it in that terminal or in a new window, with a `Remember this choice` box (`nested_launch` in `config.toml`; the palette command `Settings: sidetty inside sidetty, ask every time` forgets it). `--window` and `--tty` skip the question.
+- **Markdown tables wrap:** a table wider than the view shrinks its widest columns first, then the text of each cell wraps inside its column, so nothing is cut with `…` any more. The desktop app recuts tables when the preview or an agent tab is resized.
+- **Markdown tab without hidden folders:** hidden folders and files, whose name starts with a dot (`.github/`, the skills and agents of AI tools in `.agents/` or `.claude/`…), are left out, so they no longer bury the project's own documents. They stay available from the Files tab and the quick open.
+
+### Terminal flavour (`sidetty-tui`)
+- **Window buttons and menu:** the borderless window's tab bar gets minimize `─` and maximize `□` buttons (`Alt+Shift+D` / `Alt+Shift+E` still split). A right-click on empty space opens the desktop's window menu on Wayland, or a small menu (minimize, maximize, full screen) on X11.
+
+## Fixed
+- **Collapsed sidebar:** a repository with many worktrees showed one row per worktree in the collapsed sidebar; it now shows one row per repository.
+- **Mouse wheel (terminal flavour):** in the Changes, Files and Markdown tabs of the Git card, one wheel notch moved the selection three lines and skipped entries; it now moves one line.
+- **Taskbar icon (terminal flavour):** the `sidetty-tui` window had no icon on GNOME, because the X11 name overwrote the Wayland app_id. It now has its own app_id, installs a hidden menu entry and the sidetty icon in `~/.local/share` when it opens, and carries the icon itself for X11 desktops; `install.sh --uninstall` removes them.
+- **Wide symbols (terminal flavour window):** symbols missing from the monospace font (`●`, `❯`, `⏺`…) came from a wider fallback font and were cut at the cell edge; they are now scaled down and centred.
+- **Commit graph:** it took the width of the widest part of the loaded history, which left a large gap before the messages once old parallel branches had scrolled out of view; it now fits the lanes on screen.
+
+## Under the hood
+- **Source tree grouped by subject**, the same in both flavours: `launch/`, `config/`, `git/`, `agents/`, `files/`, `text/`, `terminal/` and `ui/` (plus `window/` for the terminal flavour, and `sidebar/`, `tabs/`, `dialogs/` inside the desktop app's `ui/`). See the *Code layout* section of `CONTRIBUTING.md`.
+- **Release workflow:** builds the desktop archive (reproducible, refused if the tag is not the app's version) next to the `sidetty-tui` binaries; the CI builds it on every push.
+
+---
+
+## Install / Upgrade (Linux)
+
+v0.5.0 has no update notice yet: update by hand this time, with the commands below. From v0.6.0 on, sidetty tells you when a new version is out.
+
+### Terminal flavour — `sidetty-tui` (Rust; `x86_64` & `aarch64`)
 
 ```sh
 # 1-line installer (recommended, SHA-256 verified)
@@ -47,26 +51,27 @@ cargo binstall sidetty-tui
 # nix run github:LambertMondo/sidetty
 ```
 
-Or download `sidetty-tui-v0.5.0-<arch>-linux.tar.gz` (and `.sha256`) from the assets below:
+Or download `sidetty-tui-v0.6.0-<arch>-linux.tar.gz` (and `.sha256`) from the assets below:
 
 ```sh
-sha256sum -c sidetty-tui-v0.5.0-x86_64-linux.tar.gz.sha256
-tar xzf sidetty-tui-v0.5.0-x86_64-linux.tar.gz
+sha256sum -c sidetty-tui-v0.6.0-x86_64-linux.tar.gz.sha256
+tar xzf sidetty-tui-v0.6.0-x86_64-linux.tar.gz
 install -Dm755 sidetty-tui ~/.local/bin/sidetty-tui
 sidetty-tui --version
 ```
 
-### `sidetty` (Desktop app — Python, GTK 4, libadwaita, VTE)
+### Desktop app — `sidetty` (Python, GTK 4, libadwaita, VTE; any architecture)
 
 ```sh
-# Ubuntu 24.04+ / Debian 13+ (see docs/build-gtk.md for Fedora & Arch)
+# Dependencies on Ubuntu 24.04+ / Debian 13+ (Fedora & Arch: docs/build-gtk.md)
 sudo apt install git python3-gi python3-gi-cairo gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-vte-3.91 python3-pygments
-git clone https://github.com/LambertMondo/sidetty.git
-cd sidetty/gtk && ./install.sh
+
+# 1-line installer (downloads only sidetty-gtk-v0.6.0.tar.gz, SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh
 ```
 
-If already installed via `./install.sh`, simply run `git pull` in your clone.
+Already running the desktop app from a clone? `git pull` in the clone still updates it, or run the installer above: it takes over the `sidetty` command. To install the archive from the assets below yourself: `sh install-gtk.sh --archive sidetty-gtk-v0.6.0.tar.gz` (checked against the `.sha256` file next to it). To uninstall: `curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install-gtk.sh | sh -s -- --uninstall`.
 
 ---
 
-**Full Changelog:** https://github.com/LambertMondo/sidetty/compare/v0.4.0...v0.5.0
+**Full Changelog:** https://github.com/LambertMondo/sidetty/compare/v0.5.0...v0.6.0
