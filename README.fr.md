@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/LambertMondo/sidetty/main/install.s
 
 # Ou via npm / npx (sans installer Rust)
 npx sidetty
-# npm install -g sidetty
+# npm install -g sidetty   # ajoute la commande sidetty-tui
 
 # Ou via Cargo (binaire précompilé avec cargo-binstall, ou compilé depuis les sources) / Nix
 cargo binstall sidetty-tui

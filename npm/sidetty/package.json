@@ -23,7 +23,6 @@
     "linux"
   ],
   "bin": {
-    "sidetty": "bin/sidetty.js",
     "sidetty-tui": "bin/sidetty.js"
   },
   "files": [

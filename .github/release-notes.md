@@ -19,6 +19,7 @@ Each flavour now has its own download. The desktop app gets a 1-line installer t
 - **Window buttons and menu:** the borderless window's tab bar gets minimize `─` and maximize `□` buttons (`Alt+Shift+D` / `Alt+Shift+E` still split). A right-click on empty space opens the desktop's window menu on Wayland, or a small menu (minimize, maximize, full screen) on X11.
 
 ## Fixed
+- **npm:** `npm install -g sidetty` also installed a `sidetty` command that ran the terminal flavour, which could shadow the desktop app depending on `PATH` order. The package now installs only `sidetty-tui`; `npx sidetty` is unchanged.
 - **Collapsed sidebar:** a repository with many worktrees showed one row per worktree in the collapsed sidebar; it now shows one row per repository.
 - **Mouse wheel (terminal flavour):** in the Changes, Files and Markdown tabs of the Git card, one wheel notch moved the selection three lines and skipped entries; it now moves one line.
 - **Taskbar icon (terminal flavour):** the `sidetty-tui` window had no icon on GNOME, because the X11 name overwrote the Wayland app_id. It now has its own app_id, installs a hidden menu entry and the sidetty icon in `~/.local/share` when it opens, and carries the icon itself for X11 desktops; `install.sh --uninstall` removes them.
