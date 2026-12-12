@@ -43,7 +43,12 @@ pub struct Settings {
     pub worktree_prefill: Option<String>,
     /// Vérifie une fois par jour si une nouvelle version est publiée.
     pub check_updates: bool,
+    /// sidetty-tui lancé depuis un terminal de sidetty : demander, le lancer dans ce terminal ou
+    /// dans sa propre fenêtre.
+    pub nested_launch: NestedPolicy,
 }
+
+pub use crate::nested::Policy as NestedPolicy;
 
 /// Commande personnalisée déclarée dans `[[commands]]` (`config.toml`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +113,7 @@ impl Default for Settings {
             commands: Vec::new(),
             worktree_prefill: None,
             check_updates: true,
+            nested_launch: NestedPolicy::Ask,
         }
     }
 }
@@ -385,6 +391,14 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
     if let Some(b) = table.get("check_updates").and_then(|v| v.as_bool()) {
         settings.check_updates = b;
     }
+    settings.nested_launch = parse_choice(
+        &table,
+        "nested_launch",
+        &[("ask", NestedPolicy::Ask), ("here", NestedPolicy::Here), ("window", NestedPolicy::Window)],
+        NestedPolicy::Ask,
+        i18n::n_("nested_launch inconnu (« {val} ») : utilisation de « ask »"),
+        &mut warnings,
+    );
 
     let warning = (!warnings.is_empty()).then(|| warnings.join(" ; "));
     Ok((settings, warning))
@@ -798,11 +812,18 @@ mod tests {
     }
 
     #[test]
-    fn check_updates_setting() {
-        assert!(parse("").unwrap().0.check_updates);
-        let (s, warning) = parse("check_updates = false").unwrap();
+    fn update_and_nested_launch_settings() {
+        let s = parse("").unwrap().0;
+        assert!(s.check_updates);
+        assert_eq!(s.nested_launch, NestedPolicy::Ask);
+        let (s, warning) = parse("check_updates = false\nnested_launch = \"Window\"").unwrap();
         assert_eq!(warning, None);
         assert!(!s.check_updates);
+        assert_eq!(s.nested_launch, NestedPolicy::Window);
+        assert_eq!(parse("nested_launch = \"here\"").unwrap().0.nested_launch, NestedPolicy::Here);
+        let (s, warning) = parse("nested_launch = \"toujours\"").unwrap();
+        assert_eq!(s.nested_launch, NestedPolicy::Ask);
+        assert!(warning.unwrap().contains("toujours"));
     }
 
     #[test]

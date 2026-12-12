@@ -132,6 +132,10 @@ class Terminal(Vte.Terminal):
         self._shell_comms = shell_comm_names(shell)
         cwd = self.start_cwd if os.path.isdir(self.start_cwd) else os.path.expanduser("~")
         env = ["TERM_PROGRAM=sidetty", "COLORTERM=truecolor"]
+        from . import nested
+
+        if nested.HOST_SOCKET:
+            env.append(f"{nested.ENV_VAR}={nested.HOST_SOCKET}")
         if self.settings.get("agents", True):
             from . import __version__, agents
 

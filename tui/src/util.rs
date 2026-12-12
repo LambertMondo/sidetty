@@ -86,6 +86,8 @@ const SCRUB_EXACT: &[&str] = &[
     "TERM_PROGRAM",
     "TERM_PROGRAM_VERSION",
     "ELECTRON_RUN_AS_NODE",
+    // Socket de l'instance qui nous a lancés : nos terminaux reçoivent le nôtre.
+    "SIDETTY_IPC",
 ];
 
 pub fn scrub_environment() {

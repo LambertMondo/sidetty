@@ -204,6 +204,9 @@ impl Pane {
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
         env.insert("TERM_PROGRAM".to_string(), "sidetty".to_string());
+        if let Some(socket) = crate::nested::host_socket() {
+            env.insert(crate::nested::ENV_VAR.to_string(), socket.to_string_lossy().into_owned());
+        }
         if agents_enabled {
             env.insert("SIDETTY".to_string(), env!("CARGO_PKG_VERSION").to_string());
             env.insert("SIDETTY_PROJECT".to_string(), project.to_string_lossy().into_owned());

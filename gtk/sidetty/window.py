@@ -10,12 +10,14 @@ from . import agents as agent_mod
 from . import editor as editor_mod
 from . import files as files_mod
 from . import links as links_mod
+from . import nested
 from . import project_menu
 from . import update as update_mod
 from . import worktree as worktree_mod
 from .agents_panel import AgentsPanel
 from .command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, busy_burst_ended, format_duration
 from .config import CONFIG_DIR, safe_float, safe_int
+from .config_edit import set_config_values
 from .git_panel import GitPanel
 from .gitrepo import GitError, Repo
 from .i18n import tr
@@ -1951,8 +1953,10 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Affichage : réduire le graphe"), "", act("win.graph-smaller")),
             (tr("Affichage : thème…"), "", act("win.theme-menu")),
             (tr("Réglages : assistant de configuration…"), "", act("win.setup-assistant")),
-            (tr("Aide : raccourcis clavier"), tr("Alt+Maj+H"), act("win.shortcuts")),
         ]
+        if nested.remembered(self.settings.get("nested_launch")) is not None:
+            entries.append((tr("Réglages : sidetty dans sidetty, redemander à chaque fois"), "", self._nested_ask_again))
+        entries.append((tr("Aide : raccourcis clavier"), tr("Alt+Maj+H"), act("win.shortcuts")))
         if self._update_release is not None:
             version = self._update_release[0]
             entries += [
@@ -2409,6 +2413,57 @@ class SidettyWindow(Adw.ApplicationWindow):
                 terminal.set_font_scale(self.zoom)
         self.state.set("zoom", self.zoom)
         self.save_state()
+
+    # -- sidetty lancé dans sidetty ----------------------------------------- #
+
+    def handle_nested_request(self, dirs, conn):
+        """sidetty-tui, lancé dans un de nos terminaux, allait ouvrir sa propre fenêtre : choix
+        mémorisé (`nested_launch`), sinon une fenêtre de choix entre ce terminal et une nouvelle
+        fenêtre. Le lanceur applique lui-même la réponse."""
+        choice = nested.remembered(self.settings.get("nested_launch"))
+        if choice is not None:
+            nested.reply(conn, choice)
+            return
+        names = ", ".join(shorten_home(d) for d in dirs)
+        dialog = Adw.AlertDialog(
+            heading=tr("sidetty lancé dans sidetty"),
+            body=tr("sidetty a été lancé dans un terminal de sidetty. Où l'ouvrir ?") + "\n" + names,
+        )
+        extra = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        remember = Gtk.CheckButton(label=tr("Mémoriser ce choix"))
+        hint = Gtk.Label(label=tr("Modifiable ensuite dans config.toml : nested_launch"), xalign=0, wrap=True)
+        hint.add_css_class("dim-label")
+        hint.add_css_class("caption")
+        extra.append(remember)
+        extra.append(hint)
+        dialog.set_extra_child(extra)
+        dialog.add_response("cancel", tr("Annuler"))
+        dialog.add_response("window", tr("Dans une nouvelle fenêtre"))
+        dialog.add_response("here", tr("Dans ce terminal"))
+        dialog.set_response_appearance("here", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("here")
+        dialog.set_close_response("cancel")
+        dialog.connect("response", lambda _d, response: self._confirm_nested(conn, response, remember.get_active()))
+        dialog.present(self)
+
+    def _nested_ask_again(self):
+        """Oublie le choix mémorisé : la question sera reposée au prochain lancement."""
+        self.settings["nested_launch"] = "ask"
+        try:
+            set_config_values(CONFIG_DIR / "config.toml", [("nested_launch", '"ask"')])
+        except (OSError, ValueError) as exc:
+            self.toast(str(exc))
+            return
+        self.toast(tr("sidetty dans sidetty : la question sera posée à chaque fois"))
+
+    def _confirm_nested(self, conn, choice, remember):
+        if remember and choice in ("here", "window"):
+            self.settings["nested_launch"] = choice
+            try:
+                set_config_values(CONFIG_DIR / "config.toml", [("nested_launch", f'"{choice}"')])
+            except (OSError, ValueError) as exc:
+                self.toast(str(exc))
+        nested.reply(conn, choice)
 
     # -- mises à jour ------------------------------------------------------- #
 

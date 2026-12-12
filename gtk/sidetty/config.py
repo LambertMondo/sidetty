@@ -92,6 +92,9 @@ DEFAULT_SETTINGS = {
     "worktree_prefill": None,
     # Vérifier une fois par jour si une nouvelle version est publiée.
     "check_updates": True,
+    # sidetty-tui lancé depuis un terminal de sidetty : "ask" (demander), "here" (dans ce
+    # terminal) ou "window" (sa propre fenêtre).
+    "nested_launch": "ask",
 }
 
 
@@ -263,6 +266,12 @@ def load_settings(config_dir=None):
         settings["worktree_prefill"] = None
     if not isinstance(settings.get("check_updates"), bool):
         settings["check_updates"] = DEFAULT_SETTINGS["check_updates"]
+    settings["nested_launch"] = _parse_choice(
+        settings.get("nested_launch"),
+        ("ask", "here", "window"),
+        DEFAULT_SETTINGS["nested_launch"],
+        N_("nested_launch inconnu (« {val} ») : utilisation de « ask »"),
+    )
     if not settings.get("font"):
         settings["font"] = system_monospace_font()
     return settings

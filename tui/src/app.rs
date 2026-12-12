@@ -1,9 +1,10 @@
 //! État de l'application et gestion des événements (clavier, souris, terminaux, git).
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -35,6 +36,7 @@ use crate::keys;
 use crate::layout::{Dir, Node, Sep};
 use crate::links::{self, Link, LinkKind};
 use crate::markdown::{self, Block as MdBlock};
+use crate::nested;
 use crate::themes::{self, Theme};
 use crate::pane::{Pane, PaneId, Size};
 use crate::project_menu;
@@ -89,6 +91,8 @@ pub enum AppEvent {
     HelixProgress(u64, editor::HelixProgress),
     /// Fin du téléchargement de Helix par sidetty : chemin de `hx`, ou message d'erreur.
     HelixDownloaded(u64, Result<PathBuf, String>),
+    /// sidetty lancé depuis un de nos terminaux : où ouvrir ses dossiers (réponse sur le flux).
+    NestedLaunch(nested::Request, Option<UnixStream>),
     /// Réponse de la vérification des mises à jour (`None` : échec, réessai le lendemain).
     UpdateChecked(Option<Release>),
 }
@@ -712,6 +716,14 @@ pub enum Modal {
     Setup(Box<SetupState>),
     /// Fenêtre de progression du téléchargement de Helix (état dans `App::helix_dl`).
     HelixDownload,
+    /// sidetty-tui lancé depuis un de nos terminaux : le lancer dans ce terminal ou dans une
+    /// nouvelle fenêtre.
+    NestedLaunch {
+        dirs: Vec<PathBuf>,
+        stream: Option<UnixStream>,
+        remember: bool,
+        selected: nested::Choice,
+    },
     Search { pane: PaneId, input: TextInput, not_found: bool },
     RenameTab { index: usize, input: TextInput },
     PaneMode { kind: PaneModeKind, changed: bool },
@@ -846,6 +858,8 @@ pub enum Action {
     UpdateInstall,
     UpdateNotes,
     UpdateSkip,
+    /// sidetty-tui lancé dans sidetty : oublier le choix mémorisé, redemander à chaque fois.
+    NestedAskAgain,
 }
 
 /// Demande de l'application à la fenêtre native (traitée par `window::WindowApp`).
@@ -1005,6 +1019,8 @@ pub struct HitMap {
     pub helix_buttons: Vec<(HelixButton, Rect)>,
     pub update_buttons: Vec<(UpdateButton, Rect)>,
     pub update_rect: Option<Rect>,
+    pub nested_buttons: Vec<(nested::Choice, Rect)>,
+    pub nested_remember: Option<Rect>,
     pub scroll_badges: Vec<(PaneId, Rect)>,
     pub search_bar: Option<Rect>,
 }
@@ -1097,10 +1113,16 @@ pub struct App {
     last_cmd_watch: Instant,
     last_tab_click: Option<(usize, Instant)>,
     pub update: UpdateState,
+    /// Demandes de sidetty lancés dans nos terminaux, en attente d'une fenêtre libre.
+    nested_queue: VecDeque<(nested::Request, Option<UnixStream>)>,
 }
 
 impl App {
     pub fn new(tx: Sender<AppEvent>, args: Vec<PathBuf>, settings: Settings, config_warning: Option<String>) -> App {
+        // Avant le premier terminal : ils reçoivent le chemin du socket dans `SIDETTY_IPC`.
+        if !cfg!(test) {
+            nested::listen(tx.clone(), |req, stream| AppEvent::NestedLaunch(req, Some(stream)));
+        }
         let state = State::load();
         let ai_available = settings.commit_message_command.is_some() || git::claude_available();
         let agents_enabled = settings.agents;
@@ -1182,6 +1204,7 @@ impl App {
             last_cmd_watch: now,
             last_tab_click: None,
             update: UpdateState::default(),
+            nested_queue: VecDeque::new(),
         };
         if agents_enabled {
             let dir = agents::agents_dir();
@@ -2841,6 +2864,9 @@ impl App {
     pub fn shutdown(&mut self) {
         // Quitter pendant l'assistant : annule les aperçus et ne marque pas l'assistant comme terminé.
         self.set_modal(Modal::None);
+        if !cfg!(test) {
+            nested::cleanup();
+        }
         self.save_state();
         for pane in self.panes.values() {
             pane.shutdown();
@@ -2974,6 +3000,53 @@ impl App {
     pub fn toast_error(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), true, Instant::now()));
         self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------ //
+    // sidetty lancé dans sidetty
+    // ------------------------------------------------------------------ //
+
+    /// Un sidetty-tui lancé dans un de nos terminaux allait ouvrir sa propre fenêtre : choix
+    /// mémorisé (`nested_launch`), sinon fenêtre de choix (après celle déjà ouverte) entre ce
+    /// terminal et une nouvelle fenêtre. Le lanceur applique lui-même la réponse.
+    fn nested_launch(&mut self, req: nested::Request, stream: Option<UnixStream>) {
+        if let Some(choice) = self.settings.nested_launch.remembered() {
+            nested::reply(stream, choice);
+            return;
+        }
+        if !matches!(self.modal, Modal::None | Modal::Palette { .. } | Modal::ContextMenu { .. } | Modal::Help { .. } | Modal::Hints { .. }) {
+            self.nested_queue.push_back((req, stream));
+            return;
+        }
+        self.set_modal(Modal::NestedLaunch { dirs: req.dirs, stream, remember: false, selected: nested::Choice::Here });
+        self.dirty = true;
+    }
+
+    /// Oublie le choix mémorisé : la question sera reposée au prochain lancement.
+    fn nested_ask_again(&mut self) {
+        self.settings.nested_launch = nested::Policy::Ask;
+        if self.persist {
+            if let Err(err) = crate::config::set_config_values(&util::config_dir().join("config.toml"), &[("nested_launch", Some("\"ask\""))]) {
+                self.toast_error(err);
+                return;
+            }
+        }
+        self.toast(i18n::tr("sidetty dans sidetty : la question sera posée à chaque fois"));
+    }
+
+    /// Valide la fenêtre de choix : mémorise le choix si demandé, puis répond au lanceur.
+    fn confirm_nested(&mut self, stream: Option<UnixStream>, remember: bool, choice: nested::Choice) {
+        if remember {
+            if let Some(value) = nested::Policy::config_value(choice) {
+                self.settings.nested_launch = if choice == nested::Choice::Here { nested::Policy::Here } else { nested::Policy::Window };
+                if self.persist {
+                    if let Err(err) = crate::config::set_config_values(&util::config_dir().join("config.toml"), &[("nested_launch", Some(value))]) {
+                        self.toast_error(err);
+                    }
+                }
+            }
+        }
+        nested::reply(stream, choice);
     }
 
     // ------------------------------------------------------------------ //
@@ -4532,6 +4605,7 @@ impl App {
                 return;
             }
             AppEvent::Term(id, ev) => self.handle_term(id, ev),
+            AppEvent::NestedLaunch(req, stream) => self.nested_launch(req, stream),
             AppEvent::UpdateChecked(release) => self.update_checked(release),
             AppEvent::NotificationClicked(path) => {
                 if let Some(index) = self.project_index(&path) {
@@ -4892,6 +4966,11 @@ impl App {
     /// Appelé régulièrement : rafraîchissements git, pastilles d'activité, messages.
     pub fn tick(&mut self) {
         let now = Instant::now();
+        if matches!(self.modal, Modal::None) {
+            if let Some((req, stream)) = self.nested_queue.pop_front() {
+                self.nested_launch(req, stream);
+            }
+        }
         if self.update.last_check.is_some_and(|t| now.duration_since(t).as_secs() >= update::CHECK_INTERVAL as u64) {
             self.start_update_check();
         }
@@ -5475,6 +5554,9 @@ impl App {
         v.push(e(i18n::tr("Affichage : réduire le graphe"), "", Action::GraphSmaller));
         v.push(e(i18n::tr("Affichage : thème…"), "", Action::ThemeMenu));
         v.push(e(i18n::tr("Réglages : assistant de configuration…"), "", Action::SetupAssistant));
+        if self.settings.nested_launch.remembered().is_some() {
+            v.push(e(i18n::tr("Réglages : sidetty dans sidetty, redemander à chaque fois"), "", Action::NestedAskAgain));
+        }
         v.push(e(i18n::tr("Aide : raccourcis clavier"), i18n::tr("Alt+Maj+H"), Action::Help));
         if let Some(release) = &self.update.release {
             let version = [("version", release.version.as_str())];
@@ -5681,6 +5763,7 @@ impl App {
             Action::UpdateInstall => self.update_button(UpdateButton::Install),
             Action::UpdateNotes => self.update_button(UpdateButton::Notes),
             Action::UpdateSkip => self.update_button(UpdateButton::Skip),
+            Action::NestedAskAgain => self.nested_ask_again(),
             Action::Quit => self.request_quit(),
             Action::SearchTerminal => self.open_search(),
             Action::RenameTab => self.open_rename_active_tab(),
@@ -6271,6 +6354,19 @@ impl App {
                     _ => {}
                 }
             }
+            Modal::NestedLaunch { dirs, stream, mut remember, mut selected } => match key.code {
+                KeyCode::Esc => nested::reply(stream, nested::Choice::Cancel),
+                KeyCode::Enter => self.confirm_nested(stream, remember, selected),
+                KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l') => {
+                    selected = if selected == nested::Choice::Here { nested::Choice::Window } else { nested::Choice::Here };
+                    self.modal = Modal::NestedLaunch { dirs, stream, remember, selected };
+                }
+                KeyCode::Char(' ') => {
+                    remember = !remember;
+                    self.modal = Modal::NestedLaunch { dirs, stream, remember, selected };
+                }
+                _ => self.modal = Modal::NestedLaunch { dirs, stream, remember, selected },
+            },
             Modal::Palette { mut filter, mut selected, kind } => {
                 let entries = filter_entries(self.palette_entries(kind), &filter.text);
                 match key.code {
@@ -7145,6 +7241,22 @@ impl App {
                 if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                     if let Some(button) = self.hit.helix_buttons.iter().find(|(_, r)| inside(r)).map(|(b, _)| *b) {
                         self.helix_button(button);
+                    }
+                }
+                return;
+            }
+            if matches!(self.modal, Modal::NestedLaunch { .. }) {
+                if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                    let choice = self.hit.nested_buttons.iter().find(|(_, r)| inside(r)).map(|(c, _)| *c);
+                    if let Some(choice) = choice {
+                        if let Modal::NestedLaunch { stream, remember, .. } = std::mem::replace(&mut self.modal, Modal::None) {
+                            self.confirm_nested(stream, remember, choice);
+                        }
+                    } else if self.hit.nested_remember.is_some_and(|r| inside(&r)) {
+                        if let Modal::NestedLaunch { remember, .. } = &mut self.modal {
+                            *remember = !*remember;
+                            self.dirty = true;
+                        }
                     }
                 }
                 return;
@@ -8145,6 +8257,7 @@ pub(crate) mod tests {
             last_cmd_watch: now,
             last_tab_click: None,
             update: UpdateState::default(),
+            nested_queue: VecDeque::new(),
         };
 
         let items = vec![setup::InstructionItem {
@@ -8412,6 +8525,84 @@ pub(crate) mod tests {
         assert_eq!(app.active, Some(1), "le projet actif reste le même après le retrait");
     }
 
+    /// Réponse reçue par le lanceur à l'autre bout du flux.
+    fn nested_reply(client: &mut UnixStream) -> Option<nested::Choice> {
+        use std::io::Read;
+        client.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut buf = String::new();
+        let _ = client.read_to_string(&mut buf);
+        nested::decode_reply(&buf)
+    }
+
+    #[test]
+    fn nested_launch_asks_where_the_launcher_runs_and_remembers_the_choice() {
+        let request = || nested::Request { v: 1, dirs: vec![PathBuf::from("/tmp/acme-api")] };
+
+        // La fenêtre s'ouvre sur « Dans ce terminal » ; Entrée répond, sans toucher aux projets.
+        let mut app = test_app_with_projects();
+        let (host, mut client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        assert!(matches!(app.modal, Modal::NestedLaunch { selected: nested::Choice::Here, remember: false, .. }));
+        app.handle_key(press(KeyCode::Enter));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(nested_reply(&mut client), Some(nested::Choice::Here));
+        assert_eq!(app.projects.len(), 2, "le lanceur tourne dans son terminal, l'hôte n'ouvre rien");
+        assert_eq!(app.settings.nested_launch, nested::Policy::Ask, "rien de mémorisé");
+
+        // Nouvelle fenêtre, mémorisée : la demande suivante reçoit la réponse sans fenêtre.
+        let mut app = test_app_with_projects();
+        let (host, mut client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        app.handle_key(press(KeyCode::Right));
+        app.handle_key(press(KeyCode::Char(' ')));
+        assert!(matches!(app.modal, Modal::NestedLaunch { selected: nested::Choice::Window, remember: true, .. }));
+        app.handle_key(press(KeyCode::Enter));
+        assert_eq!(nested_reply(&mut client), Some(nested::Choice::Window));
+        assert_eq!(app.settings.nested_launch, nested::Policy::Window);
+        let (host, mut client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(nested_reply(&mut client), Some(nested::Choice::Window));
+
+        // « Dans ce terminal » mémorisé : même chose.
+        let mut app = test_app_with_projects();
+        let ask_again = |app: &App| {
+            app.palette_entries(PaletteKind::Commands).iter().any(|e| matches!(e.action, Action::NestedAskAgain))
+        };
+        assert!(!ask_again(&app), "rien à oublier : pas de commande");
+        app.settings.nested_launch = nested::Policy::Here;
+        let (host, mut client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(nested_reply(&mut client), Some(nested::Choice::Here));
+        // La palette fait oublier ce choix : la question revient.
+        assert!(ask_again(&app));
+        app.run_action(Action::NestedAskAgain);
+        assert_eq!(app.settings.nested_launch, nested::Policy::Ask);
+        assert!(!ask_again(&app));
+        let (host, _client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        assert!(matches!(app.modal, Modal::NestedLaunch { .. }));
+
+        // Échap : annulé.
+        let mut app = test_app_with_projects();
+        let (host, mut client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        app.handle_key(press(KeyCode::Esc));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(nested_reply(&mut client), Some(nested::Choice::Cancel));
+
+        // Une autre fenêtre est ouverte (ajout de projet) : la demande attend qu'elle se ferme.
+        let mut app = test_app_with_projects();
+        app.modal = Modal::AddProject { input: TextInput::default() };
+        let (host, _client) = UnixStream::pair().unwrap();
+        app.handle(AppEvent::NestedLaunch(request(), Some(host)));
+        assert!(matches!(app.modal, Modal::AddProject { .. }));
+        app.modal = Modal::None;
+        app.tick();
+        assert!(matches!(app.modal, Modal::NestedLaunch { .. }));
+    }
+
     #[test]
     fn update_popup_shows_a_newer_release_and_can_be_skipped() {
         let mut app = test_app_with_projects();
@@ -8515,6 +8706,7 @@ pub(crate) mod tests {
             last_cmd_watch: now,
             last_tab_click: None,
             update: UpdateState::default(),
+            nested_queue: VecDeque::new(),
         }
     }
 

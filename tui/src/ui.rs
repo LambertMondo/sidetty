@@ -27,6 +27,7 @@ use crate::i18n;
 use crate::layout::Dir;
 use crate::logo::{self, Tone};
 use crate::markdown;
+use crate::nested::Choice as NestedChoice;
 use crate::pane::PaneState;
 use crate::search;
 use crate::setup::{self, EditorChoiceKind, SetupAction, SetupState, Step};
@@ -2618,6 +2619,57 @@ impl App {
                 }
                 f.render_widget(Paragraph::new(lines), list_area);
                 f.render_widget(Paragraph::new(branches_help_lines()), help);
+            }
+            Modal::NestedLaunch { dirs, remember, selected, .. } => {
+                let rect = centered(area, 74, 11);
+                self.hit.modal_rect = Some(rect);
+                f.render_widget(Clear, rect);
+                let b = block(i18n::tr("sidetty lancé dans sidetty"), true).title_bottom(
+                    Line::from(Span::styled(
+                        format!(" {} ", i18n::tr("←/→ choisir · Espace mémoriser · Entrée valider · Échap annuler")),
+                        dim(),
+                    ))
+                    .right_aligned(),
+                );
+                let inner = b.inner(rect);
+                f.render_widget(b, rect);
+                if inner.width < 20 || inner.height < 7 {
+                    return;
+                }
+                let names = dirs.iter().map(|d| util::shorten_home(d)).collect::<Vec<_>>().join(", ");
+                let text = vec![
+                    Line::from(i18n::tr("sidetty a été lancé dans un terminal de sidetty. Où l'ouvrir ?")),
+                    Line::from(Span::styled(names, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))),
+                ];
+                let text_area = Rect::new(inner.x + 1, inner.y, inner.width - 2, 3);
+                f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), text_area);
+                let (y, mut x) = (inner.y + 4, inner.x + 1);
+                for (choice, label) in [
+                    (NestedChoice::Here, i18n::tr("Dans ce terminal")),
+                    (NestedChoice::Window, i18n::tr("Dans une nouvelle fenêtre")),
+                ] {
+                    let label = format!(" {label} ");
+                    let w = label.width() as u16;
+                    if x + w > inner.right() {
+                        break;
+                    }
+                    let style = if choice == *selected {
+                        Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(Color::Black).bg(Color::Gray)
+                    };
+                    f.buffer_mut().set_string(x, y, &label, style);
+                    self.hit.nested_buttons.push((choice, Rect::new(x, y, w, 1)));
+                    x += w + 3;
+                }
+                let check = format!("{} {}", if *remember { "[x]" } else { "[ ]" }, i18n::tr("Mémoriser ce choix"));
+                let check_w = (check.width() as u16).min(inner.width - 2);
+                f.buffer_mut().set_stringn(inner.x + 1, inner.y + 6, &check, check_w as usize, Style::new());
+                self.hit.nested_remember = Some(Rect::new(inner.x + 1, inner.y + 6, check_w, 1));
+                if inner.height > 7 {
+                    let hint = i18n::tr("Modifiable ensuite dans config.toml : nested_launch");
+                    f.buffer_mut().set_stringn(inner.x + 1, inner.y + 7, hint, (inner.width - 2) as usize, dim());
+                }
             }
             Modal::Confirm { title, body, .. } => {
                 let rect = centered(area, 70, 8);

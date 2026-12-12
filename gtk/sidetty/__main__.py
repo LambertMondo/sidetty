@@ -7,6 +7,9 @@ import sys
 # perturberaient les shells ouverts dans Sidetty : par exemple `claude` refuse
 # de démarrer s'il croit tourner dans une autre session Claude Code.
 _SCRUB_EXACT = {
+    # Socket de l'instance qui nous a lancés (sert à sidetty-tui seulement : l'application de
+    # bureau ne s'ouvre que dans une fenêtre). Nos terminaux reçoivent le nôtre.
+    "SIDETTY_IPC",
     "CLAUDECODE",
     "CLAUDE_PID",
     "CLAUDE_EFFORT",

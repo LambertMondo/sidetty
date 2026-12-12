@@ -23,6 +23,7 @@ mod layout;
 mod links;
 mod logo;
 mod markdown;
+mod nested;
 mod pane;
 mod project_menu;
 mod search;
@@ -106,6 +107,27 @@ fn main() -> std::io::Result<()> {
     if opts.show_version {
         println!("sidetty-tui {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+
+    // Lancé depuis un terminal de sidetty, sans `--window`/`--tty`, là où il ouvrirait sa propre
+    // fenêtre : l'instance hôte demande s'il faut plutôt le lancer dans ce terminal.
+    #[cfg(feature = "window")]
+    let mut opts = opts;
+    #[cfg(feature = "window")]
+    if opts.mode == RunMode::Auto && !opts.foreground && opts.ready_fd.is_none() && launch::has_local_display() {
+        if let Some(socket) = std::env::var_os(nested::ENV_VAR).filter(|v| !v.is_empty()) {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| util::home_dir());
+            let dirs = nested::requested_dirs(&opts.dirs, &cwd);
+            let wait = || eprintln!("{}", i18n::tr("sidetty : choisis dans sidetty où le lancer…"));
+            match nested::ask(std::path::Path::new(&socket), &dirs, wait) {
+                Some(nested::Choice::Here) => opts.mode = RunMode::Tty,
+                Some(nested::Choice::Cancel) => {
+                    eprintln!("{}", i18n::tr("sidetty : annulé."));
+                    return Ok(());
+                }
+                Some(nested::Choice::Window) | None => {}
+            }
+        }
     }
 
     // Détecté AVANT `scrub_environment()` pour savoir si on tourne dans un shell autonome,
