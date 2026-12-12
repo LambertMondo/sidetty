@@ -327,13 +327,8 @@ class BranchPopover(Gtk.Popover):
         project = self.panel.project
         if project is None:
             return
-        repo = project.repo
-        self.panel.run_git(
-            tr("Créer la branche {name}", name=name),
-            lambda: repo.create_branch(name),
-            success=tr("Branche « {name} » créée", name=name),
-            project=project,
-        )
+        # `git switch -c` change la branche du dossier : même protection qu'une bascule.
+        self.panel.window.switch_project_branch(project, name, create=True)
 
     def merge(self, branch):
         self.popdown()

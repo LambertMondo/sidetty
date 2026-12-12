@@ -639,6 +639,14 @@ pub enum Pending {
     RemoveWorktree { path: PathBuf, main_repo: PathBuf, check_running: bool },
 }
 
+/// Branche sur laquelle basculer le dossier : locale, distante (`origin/x`) ou nouvelle.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SwitchKind {
+    Local,
+    Remote,
+    Create,
+}
+
 /// Choix de la fenêtre « basculer ce dossier ? », quand un programme ou un agent y travaille.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SwitchChoice {
@@ -727,7 +735,7 @@ pub enum Modal {
     OpenWorktree { list: Vec<Worktree>, selected: usize, loading: bool, main_repo: PathBuf },
     Confirm { title: String, body: String, action: Pending },
     /// Basculer le dossier du projet actif sur `branch` alors qu'un programme ou un agent y travaille.
-    SwitchGuard { branch: String, remote: bool, title: String, body: String, selected: SwitchChoice },
+    SwitchGuard { branch: String, kind: SwitchKind, title: String, body: String, selected: SwitchChoice },
     Error { title: String, body: String, scroll: u16 },
     Help { scroll: u16 },
     Instructions { targets: Vec<InstructionTarget>, selected: usize },
@@ -1556,7 +1564,7 @@ impl App {
                 }
             }
             "new-worktree" => self.open_new_worktree(Some(&branch.name), None),
-            "switch" => self.request_switch(branch.name, false),
+            "switch" => self.request_switch(branch.name, SwitchKind::Local),
             _ => {}
         }
     }
@@ -1587,53 +1595,86 @@ impl App {
         self.dirty = true;
     }
 
-    /// Bascule le dossier du projet actif sur `name` (distante si `remote`). Si un programme tourne
-    /// dans un de ses terminaux ou qu'un agent y travaille, demande d'abord : ses fichiers
+    /// Bascule le dossier du projet actif sur `name` (une branche distante, ou nouvelle, selon
+    /// `kind`). Si un programme tourne dans un terminal de ce dossier de travail (ce projet ou un
+    /// autre ouvert dans le même dépôt) ou qu'un agent y travaille, demande d'abord : ses fichiers
     /// changeraient sous lui et ses prochains commits iraient sur l'autre branche ; un worktree
     /// ouvre la branche dans un autre dossier sans rien déranger.
-    fn request_switch(&mut self, name: String, remote: bool) {
-        let Some(project) = self.project() else { return };
-        let path = project.path.clone();
-        let folder = project.name.clone();
-        let agents = project.active_agents_count();
+    fn request_switch(&mut self, name: String, kind: SwitchKind) {
+        let Some(index) = self.active else { return };
+        let folder = self.projects[index].name.clone();
+        let same_tree = self.projects_on_same_worktree(index);
+        let mut agent_keys: Vec<&str> = same_tree
+            .iter()
+            .flat_map(|&i| self.projects[i].agents.iter())
+            .filter(|a| a.state.is_active())
+            .map(|a| a.key.as_str())
+            .collect();
+        agent_keys.sort_unstable();
+        agent_keys.dedup();
+        let agents = agent_keys.len();
+        let paths: Vec<&PathBuf> = same_tree.iter().map(|&i| &self.projects[i].path).collect();
         let mut running: Vec<String> = self
             .pane_project
             .iter()
-            .filter(|(_, pp)| **pp == path)
+            .filter(|(_, pp)| paths.contains(pp))
             .filter_map(|(id, _)| self.panes.get(id).and_then(|pane| pane.foreground_process()))
             .map(|name| git::display_ref(&name))
             .collect();
         running.sort();
         running.dedup();
         if running.is_empty() && agents == 0 {
-            return self.switch_now(name, remote);
+            return self.switch_now(name, kind);
         }
         if agents > 0 {
             running.push(i18n::tr_n("{n} agent en cours", "{n} agents en cours", agents as u64, &[]));
         }
         let title = i18n::trf("Basculer {folder} sur {branch} ?", &[("folder", &git::display_ref(&folder)), ("branch", &git::display_ref(&name))]);
-        let body = i18n::trf(
-            "Ce dossier est en cours d'utilisation : {what}. Changer de branche remplace ses fichiers pendant que ces programmes travaillent, et leurs prochains commits iraient sur cette branche. Un worktree ouvre la branche dans un autre dossier sans rien déranger.",
-            &[("what", &running.join(", "))],
-        );
-        self.set_modal(Modal::SwitchGuard { branch: name, remote, title, body, selected: SwitchChoice::Worktree });
+        let body = if kind == SwitchKind::Create {
+            i18n::trf(
+                "Ce dossier est en cours d'utilisation : {what}. La nouvelle branche part de la branche courante, mais les prochains commits de ces programmes iraient sur elle. Un worktree crée la branche dans un autre dossier sans rien déranger.",
+                &[("what", &running.join(", "))],
+            )
+        } else {
+            i18n::trf(
+                "Ce dossier est en cours d'utilisation : {what}. Changer de branche remplace ses fichiers pendant que ces programmes travaillent, et leurs prochains commits iraient sur cette branche. Un worktree ouvre la branche dans un autre dossier sans rien déranger.",
+                &[("what", &running.join(", "))],
+            )
+        };
+        self.set_modal(Modal::SwitchGuard { branch: name, kind, title, body, selected: SwitchChoice::Worktree });
         self.dirty = true;
     }
 
-    fn switch_now(&mut self, name: String, remote: bool) {
+    /// Projets ouverts dans le même dossier de travail que le projet `index` (lui compris) : la
+    /// racine du dépôt et ses sous-dossiers, pas ses worktrees, qui ont leurs propres fichiers.
+    fn projects_on_same_worktree(&self, index: usize) -> Vec<usize> {
+        let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        let Some(root) = self.projects[index].repo.as_ref().map(|r| canon(&r.root)) else { return vec![index] };
+        (0..self.projects.len())
+            .filter(|&i| i == index || self.projects[i].repo.as_ref().is_some_and(|r| canon(&r.root) == root))
+            .collect()
+    }
+
+    fn switch_now(&mut self, name: String, kind: SwitchKind) {
         let shown = git::display_ref(&name);
+        if kind == SwitchKind::Create {
+            let msg = i18n::trf("Branche « {name} » créée", &[("name", &shown)]);
+            let desc = i18n::trf("Créer la branche {name}", &[("name", &shown)]);
+            self.git_op(&desc, Some(msg), false, move |r| r.create_branch(&name));
+            return;
+        }
         let desc = i18n::trf("Basculer sur {name}", &[("name", &shown)]);
         let success = Some(i18n::trf("Sur {name}", &[("name", &shown)]));
-        if remote {
+        if kind == SwitchKind::Remote {
             self.git_op(&desc, success, false, move |r| r.switch_remote(&name));
         } else {
             self.git_op(&desc, success, false, move |r| r.switch(&name));
         }
     }
 
-    fn confirm_switch(&mut self, branch: String, remote: bool, choice: SwitchChoice) {
+    fn confirm_switch(&mut self, branch: String, kind: SwitchKind, choice: SwitchChoice) {
         match choice {
-            SwitchChoice::Switch => self.switch_now(branch, remote),
+            SwitchChoice::Switch => self.switch_now(branch, kind),
             SwitchChoice::Worktree => self.open_new_worktree(Some(&branch), None),
             SwitchChoice::Cancel => {}
         }
@@ -6566,19 +6607,19 @@ impl App {
                     _ => {}
                 }
             }
-            Modal::SwitchGuard { branch, remote, title, body, mut selected } => match key.code {
+            Modal::SwitchGuard { branch, kind, title, body, mut selected } => match key.code {
                 KeyCode::Esc | KeyCode::Char('n' | 'N' | 'q') => {}
-                KeyCode::Enter => self.confirm_switch(branch, remote, selected),
-                KeyCode::Char('w' | 'W') => self.confirm_switch(branch, remote, SwitchChoice::Worktree),
-                KeyCode::Char('b' | 'B' | 's' | 'S') => self.confirm_switch(branch, remote, SwitchChoice::Switch),
+                KeyCode::Enter => self.confirm_switch(branch, kind, selected),
+                KeyCode::Char('w' | 'W') => self.confirm_switch(branch, kind, SwitchChoice::Worktree),
+                KeyCode::Char('b' | 'B' | 's' | 'S') => self.confirm_switch(branch, kind, SwitchChoice::Switch),
                 KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h' | 'l') => {
                     let order = [SwitchChoice::Worktree, SwitchChoice::Switch, SwitchChoice::Cancel];
                     let at = order.iter().position(|c| *c == selected).unwrap_or(0);
                     let back = matches!(key.code, KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h'));
                     selected = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
-                    self.modal = Modal::SwitchGuard { branch, remote, title, body, selected };
+                    self.modal = Modal::SwitchGuard { branch, kind, title, body, selected };
                 }
-                _ => self.modal = Modal::SwitchGuard { branch, remote, title, body, selected },
+                _ => self.modal = Modal::SwitchGuard { branch, kind, title, body, selected },
             },
             Modal::NestedLaunch { dirs, stream, mut remember, mut selected } => match key.code {
                 KeyCode::Esc => nested::reply(stream, nested::Choice::Cancel),
@@ -7269,13 +7310,13 @@ impl App {
 
     /// Branche choisie dans la liste des branches : même protection que la liste des projets.
     fn switch_branch(&mut self, branch: Branch) {
-        self.request_switch(branch.name, branch.remote);
+        let kind = if branch.remote { SwitchKind::Remote } else { SwitchKind::Local };
+        self.request_switch(branch.name, kind);
     }
 
+    /// `git switch -c` change la branche du dossier : même protection qu'une bascule.
     fn create_branch(&mut self, name: String) {
-        let msg = i18n::trf("Branche « {name} » créée", &[("name", &name)]);
-        let desc = i18n::trf("Créer la branche {name}", &[("name", &name)]);
-        self.git_op(&desc, Some(msg), false, move |r| r.create_branch(&name));
+        self.request_switch(name, SwitchKind::Create);
     }
 
     fn run_pending(&mut self, action: Pending) {
@@ -7478,8 +7519,8 @@ impl App {
             if matches!(self.modal, Modal::SwitchGuard { .. }) {
                 if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
                     if let Some(choice) = self.hit.switch_buttons.iter().find(|(_, r)| inside(r)).map(|(c, _)| *c) {
-                        if let Modal::SwitchGuard { branch, remote, .. } = std::mem::replace(&mut self.modal, Modal::None) {
-                            self.confirm_switch(branch, remote, choice);
+                        if let Modal::SwitchGuard { branch, kind, .. } = std::mem::replace(&mut self.modal, Modal::None) {
+                            self.confirm_switch(branch, kind, choice);
                         }
                     }
                 }

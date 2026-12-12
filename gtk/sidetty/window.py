@@ -713,18 +713,27 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._project_popover = popover
         popover.popup()
 
-    def switch_project_branch(self, project, name, remote=False):
-        """Bascule le dossier de `project` sur la branche `name` (distante si `remote`). Si un
-        programme tourne dans un de ses terminaux ou qu'un agent y travaille, demande d'abord : ses
-        fichiers changeraient sous lui et ses prochains commits iraient sur l'autre branche ; un
-        worktree ouvre la branche dans un autre dossier sans rien déranger."""
-        view = self.views.get(project.path)
-        running = sorted(set(view.running_processes())) if view else []
-        agents = getattr(project, "active_agents", 0)
+    def switch_project_branch(self, project, name, remote=False, create=False):
+        """Bascule le dossier de `project` sur la branche `name` (distante si `remote`, nouvelle si
+        `create`). Si un programme tourne dans un terminal de ce dossier de travail (ce projet ou un
+        autre ouvert dans le même dépôt) ou qu'un agent y travaille, demande d'abord : ses fichiers
+        changeraient sous lui et ses prochains commits iraient sur l'autre branche ; un worktree
+        ouvre la branche dans un autre dossier sans rien déranger."""
+        same_tree = self._projects_on_same_worktree(project)
+        running = sorted({n for p in same_tree if p.path in self.views for n in self.views[p.path].running_processes()})
+        agents = len({a.key for p in same_tree for a in getattr(p, "agents", []) or [] if a.is_active})
         repo = project.repo
         shown = display_ref(name)
 
         def switch():
+            if create:
+                self.git_panel.run_git(
+                    tr("Créer la branche {name}", name=shown),
+                    lambda: repo.create_branch(name),
+                    success=tr("Branche « {name} » créée", name=shown),
+                    project=project,
+                )
+                return
             func = (lambda: repo.switch_remote(name)) if remote else (lambda: repo.switch(name))
             self.git_panel.run_git(tr("Basculer sur {name}", name=shown), func, project=project)
 
@@ -734,14 +743,23 @@ class SidettyWindow(Adw.ApplicationWindow):
         what = [safe_text(n) for n in running]
         if agents:
             what.append(tr_n("{n} agent en cours", "{n} agents en cours", agents))
-        dialog = Adw.AlertDialog(
-            heading=tr("Basculer {folder} sur {branch} ?", folder=safe_text(project.name), branch=display_ref(name)),
-            body=tr(
+        if create:
+            body = tr(
+                "Ce dossier est en cours d'utilisation : {what}. La nouvelle branche part de la branche "
+                "courante, mais les prochains commits de ces programmes iraient sur elle. Un worktree crée "
+                "la branche dans un autre dossier sans rien déranger.",
+                what=", ".join(what),
+            )
+        else:
+            body = tr(
                 "Ce dossier est en cours d'utilisation : {what}. Changer de branche remplace ses fichiers "
                 "pendant que ces programmes travaillent, et leurs prochains commits iraient sur cette "
                 "branche. Un worktree ouvre la branche dans un autre dossier sans rien déranger.",
                 what=", ".join(what),
-            ),
+            )
+        dialog = Adw.AlertDialog(
+            heading=tr("Basculer {folder} sur {branch} ?", folder=safe_text(project.name), branch=shown),
+            body=body,
         )
         dialog.add_response("cancel", tr("Annuler"))
         dialog.add_response("worktree", tr("Ouvrir dans un worktree"))
@@ -760,6 +778,15 @@ class SidettyWindow(Adw.ApplicationWindow):
 
         dialog.connect("response", on_response)
         dialog.present(self)
+
+    def _projects_on_same_worktree(self, project):
+        """Projets ouverts dans le même dossier de travail que `project` (lui compris) : la racine du
+        dépôt et ses sous-dossiers, pas ses worktrees, qui ont leurs propres fichiers."""
+        root = project.repo.root
+        if not root:
+            return [project]
+        root = os.path.realpath(root)
+        return [p for p in self.projects if p is project or (p.repo.root and os.path.realpath(p.repo.root) == root)]
 
     def _hidden_worktrees(self):
         """Worktrees retirés de la liste par l'utilisateur : plus ajoutés automatiquement."""

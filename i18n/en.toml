@@ -116,6 +116,7 @@
 "Basculer le dépôt sur cette branche" = "Switch the repository to this branch"
 "Basculer {folder} sur {branch} ?" = "Switch {folder} to {branch}?"
 "Ce dossier est en cours d'utilisation : {what}. Changer de branche remplace ses fichiers pendant que ces programmes travaillent, et leurs prochains commits iraient sur cette branche. Un worktree ouvre la branche dans un autre dossier sans rien déranger." = "This folder is in use: {what}. Switching branches replaces its files while these programs work, and their next commits would land on that branch. A worktree opens the branch in another folder without disturbing anything."
+"Ce dossier est en cours d'utilisation : {what}. La nouvelle branche part de la branche courante, mais les prochains commits de ces programmes iraient sur elle. Un worktree crée la branche dans un autre dossier sans rien déranger." = "This folder is in use: {what}. The new branch starts from the current one, but these programs' next commits would land on it. A worktree creates the branch in another folder without disturbing anything."
 "{n} agent en cours" = "{n} running agent"
 "{n} agents en cours" = "{n} running agents"
 "Ouvrir dans un worktree" = "Open in a worktree"
