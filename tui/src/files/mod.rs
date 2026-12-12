@@ -77,6 +77,19 @@ pub fn is_markdown_path(path: &str) -> bool {
     MD_EXTENSIONS.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate))
 }
 
+/// Chemin caché : un de ses dossiers, ou le fichier lui-même, a un nom qui commence par un point.
+fn is_hidden_path(rel: &str) -> bool {
+    rel.split('/').any(|part| part.starts_with('.'))
+}
+
+/// Fichier retenu par l'onglet Markdown : extension Markdown, hors dossiers et fichiers cachés
+/// (skills et agents des outils d'IA dans `.agents/` ou `.claude/`, `.github/`…), qui restent
+/// ouverts depuis l'onglet Fichiers. Même règle dans `gtk/sidetty/files/__init__.py`
+/// (`tests/fixtures/md_groups/cases.toml`).
+fn in_markdown_tab(rel: &str) -> bool {
+    is_markdown_path(rel) && !is_hidden_path(rel)
+}
+
 fn system_time_to_ns(t: SystemTime) -> (i64, i128) {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => (d.as_secs() as i64, d.as_nanos() as i128),
@@ -326,7 +339,7 @@ fn list_markdown_git(project_root: &Path) -> Option<Vec<MdFile>> {
             continue;
         }
         let rel = String::from_utf8_lossy(part).into_owned();
-        if !is_markdown_path(&rel) || !seen.insert(rel.clone()) {
+        if !in_markdown_tab(&rel) || !seen.insert(rel.clone()) {
             continue;
         }
         let full = project_root.join(&rel);
@@ -366,6 +379,9 @@ fn list_markdown_walk(project_root: &Path) -> Vec<MdFile> {
                 return results;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
             let full = entry.path();
             let Ok(lmeta) = fs::symlink_metadata(&full) else {
                 continue;
@@ -379,7 +395,7 @@ fn list_markdown_walk(project_root: &Path) -> Vec<MdFile> {
                     continue;
                 }
                 stack.push((full, rel, depth + 1));
-            } else if lmeta.is_file() && is_markdown_path(&rel) {
+            } else if lmeta.is_file() && in_markdown_tab(&rel) {
                 let mtime = lmeta.modified().unwrap_or(UNIX_EPOCH);
                 results.push(make_md_file(rel, mtime));
             }
@@ -388,7 +404,8 @@ fn list_markdown_walk(project_root: &Path) -> Vec<MdFile> {
     results
 }
 
-/// Liste tous les fichiers Markdown du projet, les plus récemment modifiés en premier.
+/// Liste les fichiers Markdown du projet (hors chemins cachés, voir `in_markdown_tab`), les plus
+/// récemment modifiés en premier.
 pub fn list_markdown_files(project_root: &Path, is_git_repo: bool) -> Vec<MdFile> {
     let mut results = if is_git_repo {
         list_markdown_git(project_root).unwrap_or_else(|| list_markdown_walk(project_root))
@@ -721,6 +738,19 @@ mod tests {
     }
 
     #[test]
+    fn shared_fixtures_markdown_tab_paths() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/md_groups/cases.toml");
+        let table: toml::Table = fs::read_to_string(path).unwrap().parse().unwrap();
+        let listed = table["listed"].as_table().unwrap();
+        for (key, expected) in [("yes", true), ("no", false)] {
+            for rel in listed[key].as_array().unwrap() {
+                let rel = rel.as_str().unwrap();
+                assert_eq!(in_markdown_tab(rel), expected, "{rel}");
+            }
+        }
+    }
+
+    #[test]
     fn list_markdown_in_git_repo_and_outside() {
         let tmp = TempDir::new("markdown");
         let root = tmp.path();
@@ -731,7 +761,12 @@ mod tests {
         fs::write(root.join("deleted.md"), "# del").unwrap();
         fs::write(root.join("ignored.md"), "# ign").unwrap();
         fs::write(root.join("notes.txt"), "txt").unwrap();
-        run_git_ok(root, &["add", ".gitignore", "old.md", "deleted.md"]);
+        // Dossiers cachés (skills d'outils d'IA, .github) : absents de l'onglet, suivis ou non.
+        fs::create_dir_all(root.join(".agents/skills/review")).unwrap();
+        fs::write(root.join(".agents/skills/review/SKILL.md"), "# skill").unwrap();
+        fs::create_dir_all(root.join(".github")).unwrap();
+        fs::write(root.join(".github/release-notes.md"), "# notes").unwrap();
+        run_git_ok(root, &["add", ".gitignore", "old.md", "deleted.md", ".github/release-notes.md"]);
         run_git_ok(root, &["commit", "-q", "-m", "init"]);
         fs::remove_file(root.join("deleted.md")).unwrap();
 
@@ -754,6 +789,9 @@ mod tests {
         fs::write(ng.join("node_modules/pkg/readme.md"), "skip").unwrap();
         fs::write(ng.join("target/out.md"), "skip").unwrap();
         fs::write(ng.join("docs/guide.markdown"), "ok").unwrap();
+        fs::create_dir_all(ng.join(".claude/agents")).unwrap();
+        fs::write(ng.join(".claude/agents/reviewer.md"), "skip").unwrap();
+        fs::write(ng.join("docs/.draft.md"), "skip").unwrap();
         let md_nogit = list_markdown_files(ng, false);
         let ng_rels: Vec<&str> = md_nogit.iter().map(|m| m.rel_path.as_str()).collect();
         assert_eq!(ng_rels, vec!["docs/guide.markdown"]);

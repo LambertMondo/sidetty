@@ -78,6 +78,19 @@ def is_markdown_path(path: str) -> bool:
     return ext.lstrip(".").lower() in MD_EXTENSIONS
 
 
+def is_hidden_path(rel: str) -> bool:
+    """Chemin caché : un de ses dossiers, ou le fichier lui-même, a un nom qui commence par un point."""
+    return any(part.startswith(".") for part in rel.split("/"))
+
+
+def in_markdown_tab(rel: str) -> bool:
+    """Fichier retenu par l'onglet Markdown : extension Markdown, hors dossiers et fichiers cachés
+    (skills et agents des outils d'IA dans `.agents/` ou `.claude/`, `.github/`…), qui restent
+    ouverts depuis l'onglet Fichiers. Même règle dans tui/src/files/mod.rs
+    (`tests/fixtures/md_groups/cases.toml`)."""
+    return is_markdown_path(rel) and not is_hidden_path(rel)
+
+
 def file_stamp(path: str) -> tuple[int, int] | None:
     """Renvoie `(mtime_ns, size)` pour un fichier régulier, ou `None` s'il a disparu."""
     try:
@@ -260,7 +273,7 @@ def _list_markdown_git(project_root: str) -> list[MdFile] | None:
         if not part:
             continue
         rel = part.decode("utf-8", "replace")
-        if rel in seen or not is_markdown_path(rel):
+        if rel in seen or not in_markdown_tab(rel):
             continue
         seen.add(rel)
         full = os.path.join(project_root, rel)
@@ -310,12 +323,14 @@ def _list_markdown_walk(project_root: str) -> list[MdFile]:
                 except OSError:
                     continue
                 name = entry.name
+                if name.startswith("."):
+                    continue
                 rel = f"{rel_dir}/{name}" if rel_dir else name
                 if is_dir:
                     if name in SKIP_DIRS or depth >= MAX_WALK_DEPTH:
                         continue
                     stack.append((entry.path, rel, depth + 1))
-                elif is_markdown_path(rel):
+                elif in_markdown_tab(rel):
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -336,7 +351,8 @@ def _list_markdown_walk(project_root: str) -> list[MdFile]:
 
 
 def list_markdown_files(project_root: str, is_git_repo: bool) -> list[MdFile]:
-    """Liste tous les fichiers Markdown du projet, du plus récent au plus ancien."""
+    """Liste les fichiers Markdown du projet (hors chemins cachés, voir `in_markdown_tab`), du plus
+    récent au plus ancien."""
     results = _list_markdown_git(project_root) if is_git_repo else None
     if results is None:
         results = _list_markdown_walk(project_root)

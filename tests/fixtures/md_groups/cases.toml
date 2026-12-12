@@ -1,8 +1,34 @@
-# Onglet Markdown : fichiers groupés par dossier, vérifié des deux côtés (tui/src/files/mod.rs et
-# gtk/sidetty/files/__init__.py). Racine du projet ("") d'abord, puis les dossiers par ordre alphabétique
-# (sans tenir compte des majuscules) ; dans un dossier ouvert, les fichiers par nom.
+# Onglet Markdown, vérifié des deux côtés (tui/src/files/mod.rs et gtk/sidetty/files/__init__.py).
+#
+# Fichiers retenus (`listed`) : extension Markdown (sans tenir compte des majuscules), et aucun
+# dossier ni fichier caché dans le chemin, c'est-à-dire dont le nom commence par un point : les
+# skills et agents des outils d'IA (`.agents/`, `.claude/`…) ou `.github/` ne cachent plus les
+# documents du projet. Ils restent ouverts depuis l'onglet Fichiers.
+#
+# Fichiers groupés par dossier (`case`) : racine du projet ("") d'abord, puis les dossiers par ordre
+# alphabétique (sans tenir compte des majuscules) ; dans un dossier ouvert, les fichiers par nom.
 # Un dossier est ouvert s'il est dans `expanded`, ou s'il est le seul.
 # Lignes attendues : ["dir", dossier, nombre de fichiers, ouvert] ou ["file", chemin].
+
+[listed]
+yes = [
+    "README.md",
+    "docs/guide.MARKDOWN",
+    "notes/plan.mdx",
+    "release.v2/notes.md",
+    "a/b/c/d/e.mkd",
+]
+no = [
+    ".agents/skills/review/SKILL.md",
+    ".claude/agents/reviewer.md",
+    ".github/release-notes.md",
+    "docs/.drafts/idea.md",
+    ".notes.md",
+    "docs/.draft.md",
+    "src/main.rs",
+    "README",
+    "docs/md",
+]
 
 [[case]]
 name = "dossiers fermés par défaut, un ouvert"
