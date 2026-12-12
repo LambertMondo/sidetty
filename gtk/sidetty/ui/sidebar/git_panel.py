@@ -341,16 +341,18 @@ class BranchPopover(Gtk.Popover):
         project = panel.project
         if project is None:
             return
-        current = project.status.branch if project.status else "HEAD"
+        # Noms masqués (caractères de contrôle et bidi) : la fenêtre montre le nom vu dans la liste.
+        current = display_ref(project.status.branch) if project.status and project.status.branch else "HEAD"
+        shown = display_ref(branch.name)
         repo = project.repo
         panel.window.confirm(
             tr("Fusionner la branche ?"),
-            tr("Fusionner « {branch} » dans « {current} ».", branch=branch.name, current=current),
+            tr("Fusionner « {branch} » dans « {current} ».", branch=shown, current=current),
             tr("Fusionner"),
             lambda: panel.run_git(
-                tr("Fusion de {name}", name=branch.name),
+                tr("Fusion de {name}", name=shown),
                 lambda: repo.merge(branch.name, remote=branch.remote),
-                success=tr("« {branch} » fusionnée dans « {current} »", branch=branch.name, current=current),
+                success=tr("« {branch} » fusionnée dans « {current} »", branch=shown, current=current),
                 project=project,
             ),
             destructive=False,
@@ -363,19 +365,20 @@ class BranchPopover(Gtk.Popover):
         if project is None:
             return
         repo = project.repo
+        shown = display_ref(branch.name)
         body = (
-            tr("La branche locale « {name} » sera supprimée.", name=branch.name)
+            tr("La branche locale « {name} » sera supprimée.", name=shown)
             if branch.merged
-            else tr("La branche locale « {name} » sera supprimée (git refusera si elle n'est pas fusionnée).", name=branch.name)
+            else tr("La branche locale « {name} » sera supprimée (git refusera si elle n'est pas fusionnée).", name=shown)
         )
         panel.window.confirm(
             tr("Supprimer la branche ?"),
             body,
             tr("Supprimer"),
             lambda: panel.run_git(
-                tr("Suppression de {name}", name=branch.name),
+                tr("Suppression de {name}", name=shown),
                 lambda: repo.delete_branch(branch.name),
-                success=tr("Branche « {name} » supprimée", name=branch.name),
+                success=tr("Branche « {name} » supprimée", name=shown),
                 project=project,
             ),
         )

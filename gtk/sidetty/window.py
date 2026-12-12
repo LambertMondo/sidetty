@@ -722,10 +722,11 @@ class SidettyWindow(Adw.ApplicationWindow):
         running = sorted(set(view.running_processes())) if view else []
         agents = getattr(project, "active_agents", 0)
         repo = project.repo
+        shown = display_ref(name)
 
         def switch():
             func = (lambda: repo.switch_remote(name)) if remote else (lambda: repo.switch(name))
-            self.git_panel.run_git(tr("Basculer sur {name}", name=name), func, project=project)
+            self.git_panel.run_git(tr("Basculer sur {name}", name=shown), func, project=project)
 
         if not running and not agents:
             switch()
@@ -2431,7 +2432,7 @@ class SidettyWindow(Adw.ApplicationWindow):
 
         self.confirm(
             tr("Supprimer le worktree {name} ?", name=project.name),
-            tr("Le dossier {path} sera effacé. La branche {branch} est conservée.", path=shorten_home(project.path), branch=branch),
+            tr("Le dossier {path} sera effacé. La branche {branch} est conservée.", path=shorten_home(project.path), branch=display_ref(branch)),
             tr("Supprimer"),
             after_first_confirm,
         )

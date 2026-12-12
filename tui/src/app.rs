@@ -6119,7 +6119,7 @@ impl App {
         let Some(main_repo) = project.worktree_of.clone() else { return };
         let path = project.path.clone();
         let name = project.name.clone();
-        let branch = project.status.as_ref().and_then(|s| s.branch.clone()).unwrap_or_else(|| "HEAD".into());
+        let branch = project.status.as_ref().and_then(|s| s.branch.as_deref()).map(git::display_ref).unwrap_or_else(|| "HEAD".into());
         self.set_modal(Modal::Confirm {
             title: i18n::trf("Supprimer le worktree {name} ?", &[("name", &name)]),
             body: i18n::trf(
@@ -6910,10 +6910,17 @@ impl App {
                     }
                     KeyCode::Char('f') if ctrl => {
                         if let Some(branch) = visible.get(selected).filter(|b| !b.current) {
-                            let current = self.project().and_then(|p| p.status.as_ref()).and_then(|s| s.branch.clone()).unwrap_or("HEAD".into());
+                            // Noms masqués (caractères de contrôle et bidi) : la fenêtre montre le nom vu dans la liste.
+                            let current = self
+                                .project()
+                                .and_then(|p| p.status.as_ref())
+                                .and_then(|s| s.branch.as_deref())
+                                .map(git::display_ref)
+                                .unwrap_or_else(|| "HEAD".into());
+                            let shown = git::display_ref(&branch.name);
                             self.modal = Modal::Confirm {
                                 title: i18n::tr("Fusionner la branche ?").into(),
-                                body: i18n::trf("Fusionner « {branch} » dans « {current} ».", &[("branch", &branch.name), ("current", &current)]),
+                                body: i18n::trf("Fusionner « {branch} » dans « {current} ».", &[("branch", &shown), ("current", &current)]),
                                 action: Pending::Merge { name: branch.name.clone(), remote: branch.remote },
                             };
                             return;
@@ -6921,12 +6928,13 @@ impl App {
                     }
                     KeyCode::Char('d') if ctrl => {
                         if let Some(branch) = visible.get(selected).filter(|b| !b.current && !b.remote) {
+                            let shown = git::display_ref(&branch.name);
                             let body = if branch.merged {
-                                i18n::trf("La branche locale « {name} » sera supprimée.", &[("name", &branch.name)])
+                                i18n::trf("La branche locale « {name} » sera supprimée.", &[("name", &shown)])
                             } else {
                                 i18n::trf(
                                     "La branche locale « {name} » sera supprimée (git refusera si elle n'est pas fusionnée).",
-                                    &[("name", &branch.name)],
+                                    &[("name", &shown)],
                                 )
                             };
                             self.modal = Modal::Confirm {
@@ -7278,13 +7286,15 @@ impl App {
             Pending::ClosePane(id) => self.close_pane(id, false),
             Pending::CloseTab(index) => self.close_tab(index, false),
             Pending::Merge { name, remote } => {
-                let msg = i18n::trf("« {name} » fusionnée", &[("name", &name)]);
-                let desc = i18n::trf("Fusion de {name}", &[("name", &name)]);
+                let shown = git::display_ref(&name);
+                let msg = i18n::trf("« {name} » fusionnée", &[("name", &shown)]);
+                let desc = i18n::trf("Fusion de {name}", &[("name", &shown)]);
                 self.git_op(&desc, Some(msg), false, move |r| r.merge(&name, remote));
             }
             Pending::DeleteBranch(name) => {
-                let msg = i18n::trf("Branche « {name} » supprimée", &[("name", &name)]);
-                let desc = i18n::trf("Suppression de {name}", &[("name", &name)]);
+                let shown = git::display_ref(&name);
+                let msg = i18n::trf("Branche « {name} » supprimée", &[("name", &shown)]);
+                let desc = i18n::trf("Suppression de {name}", &[("name", &shown)]);
                 self.git_op(&desc, Some(msg), false, move |r| r.delete_branch(&name));
             }
             Pending::AbortOperation(op) => {
