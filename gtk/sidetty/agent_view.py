@@ -469,7 +469,7 @@ class AgentView(Gtk.Box):
                 md_src = "\n".join(src_lines[: agent_mod.PROMPT_COLLAPSE_LINES])
             else:
                 md_src = entry.text
-            md_view.render_markdown_to_buffer(buf, md_mod.parse(md_src), append=True)
+            md_view.render_markdown_to_buffer(buf, md_mod.parse(md_src), append=True, columns=md_view.markdown_columns(self.view))
             if is_long:
                 if self._prompts_expanded:
                     hint = tr("e : replier")
@@ -495,7 +495,7 @@ class AgentView(Gtk.Box):
                     else:
                         self._insert_styled(raw_line, ["agent-thinking", "agent-indent"])
         elif kind == "text":
-            md_view.render_markdown_to_buffer(buf, md_mod.parse(entry.text), append=True)
+            md_view.render_markdown_to_buffer(buf, md_mod.parse(entry.text), append=True, columns=md_view.markdown_columns(self.view))
         elif kind == "tool":
             lines = entry.text.split("\n")
             first = lines[0] if lines else ""

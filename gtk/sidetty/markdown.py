@@ -1263,3 +1263,89 @@ def parse(src: str) -> list[dict]:
     refs: dict[str, str] = {}
     raw_blocks = _parse_blocks(lines, refs, allow_frontmatter=True)
     return _resolve_inlines(raw_blocks, refs)
+
+
+# --------------------------------------------------------------------------- #
+# Tableaux : largeur des colonnes et retour à la ligne dans les cellules
+# --------------------------------------------------------------------------- #
+
+
+def display_width(text: str) -> int:
+    """Largeur approximative en colonnes (caractères larges CJK/emojis = 2) pour aligner les tableaux."""
+    w = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        ea = unicodedata.east_asian_width(ch)
+        w += 2 if ea in ("W", "F") else 1
+    return w
+
+
+def table_column_widths(natural: list[int], width: int | None) -> list[int]:
+    """Largeur de chaque colonne d'un tableau : la largeur naturelle, puis on réduit la plus large
+    tant que le tableau dépasse `width` colonnes (même règle que la version terminal)."""
+    col_w = [max(1, w) for w in natural]
+    if not width:
+        return col_w
+
+    def total() -> int:
+        return sum(col_w) + 3 * max(0, len(col_w) - 1)
+
+    while col_w and total() > width:
+        idx = max(range(len(col_w)), key=lambda i: col_w[i])
+        if col_w[idx] <= 3:
+            break
+        col_w[idx] -= 1
+    return col_w
+
+
+def wrap_segments(segs: list[tuple[str, list[str]]], width: int) -> list[list[tuple[str, list[str]]]]:
+    """Coupe les segments `(texte, [tags])` d'une cellule en lignes de `width` colonnes au plus :
+    retour à la ligne entre les mots, comme un paragraphe, et coupure d'un mot trop long."""
+    width = max(1, width)
+    words: list[list[tuple[str, list[str]]]] = []
+    word: list[tuple[str, list[str]]] = []
+    for text, tags in segs:
+        for ch in text:
+            if ch == " ":
+                if word:
+                    words.append(word)
+                    word = []
+            else:
+                word.append((ch, tags))
+    if word:
+        words.append(word)
+
+    lines: list[list[tuple[str, list[str]]]] = [[]]
+    line_w = 0
+    for word in words:
+        word_w = sum(display_width(ch) for ch, _ in word)
+        line = lines[-1]
+        if line and line_w + 1 + word_w <= width:
+            # L'espace garde le style des mots qu'il sépare s'ils ont le même (lien, code…).
+            space_tags = word[0][1] if line[-1][1] == word[0][1] else []
+            line.append((" ", space_tags))
+            line.extend(word)
+            line_w += 1 + word_w
+            continue
+        if line:
+            lines.append([])
+            line_w = 0
+        for ch, tags in word:
+            cw = display_width(ch)
+            if line_w and line_w + cw > width:
+                lines.append([])
+                line_w = 0
+            lines[-1].append((ch, tags))
+            line_w += cw
+
+    result = []
+    for chars in lines:
+        merged: list[tuple[str, list[str]]] = []
+        for ch, tags in chars:
+            if merged and merged[-1][1] == tags:
+                merged[-1] = (merged[-1][0] + ch, tags)
+            else:
+                merged.append((ch, tags))
+        result.append(merged)
+    return result

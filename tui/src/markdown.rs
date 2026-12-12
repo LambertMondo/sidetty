@@ -997,26 +997,36 @@ fn render_table(align: &[Align], head: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]
     }
 
     let dim_style = Style::new().fg(DIM);
-    let render_row = |cells: &[Vec<(String, Style)>]| -> Line<'static> {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        for c in 0..ncols {
-            if c > 0 {
-                spans.push(Span::styled(" │ ", dim_style));
-            }
-            let target = col_w[c];
-            let (mut cell_spans, used) = truncate_runs(&cells[c], target);
-            let pad = target.saturating_sub(used);
-            let a = align.get(c).copied().unwrap_or(Align::None);
-            match a {
-                Align::Right => {
-                    if pad > 0 {
-                        spans.push(Span::raw(" ".repeat(pad)));
+    // Une rangée du tableau : le texte trop long d'une cellule passe à la ligne dans sa colonne,
+    // et la rangée prend la hauteur de sa cellule la plus haute.
+    let render_row = |cells: &[Vec<(String, Style)>]| -> Vec<Line<'static>> {
+        let wrapped: Vec<Vec<(Vec<Span<'static>>, usize)>> = (0..ncols)
+            .map(|c| {
+                wrap_runs(&cells[c], col_w[c])
+                    .into_iter()
+                    .map(|line| {
+                        let w = line.width();
+                        (line.spans, w)
+                    })
+                    .collect()
+            })
+            .collect();
+        let height = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        (0..height)
+            .map(|i| {
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                for c in 0..ncols {
+                    if c > 0 {
+                        spans.push(Span::styled(" │ ", dim_style));
                     }
-                    spans.append(&mut cell_spans);
-                }
-                Align::Center => {
-                    let left = pad / 2;
-                    let right = pad - left;
+                    let target = col_w[c];
+                    let (mut cell_spans, used) = wrapped[c].get(i).cloned().unwrap_or_default();
+                    let pad = target.saturating_sub(used);
+                    let (left, right) = match align.get(c).copied().unwrap_or(Align::None) {
+                        Align::Right => (pad, 0),
+                        Align::Center => (pad / 2, pad - pad / 2),
+                        Align::None | Align::Left => (0, pad),
+                    };
                     if left > 0 {
                         spans.push(Span::raw(" ".repeat(left)));
                     }
@@ -1025,19 +1035,13 @@ fn render_table(align: &[Align], head: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]
                         spans.push(Span::raw(" ".repeat(right)));
                     }
                 }
-                Align::None | Align::Left => {
-                    spans.append(&mut cell_spans);
-                    if pad > 0 {
-                        spans.push(Span::raw(" ".repeat(pad)));
-                    }
-                }
-            }
-        }
-        clamp_line(Line::from(spans), width)
+                clamp_line(Line::from(spans), width)
+            })
+            .collect()
     };
 
     let mut out = Vec::with_capacity(body_cells.len() + 2);
-    out.push(render_row(&head_cells));
+    out.extend(render_row(&head_cells));
     let mut sep_str = String::new();
     for (c, &w) in col_w.iter().enumerate() {
         if c > 0 {
@@ -1047,7 +1051,7 @@ fn render_table(align: &[Align], head: &[Vec<Inline>], rows: &[Vec<Vec<Inline>>]
     }
     out.push(clamp_line(Line::from(Span::styled(sep_str, dim_style)), width));
     for row in &body_cells {
-        out.push(render_row(row));
+        out.extend(render_row(row));
     }
     out
 }
@@ -1281,18 +1285,34 @@ mod tests {
     }
 
     #[test]
-    fn table_shrinks_and_truncates_gracefully() {
+    fn table_cells_wrap_instead_of_truncating() {
         let blocks = parse("| Colonne très longue | Deuxième colonne | Troisième |\n|---|---:|:---:|\n| valeur très longue ici | 42 | centre |");
         for w in [6, 12, 20, 40] {
             let lines = render(&blocks, w);
-            assert_eq!(lines.len(), 3);
+            assert!(lines.len() >= 3);
             for line in &lines {
                 assert!(line.width() <= w, "table W={w} dépasse : {line:?}");
             }
         }
-        let narrow = render(&blocks, 25);
-        let row_text: String = narrow[2].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(row_text.contains('…'), "troncature attendue : {row_text:?}");
+        // Assez large : une ligne par rangée, comme avant.
+        assert_eq!(render(&blocks, 80).len(), 3);
+
+        // Étroit : le texte passe à la ligne dans sa colonne, sans « … » et sans rien perdre.
+        let narrow = render(&blocks, 32);
+        let texts: Vec<String> = narrow.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        assert!(narrow.len() > 3, "retour à la ligne attendu : {texts:?}");
+        assert!(texts.iter().all(|t| !t.contains('…')), "pas de troncature : {texts:?}");
+        let first_col: Vec<String> = texts.iter().map(|t| t.split('│').next().unwrap_or("").trim().to_string()).collect();
+        let sep = texts.iter().position(|t| t.contains('┼')).unwrap();
+        assert_eq!(first_col[..sep].join(" "), "Colonne très longue");
+        assert_eq!(first_col[sep + 1..].join(" "), "valeur très longue ici");
+        for t in &texts {
+            assert!(t.width() <= 32);
+        }
+        // Les séparateurs de colonnes restent alignés sur toutes les lignes.
+        let bar = |t: &String| t.find(['│', '┼']).map(|i| t[..i].width());
+        let first_bar = bar(&texts[0]);
+        assert!(texts.iter().all(|t| bar(t) == first_bar), "colonnes désalignées : {texts:?}");
     }
 
     #[test]

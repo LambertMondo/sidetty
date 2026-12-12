@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import unicodedata
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
@@ -18,15 +17,10 @@ RELOAD_INTERVAL_SECS = 1
 BULLETS = ("•", "◦", "▪")
 
 
-def _display_width(text: str) -> int:
-    """Largeur approximative en colonnes (caractères larges CJK/emojis = 2) pour aligner les tables."""
-    w = 0
-    for ch in text:
-        if unicodedata.combining(ch):
-            continue
-        ea = unicodedata.east_asian_width(ch)
-        w += 2 if ea in ("W", "F") else 1
-    return w
+# Largeur d'affichage et coupe des tableaux : fonctions pures dans `markdown.py` (testées sans GTK).
+_display_width = md_mod.display_width
+table_column_widths = md_mod.table_column_widths
+wrap_segments = md_mod.wrap_segments
 
 
 def _cell_plain_segments(inlines: list[dict]) -> list[tuple[str, list[str]]]:
@@ -67,6 +61,21 @@ def _cell_plain_segments(inlines: list[dict]) -> list[tuple[str, list[str]]]:
         segs.append((t, _inline_tags(cur)))
         i += 1
     return segs
+
+
+def markdown_columns(view: Gtk.TextView) -> int | None:
+    """Nombre de colonnes à chasse fixe visibles dans `view` (pour couper les tableaux), ou
+    `None` tant que la vue n'a pas de taille."""
+    width = view.get_width() - view.get_left_margin() - view.get_right_margin()
+    if width <= 0:
+        return None
+    layout = view.create_pango_layout("M" * 20)
+    layout.set_font_description(Pango.FontDescription.from_string("monospace"))
+    char_px = layout.get_pixel_size()[0] / 20
+    if char_px <= 0:
+        return None
+    # Une colonne de marge : l'estimation de la police ne doit pas faire déborder le tableau.
+    return max(10, int(width / char_px) - 1)
 
 
 def _inline_tags(item: dict) -> list[str]:
@@ -169,8 +178,11 @@ def apply_markdown_theme(buf: Gtk.TextBuffer, dark: bool) -> None:
                 tag.set_property(key, value)
 
 
-def render_markdown_to_buffer(buf: Gtk.TextBuffer, blocks: list[dict], *, append: bool = False) -> None:
-    """Remplit (ou complète si `append=True`) `buf` avec le rendu Markdown du modèle commun."""
+def render_markdown_to_buffer(
+    buf: Gtk.TextBuffer, blocks: list[dict], *, append: bool = False, columns: int | None = None
+) -> None:
+    """Remplit (ou complète si `append=True`) `buf` avec le rendu Markdown du modèle commun.
+    `columns` : largeur visible en colonnes ; le texte des cellules de tableau y passe à la ligne."""
     if not append:
         buf.set_text("")
     start_offset = buf.get_end_iter().get_offset()
@@ -246,9 +258,18 @@ def render_markdown_to_buffer(buf: Gtk.TextBuffer, blocks: list[dict], *, append
         def segs_width(segs):
             return sum(_display_width(t) for t, _ in segs)
 
-        col_w = [max([1, segs_width(head_segs[c])] + [segs_width(r[c]) for r in body_segs]) for c in range(ncols)]
+        natural = [max([1, segs_width(head_segs[c])] + [segs_width(r[c]) for r in body_segs]) for c in range(ncols)]
+        avail = columns - _display_width(quote_prefix) if columns else None
+        col_w = table_column_widths(natural, avail)
 
         def emit_row(cells, is_head: bool) -> None:
+            # Le texte trop long d'une cellule passe à la ligne dans sa colonne ; la rangée prend
+            # la hauteur de sa cellule la plus haute.
+            wrapped = [wrap_segments(cells[c], col_w[c]) for c in range(ncols)]
+            for i in range(max(len(w) for w in wrapped)):
+                emit_line([w[i] if i < len(w) else [] for w in wrapped], is_head)
+
+        def emit_line(cells, is_head: bool) -> None:
             line_start = buf.get_end_iter().get_offset()
             if quote_prefix:
                 insert_styled(quote_prefix, ["quote-bar"])
@@ -534,6 +555,10 @@ class PreviewPanel(Gtk.Box):
 
         self.scroller = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
         self.scroller.set_child(self.view)
+        # Largeur changée : les tableaux Markdown sont recoupés à la nouvelle largeur.
+        self._md_columns = None
+        self._md_relayout_id = 0
+        self.scroller.get_hadjustment().connect("notify::page-size", self._on_width_changed)
 
         self.append(header)
         self.append(self.scroller)
@@ -773,7 +798,8 @@ class PreviewPanel(Gtk.Box):
             if data.is_markdown and blocks is not None:
                 self._last_blocks = blocks
                 self.view.set_monospace(False)
-                render_markdown_to_buffer(self.buffer, blocks)
+                self._md_columns = markdown_columns(self.view)
+                render_markdown_to_buffer(self.buffer, blocks, columns=self._md_columns)
             else:
                 self._last_blocks = None
                 self.view.set_monospace(True)
@@ -810,6 +836,30 @@ class PreviewPanel(Gtk.Box):
             self.view.set_monospace(False)
             self.buffer.set_text(data.message)
             self.buffer.apply_tag_by_name("error", self.buffer.get_start_iter(), self.buffer.get_end_iter())
+
+    def _on_width_changed(self, *_args) -> None:
+        if self._md_relayout_id:
+            GLib.source_remove(self._md_relayout_id)
+        self._md_relayout_id = GLib.timeout_add(120, self._relayout_markdown)
+
+    def _relayout_markdown(self) -> bool:
+        self._md_relayout_id = 0
+        if not self._is_markdown or self._last_blocks is None:
+            return False
+        columns = markdown_columns(self.view)
+        if columns == self._md_columns:
+            return False
+        self._md_columns = columns
+        vadj = self.scroller.get_vadjustment()
+        ratio = vadj.get_value() / max(1.0, vadj.get_upper() - vadj.get_page_size())
+        render_markdown_to_buffer(self.buffer, self._last_blocks, columns=columns)
+
+        def restore() -> bool:
+            vadj.set_value(ratio * max(0.0, vadj.get_upper() - vadj.get_page_size()))
+            return False
+
+        GLib.idle_add(restore)
+        return False
 
     def _scroll_to_line(self, line_num: int, token=None) -> bool:
         if token is not None and self._token is not token:
