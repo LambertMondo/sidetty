@@ -30,6 +30,7 @@ mod setup;
 mod state;
 mod themes;
 mod ui;
+mod update;
 mod util;
 #[cfg(feature = "window")]
 mod window;

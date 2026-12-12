@@ -41,6 +41,8 @@ pub struct Settings {
     pub diff_side_by_side: bool,
     pub commands: Vec<UserCommand>,
     pub worktree_prefill: Option<String>,
+    /// Vérifie une fois par jour si une nouvelle version est publiée.
+    pub check_updates: bool,
 }
 
 /// Commande personnalisée déclarée dans `[[commands]]` (`config.toml`).
@@ -105,6 +107,7 @@ impl Default for Settings {
             diff_side_by_side: true,
             commands: Vec::new(),
             worktree_prefill: None,
+            check_updates: true,
         }
     }
 }
@@ -377,6 +380,10 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
         }
         Some(_) => warnings.push(i18n::tr("worktree_prefill invalide : chaîne attendue").into()),
         None => {}
+    }
+
+    if let Some(b) = table.get("check_updates").and_then(|v| v.as_bool()) {
+        settings.check_updates = b;
     }
 
     let warning = (!warnings.is_empty()).then(|| warnings.join(" ; "));
@@ -788,6 +795,14 @@ mod tests {
         assert!(warning.contains("editor"), "{warning}");
         assert!(warning.contains("bas"), "{warning}");
         assert!(warning.contains("path_links"), "{warning}");
+    }
+
+    #[test]
+    fn check_updates_setting() {
+        assert!(parse("").unwrap().0.check_updates);
+        let (s, warning) = parse("check_updates = false").unwrap();
+        assert_eq!(warning, None);
+        assert!(!s.check_updates);
     }
 
     #[test]

@@ -11,10 +11,11 @@ from . import editor as editor_mod
 from . import files as files_mod
 from . import links as links_mod
 from . import project_menu
+from . import update as update_mod
 from . import worktree as worktree_mod
 from .agents_panel import AgentsPanel
 from .command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, busy_burst_ended, format_duration
-from .config import safe_float, safe_int
+from .config import CONFIG_DIR, safe_float, safe_int
 from .git_panel import GitPanel
 from .gitrepo import GitError, Repo
 from .i18n import tr
@@ -317,6 +318,9 @@ class SidettyWindow(Adw.ApplicationWindow):
         # doit prendre sa place.
         self._pending_editor_target = None
         self._hints = None
+        # Nouvelle version publiée : (version, url), ou None.
+        self._update_release = None
+        self._update_checking = False
 
         width, height = 1300, 820
         raw_size = self.state.get("window_size", [1300, 820])
@@ -343,6 +347,9 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.connect("notify::is-active", self._on_active_changed)
         Adw.StyleManager.get_default().connect("notify::dark", self._on_theme_changed)
         GLib.timeout_add_seconds(1, self._tick_activity)
+        if self.settings.get("check_updates", True):
+            GLib.idle_add(lambda: (self._check_updates(), False)[1])
+            GLib.timeout_add_seconds(update_mod.CHECK_INTERVAL, lambda: (self._check_updates(), True)[1])
 
         raw_projects = self.state.get("projects", [])
         if isinstance(raw_projects, list):
@@ -471,7 +478,11 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._apply_collapsed_cards()
 
         self.toast_overlay = Adw.ToastOverlay()
-        self.toast_overlay.set_child(self.paned)
+        overlay = Gtk.Overlay()
+        overlay.set_child(self.paned)
+        self.update_popup = self._build_update_popup()
+        overlay.add_overlay(self.update_popup)
+        self.toast_overlay.set_child(overlay)
         toolbar = Adw.ToolbarView()
         toolbar.add_top_bar(header)
         toolbar.set_content(self.toast_overlay)
@@ -1941,8 +1952,15 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Affichage : thème…"), "", act("win.theme-menu")),
             (tr("Réglages : assistant de configuration…"), "", act("win.setup-assistant")),
             (tr("Aide : raccourcis clavier"), tr("Alt+Maj+H"), act("win.shortcuts")),
-            (tr("Quitter sidetty"), tr("Alt+Maj+Q"), lambda: self.close()),
         ]
+        if self._update_release is not None:
+            version = self._update_release[0]
+            entries += [
+                (tr("Mise à jour : installer sidetty {version}", version=version), "", self._install_update),
+                (tr("Mise à jour : nouveautés de sidetty {version}", version=version), "", self._open_update_notes),
+                (tr("Mise à jour : ignorer la version {version}", version=version), "", self._skip_update),
+            ]
+        entries.append((tr("Quitter sidetty"), tr("Alt+Maj+Q"), lambda: self.close()))
         return entries
 
     def show_palette(self):
@@ -2391,6 +2409,122 @@ class SidettyWindow(Adw.ApplicationWindow):
                 terminal.set_font_scale(self.zoom)
         self.state.set("zoom", self.zoom)
         self.save_state()
+
+    # -- mises à jour ------------------------------------------------------- #
+
+    def _build_update_popup(self):
+        """Bulle « nouvelle version » en bas à droite : texte, boutons, et × pour la fermer
+        jusqu'au prochain lancement (la palette garde les commandes)."""
+        popup = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.END, valign=Gtk.Align.END)
+        popup.add_css_class("card")
+        popup.add_css_class("update-popup")
+        for side in ("start", "end", "top", "bottom"):
+            getattr(popup, f"set_margin_{side}")(12)
+        popup.set_visible(False)
+        header = Gtk.Box(spacing=8)
+        title = Gtk.Label(label=tr("Mise à jour"), xalign=0, hexpand=True)
+        title.add_css_class("heading")
+        close = Gtk.Button(icon_name="window-close-symbolic", tooltip_text=tr("Fermer"))
+        close.add_css_class("flat")
+        close.add_css_class("circular")
+        close.connect("clicked", lambda *_: popup.set_visible(False))
+        header.append(title)
+        header.append(close)
+        self._update_label = Gtk.Label(xalign=0, wrap=True, max_width_chars=48)
+        buttons = Gtk.Box(spacing=6)
+        self._update_install_button = Gtk.Button(label=tr("Installer"))
+        self._update_install_button.add_css_class("suggested-action")
+        self._update_install_button.connect("clicked", lambda *_: self._install_update())
+        notes = Gtk.Button(label=tr("Nouveautés"))
+        notes.connect("clicked", lambda *_: self._open_update_notes())
+        skip = Gtk.Button(label=tr("Ignorer cette version"))
+        skip.add_css_class("flat")
+        skip.connect("clicked", lambda *_: self._skip_update())
+        for button in (self._update_install_button, notes, skip):
+            buttons.append(button)
+        for widget in (header, self._update_label, buttons):
+            widget.set_margin_start(12)
+            widget.set_margin_end(12)
+            popup.append(widget)
+        header.set_margin_top(8)
+        buttons.set_margin_bottom(12)
+        return popup
+
+    def _check_updates(self):
+        """Montre la version connue (cache), puis, au plus une fois par jour, interroge GitHub
+        hors du fil de l'interface."""
+        from . import __version__
+
+        if self._update_checking:
+            return
+        path = update_mod.cache_path(CONFIG_DIR)
+        cache = update_mod.load_cache(path)
+        found = update_mod.pending(cache, __version__)
+        if found is not None:
+            self._show_update(found)
+        if not update_mod.due(cache, int(time.time())):
+            return
+        self._update_checking = True
+
+        def done(release, error):
+            self._update_checking = False
+            cache = update_mod.load_cache(path)
+            update_mod.record(cache, release if error is None else None, int(time.time()))
+            update_mod.save_cache(path, cache)
+            found = update_mod.pending(cache, __version__)
+            if found is not None:
+                self._show_update(found)
+
+        run_async(lambda: update_mod.fetch(__version__), done)
+
+    def _show_update(self, release):
+        from . import __version__
+
+        if self._update_release == tuple(release):
+            return
+        self._update_release = tuple(release)
+        self._update_label.set_label(
+            tr("sidetty {version} est disponible (version actuelle : {current}).", version=release[0], current=__version__)
+        )
+        self._update_install_button.set_visible(self._update_command() is not None)
+        self.update_popup.set_visible(True)
+
+    def _update_command(self):
+        return update_mod.install_command(os.path.dirname(os.path.abspath(__file__)))
+
+    def _open_update_notes(self):
+        if self._update_release is not None:
+            Gtk.UriLauncher.new(self._update_release[1]).launch(self, None, None, None)
+
+    def _skip_update(self):
+        if self._update_release is None:
+            return
+        version = self._update_release[0]
+        path = update_mod.cache_path(CONFIG_DIR)
+        cache = update_mod.load_cache(path)
+        cache["skipped"] = version
+        update_mod.save_cache(path, cache)
+        self._update_release = None
+        self.update_popup.set_visible(False)
+        self.toast(tr("Version {version} ignorée", version=version))
+
+    def _install_update(self):
+        if self._update_release is None:
+            return
+        version = self._update_release[0]
+        cmd = self._update_command()
+        if cmd is None:
+            self._open_update_notes()
+            return
+        view = self.current_view()
+        if self.active is None or view is None:
+            self.toast(tr("Pour mettre à jour sidetty, lance dans un terminal : {cmd}", cmd=cmd))
+            return
+        view.new_tab(
+            view.project_dir(), save=False, initial_input=cmd, custom_name=tr("Mettre à jour sidetty {version}", version=version)
+        )
+        self.update_popup.set_visible(False)
+        self.toast(tr("Appuie sur Entrée dans ce terminal pour installer la mise à jour, puis redémarre sidetty."))
 
     # -- dialogues et notifications ---------------------------------------- #
 

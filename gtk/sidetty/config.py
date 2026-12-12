@@ -90,6 +90,8 @@ DEFAULT_SETTINGS = {
     "commands": [],
     # Commande préremplie (sans Entrée) dans le premier terminal d'un worktree créé.
     "worktree_prefill": None,
+    # Vérifier une fois par jour si une nouvelle version est publiée.
+    "check_updates": True,
 }
 
 
@@ -259,6 +261,8 @@ def load_settings(config_dir=None):
     else:
         print(tr("worktree_prefill invalide : chaîne attendue"), file=sys.stderr)
         settings["worktree_prefill"] = None
+    if not isinstance(settings.get("check_updates"), bool):
+        settings["check_updates"] = DEFAULT_SETTINGS["check_updates"]
     if not settings.get("font"):
         settings["font"] = system_monospace_font()
     return settings

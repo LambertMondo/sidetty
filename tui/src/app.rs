@@ -42,6 +42,7 @@ use crate::search::{self, Engine as SearchEngine, Match as SearchMatch, SearchRe
 use crate::setup::{self, SetupAction, SetupOutcome, SetupState};
 use crate::state::{self, Session, SessionTab, State};
 use crate::ui;
+use crate::update::{self, Release};
 use crate::util;
 use crate::worktree::{self, AddMode, ProjectRow, Worktree};
 
@@ -88,6 +89,28 @@ pub enum AppEvent {
     HelixProgress(u64, editor::HelixProgress),
     /// Fin du téléchargement de Helix par sidetty : chemin de `hx`, ou message d'erreur.
     HelixDownloaded(u64, Result<PathBuf, String>),
+    /// Réponse de la vérification des mises à jour (`None` : échec, réessai le lendemain).
+    UpdateChecked(Option<Release>),
+}
+
+/// Nouvelle version publiée : bulle dans le coin et commandes de la palette.
+#[derive(Default)]
+pub struct UpdateState {
+    pub release: Option<Release>,
+    /// Bulle affichée (fermée par ×, revient au prochain lancement).
+    pub popup: bool,
+    checking: bool,
+    /// Dernière vérification lancée (`None` : jamais, pas de nouvelle vérification périodique).
+    last_check: Option<Instant>,
+}
+
+/// Boutons de la bulle de mise à jour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UpdateButton {
+    Install,
+    Notes,
+    Skip,
+    Close,
 }
 
 pub enum FilesMsg {
@@ -819,6 +842,10 @@ pub enum Action {
     /// Fenêtre borderless : réduire, maximiser ou restaurer.
     WindowMinimize,
     WindowMaximize,
+    /// Nouvelle version : installer, voir les nouveautés, ignorer cette version.
+    UpdateInstall,
+    UpdateNotes,
+    UpdateSkip,
 }
 
 /// Demande de l'application à la fenêtre native (traitée par `window::WindowApp`).
@@ -976,6 +1003,8 @@ pub struct HitMap {
     pub setup_items: Vec<(usize, Rect)>,
     pub setup_actions: Vec<(SetupAction, Rect)>,
     pub helix_buttons: Vec<(HelixButton, Rect)>,
+    pub update_buttons: Vec<(UpdateButton, Rect)>,
+    pub update_rect: Option<Rect>,
     pub scroll_badges: Vec<(PaneId, Rect)>,
     pub search_bar: Option<Rect>,
 }
@@ -1067,6 +1096,7 @@ pub struct App {
     last_viewer_check: Instant,
     last_cmd_watch: Instant,
     last_tab_click: Option<(usize, Instant)>,
+    pub update: UpdateState,
 }
 
 impl App {
@@ -1151,6 +1181,7 @@ impl App {
             last_viewer_check: now,
             last_cmd_watch: now,
             last_tab_click: None,
+            update: UpdateState::default(),
         };
         if agents_enabled {
             let dir = agents::agents_dir();
@@ -1190,6 +1221,9 @@ impl App {
             app.open_setup(true);
         }
         app.reported_focus = app.focused_pane();
+        if !cfg!(test) {
+            app.start_update_check();
+        }
         app
     }
 
@@ -2942,6 +2976,96 @@ impl App {
         self.dirty = true;
     }
 
+    // ------------------------------------------------------------------ //
+    // Mises à jour
+    // ------------------------------------------------------------------ //
+
+    /// Montre la version connue (cache) puis, au plus une fois par jour, interroge GitHub
+    /// hors du fil de l'interface (`check_updates = false` : jamais).
+    fn start_update_check(&mut self) {
+        if !self.settings.check_updates || self.update.checking {
+            return;
+        }
+        self.update.last_check = Some(Instant::now());
+        let cache = update::load_cache(&update::cache_path());
+        if let Some(release) = update::pending(&cache, env!("CARGO_PKG_VERSION")) {
+            self.show_update(release);
+        }
+        if !update::due(&cache, util::now_secs()) {
+            return;
+        }
+        self.update.checking = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(AppEvent::UpdateChecked(update::fetch().ok()));
+        });
+    }
+
+    fn update_checked(&mut self, release: Option<Release>) {
+        self.update.checking = false;
+        let path = update::cache_path();
+        let mut cache = if self.persist { update::load_cache(&path) } else { update::Cache::default() };
+        update::record(&mut cache, release.as_ref(), util::now_secs());
+        if self.persist {
+            update::save_cache(&path, &cache);
+        }
+        if let Some(release) = update::pending(&cache, env!("CARGO_PKG_VERSION")) {
+            self.show_update(release);
+        }
+    }
+
+    fn show_update(&mut self, release: Release) {
+        if self.update.release.as_ref() != Some(&release) {
+            self.update.release = Some(release);
+            self.update.popup = true;
+            self.dirty = true;
+        }
+    }
+
+    /// Commande d'installation de la nouvelle version, selon la façon dont sidetty est installé.
+    pub fn update_install_command(&self) -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        let exe = exe.canonicalize().unwrap_or(exe);
+        update::install_command(&exe, &util::home_dir(), editor::in_path, update::dir_writable)
+    }
+
+    pub fn update_button(&mut self, button: UpdateButton) {
+        let Some(release) = self.update.release.clone() else { return };
+        self.dirty = true;
+        match button {
+            UpdateButton::Close => self.update.popup = false,
+            UpdateButton::Notes => self.open_uri(&release.url),
+            UpdateButton::Skip => {
+                if self.persist {
+                    let path = update::cache_path();
+                    let mut cache = update::load_cache(&path);
+                    cache.skipped = Some(release.version.clone());
+                    update::save_cache(&path, &cache);
+                }
+                self.update.release = None;
+                self.update.popup = false;
+                self.toast(i18n::trf("Version {version} ignorée", &[("version", &release.version)]));
+            }
+            UpdateButton::Install => {
+                let Some(cmd) = self.update_install_command() else {
+                    self.open_uri(&release.url);
+                    return;
+                };
+                if self.active.is_none() {
+                    self.toast(i18n::trf("Pour mettre à jour sidetty, lance dans un terminal : {cmd}", &[("cmd", &cmd)]));
+                    return;
+                }
+                let name = i18n::trf("Mettre à jour sidetty {version}", &[("version", &release.version)]);
+                let Some(id) = self.new_tab_named(None, Some(name), false) else { return };
+                if let Some(pane) = self.panes.get(&id) {
+                    pane.write(cmd.into_bytes());
+                }
+                self.update.popup = false;
+                self.toast(i18n::tr("Appuie sur Entrée dans ce terminal pour installer la mise à jour, puis redémarre sidetty."));
+            }
+        }
+    }
+
     fn open_uri(&mut self, uri: &str) {
         if let Err(err) = util::open_uri(uri) {
             self.toast_error(i18n::trf("Impossible d'ouvrir le lien : {err}", &[("err", &err)]));
@@ -4408,6 +4532,7 @@ impl App {
                 return;
             }
             AppEvent::Term(id, ev) => self.handle_term(id, ev),
+            AppEvent::UpdateChecked(release) => self.update_checked(release),
             AppEvent::NotificationClicked(path) => {
                 if let Some(index) = self.project_index(&path) {
                     self.activate(index);
@@ -4767,6 +4892,9 @@ impl App {
     /// Appelé régulièrement : rafraîchissements git, pastilles d'activité, messages.
     pub fn tick(&mut self) {
         let now = Instant::now();
+        if self.update.last_check.is_some_and(|t| now.duration_since(t).as_secs() >= update::CHECK_INTERVAL as u64) {
+            self.start_update_check();
+        }
         if let Modal::Setup(setup) = &self.modal {
             if setup.is_logo_animating(now) {
                 self.dirty = true;
@@ -5348,6 +5476,12 @@ impl App {
         v.push(e(i18n::tr("Affichage : thème…"), "", Action::ThemeMenu));
         v.push(e(i18n::tr("Réglages : assistant de configuration…"), "", Action::SetupAssistant));
         v.push(e(i18n::tr("Aide : raccourcis clavier"), i18n::tr("Alt+Maj+H"), Action::Help));
+        if let Some(release) = &self.update.release {
+            let version = [("version", release.version.as_str())];
+            v.push(e(i18n::trf("Mise à jour : installer sidetty {version}", &version), "", Action::UpdateInstall));
+            v.push(e(i18n::trf("Mise à jour : nouveautés de sidetty {version}", &version), "", Action::UpdateNotes));
+            v.push(e(i18n::trf("Mise à jour : ignorer la version {version}", &version), "", Action::UpdateSkip));
+        }
         v.push(e(i18n::tr("Quitter sidetty"), i18n::tr("Alt+Maj+Q"), Action::Quit));
         v
     }
@@ -5544,6 +5678,9 @@ impl App {
             Action::OpenPalette => self.open_palette(PaletteKind::Commands),
             Action::WindowMinimize => self.request_window(WindowRequest::Minimize),
             Action::WindowMaximize => self.request_window(WindowRequest::ToggleMaximize),
+            Action::UpdateInstall => self.update_button(UpdateButton::Install),
+            Action::UpdateNotes => self.update_button(UpdateButton::Notes),
+            Action::UpdateSkip => self.update_button(UpdateButton::Skip),
             Action::Quit => self.request_quit(),
             Action::SearchTerminal => self.open_search(),
             Action::RenameTab => self.open_rename_active_tab(),
@@ -7177,6 +7314,20 @@ impl App {
             }
             return;
         }
+        // Bulle de mise à jour : ses boutons, et aucun clic ne passe au terminal dessous (un
+        // glisser commencé ailleurs continue, pour ne pas bloquer une sélection en cours).
+        let pointing = matches!(
+            mouse.kind,
+            MouseEventKind::Down(_) | MouseEventKind::Moved | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+        );
+        if pointing && self.hit.update_rect.is_some_and(|r| inside(&r)) {
+            if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+                if let Some(button) = self.hit.update_buttons.iter().find(|(_, r)| inside(r)).map(|(b, _)| *b) {
+                    self.update_button(button);
+                }
+            }
+            return;
+        }
         // Bordure ou onglet en cours de déplacement.
         if let Some(mut drag) = self.drag.clone() {
             match mouse.kind {
@@ -7993,6 +8144,7 @@ pub(crate) mod tests {
             last_viewer_check: now,
             last_cmd_watch: now,
             last_tab_click: None,
+            update: UpdateState::default(),
         };
 
         let items = vec![setup::InstructionItem {
@@ -8260,6 +8412,25 @@ pub(crate) mod tests {
         assert_eq!(app.active, Some(1), "le projet actif reste le même après le retrait");
     }
 
+    #[test]
+    fn update_popup_shows_a_newer_release_and_can_be_skipped() {
+        let mut app = test_app_with_projects();
+        app.handle(AppEvent::UpdateChecked(Some(Release { version: "0.0.1".into(), url: update::release_url("0.0.1") })));
+        assert!(app.update.release.is_none(), "version plus ancienne : rien à proposer");
+        let newer = Release { version: "999.0.0".into(), url: update::release_url("999.0.0") };
+        app.handle(AppEvent::UpdateChecked(Some(newer.clone())));
+        assert_eq!(app.update.release.as_ref(), Some(&newer));
+        assert!(app.update.popup);
+        let labels: Vec<String> = app.palette_entries(PaletteKind::Commands).into_iter().map(|e| e.label).collect();
+        assert!(labels.iter().any(|l| l.contains("999.0.0")), "{labels:?}");
+        app.update_button(UpdateButton::Close);
+        assert!(!app.update.popup);
+        assert!(app.update.release.is_some(), "× ferme la bulle, la palette garde les commandes");
+        app.update_button(UpdateButton::Skip);
+        assert!(app.update.release.is_none());
+        assert!(!app.palette_entries(PaletteKind::Commands).iter().any(|e| e.label.contains("999.0.0")));
+    }
+
     pub(crate) fn test_app_with_projects() -> App {
         use std::sync::mpsc;
 
@@ -8343,6 +8514,7 @@ pub(crate) mod tests {
             last_viewer_check: now,
             last_cmd_watch: now,
             last_tab_click: None,
+            update: UpdateState::default(),
         }
     }
 

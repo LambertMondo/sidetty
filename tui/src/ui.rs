@@ -15,7 +15,7 @@ use crate::agents::{self, AgentState, EntryKind, LogEntry};
 use crate::app::{
     filter_branches, filter_entries, host_cursor_style, Action, Activity, App, Card, ContextEntry, Focus, GitTab, HelixButton,
     HelixDownload, HitMap, Modal,
-    PaletteKind, PaneModeKind, RailHit, Section, Tab, TextInput, TreeRowKind, WorktreeField,
+    PaletteKind, PaneModeKind, RailHit, Section, Tab, TextInput, TreeRowKind, UpdateButton, WorktreeField,
 };
 use crate::config::PathLinks;
 use crate::editor;
@@ -946,6 +946,64 @@ fn render_helix_download(f: &mut Frame, area: Rect, dl: Option<&HelixDownload>, 
     }
 }
 
+impl App {
+    /// Bulle « nouvelle version » en bas à droite : texte, puis boutons (installer quand la
+    /// commande est connue, nouveautés, ignorer) et × pour la fermer jusqu'au prochain lancement.
+    fn render_update_popup(&mut self, f: &mut Frame, area: Rect) {
+        let Some(release) = self.update.release.clone() else { return };
+        let text = i18n::trf(
+            "sidetty {version} est disponible (version actuelle : {current}).",
+            &[("version", &release.version), ("current", env!("CARGO_PKG_VERSION"))],
+        );
+        let mut buttons: Vec<(UpdateButton, &str)> = Vec::new();
+        if self.update_install_command().is_some() {
+            buttons.push((UpdateButton::Install, i18n::tr("Installer")));
+        }
+        buttons.push((UpdateButton::Notes, i18n::tr("Nouveautés")));
+        buttons.push((UpdateButton::Skip, i18n::tr("Ignorer cette version")));
+        let buttons_w: usize = buttons.iter().map(|(_, l)| l.width() + 2).sum::<usize>() + 2 * (buttons.len() - 1);
+        let width = (text.width().max(buttons_w) + 4) as u16;
+        if area.width < 30 || area.height < 8 {
+            return;
+        }
+        let width = width.min(area.width - 2);
+        let inner_w = width.saturating_sub(4) as usize;
+        // Retour à la ligne par mots : une ligne de marge dès que le texte ne tient pas sur une.
+        let text_lines = if text.width() <= inner_w { 1 } else { text.width().div_ceil(inner_w.max(1)) as u16 + 1 };
+        let height = text_lines + 4;
+        let rect = Rect::new(area.right() - width - 1, area.bottom().saturating_sub(height + 1), width, height);
+        self.hit.update_rect = Some(rect);
+        f.render_widget(Clear, rect);
+        let b = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(ACCENT))
+            .title(Span::styled(format!(" {} ", i18n::tr("Mise à jour")), Style::new().add_modifier(Modifier::BOLD)))
+            .title(Line::from(Span::styled(" × ", Style::new().add_modifier(Modifier::BOLD))).right_aligned());
+        let inner = b.inner(rect);
+        f.render_widget(b, rect);
+        self.hit.update_buttons.push((UpdateButton::Close, Rect::new(rect.right() - 4, rect.y, 3, 1)));
+        let text_area = Rect::new(inner.x + 1, inner.y, inner.width.saturating_sub(2), text_lines);
+        f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), text_area);
+        let y = inner.y + text_lines + 1;
+        let mut x = inner.x + 1;
+        for (i, (button, label)) in buttons.into_iter().enumerate() {
+            let label = format!(" {label} ");
+            let w = label.width() as u16;
+            if x + w > inner.right() {
+                break;
+            }
+            let style = if i == 0 {
+                Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(Color::Black).bg(Color::Gray)
+            };
+            f.buffer_mut().set_string(x, y, &label, style);
+            self.hit.update_buttons.push((button, Rect::new(x, y, w, 1)));
+            x += w + 2;
+        }
+    }
+}
+
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let w = width.min(area.width.saturating_sub(2));
     let h = height.min(area.height.saturating_sub(2));
@@ -1032,6 +1090,9 @@ impl App {
             self.render_viewer(f, viewer);
         }
         self.render_status(f, status);
+        if self.update.popup {
+            self.render_update_popup(f, body);
+        }
         self.render_modal(f, area);
         if let Some(theme) = &self.theme {
             theme.apply(f.buffer_mut());

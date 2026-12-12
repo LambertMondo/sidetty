@@ -223,6 +223,7 @@ Optional settings live in `~/.config/sidetty/config.toml` (shared by both flavou
 | `diff_side_by_side` | Both | Show diffs side by side (before \| after) when there is room (`false` = one column) | `true` |
 | `[[commands]]` | Both | Custom commands for the palette (`name`, `run`, optional `placement`: `"tab"` or `"split"`) | None |
 | `worktree_prefill` | Both | Command pre-filled without Enter in the first terminal of a newly created worktree (e.g. `"claude"`) | Unset |
+| `check_updates` | Both | Check GitHub once a day for a new release and show it in a corner (`false` = never) | `true` |
 | `font` | Both | Monospace font (e.g. `"JetBrains Mono 12"`; used by GTK and the borderless window) | System monospace |
 | `theme` | Desktop | Window theme: `"system"`, `"dark"`, or `"light"` | `"system"` |
 | `SIDETTY_NO_SETUP` | Both (env) | Any non-empty value skips the first-run setup assistant | Unset |
@@ -250,6 +251,7 @@ syntax_highlight = true        # both flavours
 helix_download = true          # both flavours
 diff_side_by_side = true       # both flavours
 # worktree_prefill = "claude"  # both flavours: pre-filled without Enter in a new worktree
+check_updates = true           # both flavours
 
 # [[commands]]
 # name = "Docker"
@@ -269,6 +271,7 @@ diff_side_by_side = true       # both flavours
 - **Project search (`rg`):** Project-wide search (`Alt+Shift+M`) uses [`ripgrep`](https://github.com/BurntSushi/ripgrep) (`rg`) if it is in your `PATH`, and falls back to `git grep` inside Git repositories. Outside a Git repository, install `rg` to search file contents.
 - **Worktrees:** A worktree is a second copy of the project on another branch, to work (or run an agent) without touching your current files. Each Git worktree opens as a sidetty project, indented with `⎇` under its main repository when open. Create, open, or remove a worktree with a right-click on the project, from the palette (`Project: new / open / remove the worktree…`) or with `Ctrl+W` in the branches window (`Enter` on a branch checked out elsewhere opens its worktree). The default folder follows `<repo>.<branch>`, removal runs `git worktree remove` without `--force` and keeps the branch.
 - **Markdown tab:** Markdown files are grouped by folder (the project root first). Click a folder, or use `→` and `←`, to open or close it; a green dot marks a file changed in the last minutes, even in a closed folder.
+- **New versions:** Once a day at most, sidetty asks GitHub for the latest release (one request, outside the interface thread; the result is kept in `~/.config/sidetty/update-check.json`). When a newer version exists, a small box in the bottom-right corner offers `Install`, `What's new` and `Skip this version`; `×` hides it until the next launch, and the same actions stay in the palette (`Update: …`). `Install` opens a terminal tab with the right command already typed, without Enter: the 1-line installer, `npm install -g sidetty` or `cargo binstall`/`cargo install` for `sidetty-tui` depending on how it was installed, `git pull` then `gtk/install.sh` for the desktop app installed from a clone. Nix and local builds only get the release notes. Set `check_updates = false` to turn the check off.
 - **Agents & docs:** Full agent launcher and file protocol specification in [docs/agents.md](docs/agents.md) ([français](docs/agents.fr.md)).
 - **Preview:** Read-only CommonMark/GFM (tables, task lists, strikethrough, YAML front matter) and syntax-coloured code (bat's engine in the terminal flavour, Pygments in the desktop app, colours from your theme; `syntax_highlight = false` turns it off). The `✎ editor (e)` button opens the file in your editor, in place of the preview: quit the editor and the preview comes back, reloaded. Files over 2 MiB and binary files are skipped.
 - **Native borderless window (`sidetty-tui`):** On a local Linux desktop (Wayland or X11, outside SSH), `sidetty-tui` opens by default in its own native titlebar-free window rendering the `ratatui` grid directly (pixel-exact procedural Box Drawing, Block Elements and Braille, system monospace or `font` from `config.toml`, native Wayland clipboard). When launched from a standalone interactive shell, it detaches (`setsid`) and closes that shell as soon as the window is ready (never closing `tmux`, an IDE terminal, SSH, Sidetty itself, or a shell with other jobs; pass `--keep-terminal` to leave it open, `--tty` to stay inside the current terminal, or build with `--no-default-features` for a pure terminal-only binary).
