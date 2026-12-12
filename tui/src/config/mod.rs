@@ -1,5 +1,9 @@
 //! Réglages utilisateur lus depuis `~/.config/sidetty/config.toml` (partagé avec la version GTK).
 
+pub mod setup;
+pub mod state;
+pub mod themes;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -48,7 +52,7 @@ pub struct Settings {
     pub nested_launch: NestedPolicy,
 }
 
-pub use crate::nested::Policy as NestedPolicy;
+pub use crate::launch::nested::Policy as NestedPolicy;
 
 /// Commande personnalisée déclarée dans `[[commands]]` (`config.toml`).
 #[derive(Clone, Debug, PartialEq, Eq)]

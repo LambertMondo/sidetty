@@ -4,7 +4,7 @@
 
 use ratatui::layout::Rect;
 
-use crate::pane::PaneId;
+use crate::terminal::pane::PaneId;
 
 pub(crate) const UNIT: u32 = 1000;
 const MIN_CELLS: u16 = 4;

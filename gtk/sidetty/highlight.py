@@ -2,7 +2,7 @@
 
 Les couleurs sont des indices de la palette du terminal (0-15) : l'aperçu suit le thème choisi
 dans sidetty. Ce sont les mêmes que dans la version terminal, qui utilise le thème « ansi » de
-bat (`tui/src/highlight.rs`), avec les commentaires en texte atténué (`DIM`) : le gris de la
+bat (`tui/src/text/highlight.rs`), avec les commentaires en texte atténué (`DIM`) : le gris de la
 palette se confond avec le fond dans certains thèmes. Ce module n'importe jamais `gi`.
 """
 

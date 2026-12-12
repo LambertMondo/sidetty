@@ -1,4 +1,4 @@
-"""Tests de sidetty.files (mêmes scénarios que tui/src/files.rs, sans gi)."""
+"""Tests de sidetty.files (mêmes scénarios que tui/src/files/mod.rs, sans gi)."""
 
 import os
 import subprocess

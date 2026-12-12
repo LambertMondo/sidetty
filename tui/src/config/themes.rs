@@ -4,7 +4,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::style::Color;
 
-const SOURCE: &str = include_str!("../assets/themes.toml");
+const SOURCE: &str = include_str!("../../assets/themes.toml");
 
 #[derive(Clone, Debug)]
 pub struct Theme {

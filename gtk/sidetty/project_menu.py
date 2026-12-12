@@ -1,6 +1,6 @@
 """Menu d'un projet (clic droit sur la liste des projets, Maj+F10 ou touche Menu).
 
-Mêmes entrées, même ordre que la version terminal (`tui/src/project_menu.rs`), vérifiés sur
+Mêmes entrées, même ordre que la version terminal (`tui/src/ui/project_menu.rs`), vérifiés sur
 `tests/fixtures/project_menu/cases.toml`. Ce module n'importe jamais `gi`.
 """
 

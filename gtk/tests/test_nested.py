@@ -10,7 +10,7 @@ from sidetty import nested
 
 
 def _ask(path, dirs, timeout=2):
-    """Côté lanceur (version terminal, `tui/src/nested.rs`) : envoie la demande, lit le choix."""
+    """Côté lanceur (version terminal, `tui/src/launch/nested.rs`) : envoie la demande, lit le choix."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(timeout)
         try:

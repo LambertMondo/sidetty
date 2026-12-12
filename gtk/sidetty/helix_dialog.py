@@ -1,7 +1,7 @@
 """Téléchargement de Helix par sidetty, avec sa fenêtre de progression.
 
 Même comportement que la fenêtre de la version terminal (`render_helix_download` dans
-`tui/src/ui.rs`) : barre de progression et étape, « Masquer » (le téléchargement continue),
+`tui/src/ui/mod.rs`) : barre de progression et étape, « Masquer » (le téléchargement continue),
 « Annuler » ; après une erreur, « Réessayer » ou « Fermer ».
 """
 

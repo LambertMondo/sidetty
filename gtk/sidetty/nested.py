@@ -2,7 +2,7 @@
 prévenir, le lanceur demande à l'instance hôte s'il doit plutôt tourner dans ce terminal.
 
 L'hôte écoute sur un socket Unix privé (dossier en 0700) et donne son chemin à ses terminaux
-dans `SIDETTY_IPC`. Le lanceur (`tui/src/nested.rs`, la version terminal : l'application de
+dans `SIDETTY_IPC`. Le lanceur (`tui/src/launch/nested.rs`, la version terminal : l'application de
 bureau, elle, ne peut s'ouvrir que dans une fenêtre) s'y connecte, envoie une ligne JSON
 `{"v":1,"dirs":["/chemin"]}` (les dossiers, montrés dans la question) et attend la réponse, une
 ligne `{"choice":"here"}` (dans ce terminal), `{"choice":"window"}` ou `{"choice":"cancel"}`.

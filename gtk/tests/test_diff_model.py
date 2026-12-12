@@ -1,4 +1,4 @@
-"""Tests du modèle de diff (mêmes cas partagés que tui/src/diff.rs, sans gi)."""
+"""Tests du modèle de diff (mêmes cas partagés que tui/src/git/diff.rs, sans gi)."""
 
 from pathlib import Path
 import tomllib

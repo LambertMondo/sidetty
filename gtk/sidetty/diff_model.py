@@ -2,7 +2,7 @@
 numéros, parties modifiées à l'intérieur des lignes, lignes appariées pour l'affichage côte à
 côte, débuts des blocs modifiés.
 
-Calculs purs, sans gi. Même logique que `tui/src/diff.rs`, vérifiée sur les mêmes données
+Calculs purs, sans gi. Même logique que `tui/src/git/diff.rs`, vérifiée sur les mêmes données
 (`tests/fixtures/diff/cases.toml`).
 """
 
@@ -323,7 +323,7 @@ def _ranges(s: str, tokens: list[tuple[int, int]], matched: list[bool]) -> list[
 # ------------------------------------------------------------------ #
 
 # Gouttière d'un côté de l'affichage côte à côte (numéro et espace) et largeur minimale du code de
-# chaque côté : en dessous, le diff reste en une colonne (mêmes valeurs que tui/src/diff_view.rs).
+# chaque côté : en dessous, le diff reste en une colonne (mêmes valeurs que tui/src/ui/diff_view.rs).
 SIDE_GUTTER = 6
 MIN_SIDE_CODE = 40
 MIN_SPLIT_COLUMNS = 2 * (SIDE_GUTTER + 1 + MIN_SIDE_CODE) + 1

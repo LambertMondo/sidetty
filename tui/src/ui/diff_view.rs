@@ -7,9 +7,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
-use crate::diff::{self, Kind, Model, SplitRow};
-use crate::highlight;
+use crate::git::diff::{self, Kind, Model, SplitRow};
 use crate::i18n;
+use crate::text::highlight;
 
 /// Largeur minimale du code de chaque côté pour passer côte à côte.
 const MIN_SIDE_CODE: usize = 40;

@@ -1,6 +1,6 @@
 """Vérification des nouvelles versions : au plus une requête par jour vers l'API des releases
 GitHub (hors du fil de l'interface), résultat gardé dans `update-check.json`, partagé avec la
-version terminal (`tui/src/update.rs`). Désactivable avec `check_updates = false`.
+version terminal (`tui/src/launch/update.rs`). Désactivable avec `check_updates = false`.
 Ce module n'importe pas GTK."""
 
 import json

@@ -272,7 +272,7 @@ pub fn download_helix(arch: &str, progress: &dyn Fn(HelixProgress), cancel: &Ato
 // ------------------------------------------------------------------ //
 
 /// Thème « sidetty » pour Helix (fichier partagé avec la version de bureau).
-pub const HELIX_THEME: &str = include_str!("../assets/helix.toml");
+pub const HELIX_THEME: &str = include_str!("../../assets/helix.toml");
 
 /// Réglages passés au Helix de sidetty (`hx -c`) quand l'utilisateur n'a pas les siens.
 pub const HELIX_CONFIG: &str = "# Helix settings used when sidetty starts the Helix it downloaded and you have no\n\

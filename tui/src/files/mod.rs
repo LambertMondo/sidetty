@@ -2,6 +2,10 @@
 //! fichiers ignorés par git, recherche de documents Markdown et lecture d'aperçu.
 //! Fonctions pures et testables, sans état d'interface.
 
+pub mod editor;
+pub mod fuzzy;
+pub mod search;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;

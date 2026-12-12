@@ -1,6 +1,9 @@
 //! Détection du mode d'exécution (fenêtre borderless native vs terminal classique),
 //! détachement en nouvelle session (`setsid`) et fermeture propre du terminal appelant.
 
+pub mod nested;
+pub mod update;
+
 #[cfg(feature = "window")]
 use std::env;
 #[cfg(feature = "window")]

@@ -1,7 +1,7 @@
 """Affichage d'un diff ou d'un commit, ouvert dans un onglet à côté des terminaux : en une
 colonne, ou côte à côte (avant | après) quand la place le permet, avec le code coloré (Pygments)
 et les parties modifiées surlignées dans les lignes. Le texte vient de `diff_model.py` ; même
-affichage que `tui/src/diff_view.rs`."""
+affichage que `tui/src/ui/diff_view.rs`."""
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 

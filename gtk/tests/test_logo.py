@@ -20,7 +20,7 @@ def _python_logo():
 
 class LogoTest(unittest.TestCase):
     def test_same_drawing_as_the_terminal_flavour(self):
-        rust = (REPO_ROOT / "tui" / "src" / "logo.rs").read_text(encoding="utf-8")
+        rust = (REPO_ROOT / "tui" / "src" / "ui" / "logo.rs").read_text(encoding="utf-8")
         block = re.search(r"const BIG: \[&str; \d+\] = \[(.*?)\];", rust, re.S).group(1)
         rust_rows = tuple(re.findall(r'"([^"]*)"', block))
         rust_split = int(re.search(r"const BIG_SPLIT: usize = (\d+);", rust).group(1))

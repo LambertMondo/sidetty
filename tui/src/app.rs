@@ -25,28 +25,28 @@ use ratatui::text::Line;
 
 use crate::agents::{self, Agent, InstructionTarget, LogEntry, LogTailer};
 use crate::config::{PathLinks, Placement, Settings};
-use crate::diff_view::{self, DiffDoc};
-use crate::editor;
+use crate::config::setup::{self, SetupAction, SetupOutcome, SetupState};
+use crate::config::state::{self, Session, SessionTab, State};
+use crate::config::themes::{self, Theme};
 use crate::files::{self, DirEntryItem, DirListing, FileStamp, MdFile, MdRow, PreviewData};
-use crate::fuzzy;
+use crate::files::editor;
+use crate::files::fuzzy;
+use crate::files::search::{self, Engine as SearchEngine, Match as SearchMatch, SearchResult};
 use crate::git::{self, Branch, Change, Commit, Group, Repo, Status};
-use crate::graph::{self, GraphRow};
+use crate::git::graph::{self, GraphRow};
+use crate::git::worktree::{self, AddMode, ProjectRow, Worktree};
 use crate::i18n;
-use crate::keys;
-use crate::layout::{Dir, Node, Sep};
-use crate::links::{self, Link, LinkKind};
-use crate::markdown::{self, Block as MdBlock};
-use crate::nested;
-use crate::themes::{self, Theme};
-use crate::pane::{Pane, PaneId, Size};
-use crate::project_menu;
-use crate::search::{self, Engine as SearchEngine, Match as SearchMatch, SearchResult};
-use crate::setup::{self, SetupAction, SetupOutcome, SetupState};
-use crate::state::{self, Session, SessionTab, State};
+use crate::launch::nested;
+use crate::launch::update::{self, Release};
+use crate::terminal::keys;
+use crate::terminal::layout::{Dir, Node, Sep};
+use crate::terminal::pane::{Pane, PaneId, Size};
+use crate::text::links::{self, Link, LinkKind};
+use crate::text::markdown::{self, Block as MdBlock};
+use crate::ui::diff_view::{self, DiffDoc};
+use crate::ui::project_menu;
 use crate::ui;
-use crate::update::{self, Release};
 use crate::util;
-use crate::worktree::{self, AddMode, ProjectRow, Worktree};
 
 const POLL_OTHERS: Duration = Duration::from_secs(30);
 const QUIET_AFTER: Duration = Duration::from_secs(4);
@@ -2627,7 +2627,7 @@ impl App {
         let title = format!("Sidetty — {}", project.name);
         let body = i18n::trf(
             "Activité terminée ({duration})",
-            &[("duration", &crate::pane::format_duration(busy.as_secs()))],
+            &[("duration", &crate::terminal::pane::format_duration(busy.as_secs()))],
         );
         self.send_desktop_notification(project.path.clone(), title, body);
     }
@@ -2648,7 +2648,7 @@ impl App {
         }
         // La fin de la commande est déjà signalée : pas de seconde notification pour ses sorties.
         self.projects[project_idx].busy_since = None;
-        let duration = crate::pane::format_duration(secs);
+        let duration = crate::terminal::pane::format_duration(secs);
         let is_active_project = self.active == Some(project_idx);
         let msg = if is_active_project {
             i18n::trf("{name} terminé ({duration})", &[("name", name), ("duration", &duration)])
@@ -5044,7 +5044,7 @@ impl App {
         // La pastille « en cours » clignote et l'indicateur des onglets tourne :
         // on redessine tant qu'un terminal vient d'écrire (et une fois juste après).
         if self.projects.iter().any(|p| p.activity == Activity::Running)
-            || self.panes.values().any(|p| p.last_output.elapsed() < crate::pane::BUSY_WINDOW + Duration::from_millis(400))
+            || self.panes.values().any(|p| p.last_output.elapsed() < crate::terminal::pane::BUSY_WINDOW + Duration::from_millis(400))
         {
             self.dirty = true;
         }
@@ -5060,7 +5060,7 @@ impl App {
             if let Some(busy) = busy_burst_ended(p.busy_since, p.last_output, now) {
                 p.busy_since = None;
                 let unseen = !self.focused_window || self.active != Some(i);
-                if unseen && busy >= Duration::from_secs(crate::pane::LONG_COMMAND_SECS) {
+                if unseen && busy >= Duration::from_secs(crate::terminal::pane::LONG_COMMAND_SECS) {
                     self.notify_work_done(i, busy);
                 }
             }

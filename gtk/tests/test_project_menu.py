@@ -1,4 +1,4 @@
-"""Tests du menu d'un projet (mêmes cas partagés que tui/src/project_menu.rs, sans gi)."""
+"""Tests du menu d'un projet (mêmes cas partagés que tui/src/ui/project_menu.rs, sans gi)."""
 
 from pathlib import Path
 import tomllib

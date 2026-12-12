@@ -18,7 +18,7 @@ use ratatui::layout::Position;
 use ratatui::style::{Color, Modifier};
 use unicode_width::UnicodeWidthStr;
 
-use crate::themes::Theme;
+use crate::config::themes::Theme;
 
 use super::backend::WindowBackend;
 use super::glyphs::{draw_procedural, Canvas};

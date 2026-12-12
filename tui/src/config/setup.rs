@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::agents;
-use crate::editor;
+use crate::config::themes::Theme;
+use crate::files::editor;
 use crate::i18n::{self, Lang};
-use crate::themes::Theme;
 
 pub const STEP_COUNT: usize = 6;
 pub const LOGO_ANIM_DURATION: Duration = Duration::from_millis(400);
@@ -582,7 +582,7 @@ impl SetupState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::themes;
+    use crate::config::themes;
 
     fn sample_state(first_run: bool, items: Vec<InstructionItem>) -> SetupState {
         let choices = collect_editor_choices(&|p| matches!(p, "nvim" | "nano"));

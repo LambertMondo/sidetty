@@ -1,4 +1,4 @@
-"""Tests de l'écriture ciblée de config.toml (mêmes cas que tui/src/config.rs, sans gi)."""
+"""Tests de l'écriture ciblée de config.toml (mêmes cas que tui/src/config/mod.rs, sans gi)."""
 
 import os
 from pathlib import Path

@@ -1,4 +1,4 @@
-"""Onglet Markdown groupé par dossier (mêmes cas partagés que tui/src/files.rs, sans gi)."""
+"""Onglet Markdown groupé par dossier (mêmes cas partagés que tui/src/files/mod.rs, sans gi)."""
 
 from pathlib import Path
 import tomllib

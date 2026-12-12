@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-use crate::layout::{Dir, Node, UNIT};
-use crate::pane::PaneId;
+use crate::terminal::layout::{Dir, Node, UNIT};
+use crate::terminal::pane::PaneId;
 use crate::util::config_dir;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

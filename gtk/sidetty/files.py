@@ -214,7 +214,7 @@ def md_rows(files: list[MdFile], expanded: set[str]) -> list[tuple]:
     """Fichiers Markdown groupés par dossier : `("dir", dossier, [indices], ouvert)` puis, pour un
     dossier ouvert, `("file", indice)`. Racine du projet d'abord, puis les dossiers par ordre
     alphabétique (sans tenir compte des majuscules) ; fichiers par nom. Un dossier est ouvert s'il
-    est dans `expanded`, ou s'il est le seul. Même calcul que `md_rows` dans tui/src/files.rs."""
+    est dans `expanded`, ou s'il est le seul. Même calcul que `md_rows` dans tui/src/files/mod.rs."""
     groups: dict[str, list[int]] = {}
     for i, md in enumerate(files):
         groups.setdefault(md.directory, []).append(i)

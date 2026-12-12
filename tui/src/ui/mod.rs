@@ -1,5 +1,9 @@
 //! Dessin de l'interface : barre latérale (projets, git, graphe), onglets, terminaux, fenêtres.
 
+pub mod diff_view;
+pub mod logo;
+pub mod project_menu;
+
 use std::collections::HashSet;
 use std::ops::Range;
 use std::time::Instant;
@@ -18,21 +22,21 @@ use crate::app::{
     PaletteKind, PaneModeKind, RailHit, Section, Tab, TextInput, TreeRowKind, UpdateButton, WorktreeField,
 };
 use crate::config::PathLinks;
-use crate::editor;
+use crate::config::setup::{self, EditorChoiceKind, SetupAction, SetupState, Step};
 use crate::files::{self, PreviewData};
+use crate::files::editor;
+use crate::files::search;
 use crate::git::{Group, RefKind};
-use crate::graph;
-use crate::highlight;
+use crate::git::graph;
+use crate::git::worktree::{self, ProjectRow};
 use crate::i18n;
-use crate::layout::Dir;
-use crate::logo::{self, Tone};
-use crate::markdown;
-use crate::nested::Choice as NestedChoice;
-use crate::pane::PaneState;
-use crate::search;
-use crate::setup::{self, EditorChoiceKind, SetupAction, SetupState, Step};
+use crate::launch::nested::Choice as NestedChoice;
+use crate::terminal::layout::Dir;
+use crate::terminal::pane::PaneState;
+use crate::text::highlight;
+use crate::text::markdown;
+use crate::ui::logo::Tone;
 use crate::util;
-use crate::worktree::{self, ProjectRow};
 
 pub(crate) const ACCENT: Color = Color::Cyan;
 const DIM: Color = Color::DarkGray;
@@ -4206,7 +4210,7 @@ mod tests {
                     lang,
                     None,
                     true,
-                    crate::themes::all(),
+                    crate::config::themes::all(),
                     Vec::new(),
                     None,
                     setup::collect_editor_choices(&|p| matches!(p, "nvim" | "vim" | "micro" | "kak" | "emacs" | "nano")),
@@ -4428,7 +4432,7 @@ mod tests {
                                 lang,
                                 None,
                                 true,
-                                crate::themes::all(),
+                                crate::config::themes::all(),
                                 if with_items { items.clone() } else { Vec::new() },
                                 None,
                                 setup::collect_editor_choices(&|p| with_items && matches!(p, "nvim" | "vim" | "micro" | "nano")),
@@ -4574,7 +4578,7 @@ mod tests {
                 i18n::Lang::Fr,
                 None,
                 true,
-                crate::themes::all(),
+                crate::config::themes::all(),
                 Vec::new(),
                 None,
                 setup::collect_editor_choices(&|_| false),
@@ -4827,8 +4831,8 @@ mod tests {
             pane: Some(1),
             x: 78,
             y: 23,
-            link: Some(crate::links::Link {
-                kind: crate::links::LinkKind::Url,
+            link: Some(crate::text::links::Link {
+                kind: crate::text::links::LinkKind::Url,
                 start: 0,
                 end: 19,
                 text: "https://example.com".into(),
@@ -5002,8 +5006,8 @@ mod tests {
     fn hints_modal_draws_badges_underlines_and_filters_by_prefix() {
         use alacritty_terminal::index::{Column, Line as GridLine, Point};
         use crate::app::Hint;
-        use crate::layout::Node;
-        use crate::links::{Link, LinkKind};
+        use crate::terminal::layout::Node;
+        use crate::text::links::{Link, LinkKind};
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
 

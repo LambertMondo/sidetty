@@ -1,5 +1,5 @@
 # Cas partagés de détection de liens (URL, chemins de fichiers, commits).
-# Vérifiés à l'identique par tui/src/links.rs et gtk/tests/test_links.py.
+# Vérifiés à l'identique par tui/src/text/links.rs et gtk/tests/test_links.py.
 # Les bornes `start`/`end` sont des indices de caractères Unicode (`end` exclu).
 
 [[case]]

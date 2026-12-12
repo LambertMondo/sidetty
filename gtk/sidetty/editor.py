@@ -1,7 +1,7 @@
 """Ouverture d'un fichier dans l'éditeur de l'utilisateur (nano par défaut, sinon Helix).
 
 Bibliothèque standard uniquement, sans dépendance à GTK/gi. Même logique que
-`tui/src/editor.rs`, vérifiée sur les mêmes données (`tests/fixtures/editor/cases.toml`).
+`tui/src/files/editor.rs`, vérifiée sur les mêmes données (`tests/fixtures/editor/cases.toml`).
 """
 
 from __future__ import annotations

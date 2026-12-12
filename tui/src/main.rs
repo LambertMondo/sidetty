@@ -4,38 +4,19 @@
 //! graphique native sans barre de titre ; en SSH, en console Linux ou avec `--tty`,
 //! tourne directement dans le terminal courant.
 
-mod agent_cli;
 mod agents;
 mod app;
 mod config;
-mod diff;
-mod diff_view;
-mod editor;
 mod files;
-mod fuzzy;
 mod git;
-mod graph;
-mod highlight;
 mod i18n;
-mod keys;
 mod launch;
-mod layout;
-mod links;
-mod logo;
-mod markdown;
-mod nested;
-mod pane;
-mod project_menu;
-mod search;
-mod setup;
-mod state;
-mod themes;
+mod terminal;
+mod text;
 mod ui;
-mod update;
 mod util;
 #[cfg(feature = "window")]
 mod window;
-mod worktree;
 
 use std::io::stdout;
 use std::path::PathBuf;
@@ -85,7 +66,7 @@ fn main() -> std::io::Result<()> {
     if args.first().map(String::as_str) == Some("agent") {
         // Traité avant `-h/--help`, avant `scrub_environment()` et sans initialiser le terminal :
         // l'environnement de la commande enveloppée reste intact.
-        std::process::exit(agent_cli::run(&args[1..]));
+        std::process::exit(agents::cli::run(&args[1..]));
     }
 
     let opts = match launch::parse_args(&args) {
@@ -115,17 +96,17 @@ fn main() -> std::io::Result<()> {
     let mut opts = opts;
     #[cfg(feature = "window")]
     if opts.mode == RunMode::Auto && !opts.foreground && opts.ready_fd.is_none() && launch::has_local_display() {
-        if let Some(socket) = std::env::var_os(nested::ENV_VAR).filter(|v| !v.is_empty()) {
+        if let Some(socket) = std::env::var_os(launch::nested::ENV_VAR).filter(|v| !v.is_empty()) {
             let cwd = std::env::current_dir().unwrap_or_else(|_| util::home_dir());
-            let dirs = nested::requested_dirs(&opts.dirs, &cwd);
+            let dirs = launch::nested::requested_dirs(&opts.dirs, &cwd);
             let wait = || eprintln!("{}", i18n::tr("sidetty : choisis dans sidetty où le lancer…"));
-            match nested::ask(std::path::Path::new(&socket), &dirs, wait) {
-                Some(nested::Choice::Here) => opts.mode = RunMode::Tty,
-                Some(nested::Choice::Cancel) => {
+            match launch::nested::ask(std::path::Path::new(&socket), &dirs, wait) {
+                Some(launch::nested::Choice::Here) => opts.mode = RunMode::Tty,
+                Some(launch::nested::Choice::Cancel) => {
                     eprintln!("{}", i18n::tr("sidetty : annulé."));
                     return Ok(());
                 }
-                Some(nested::Choice::Window) | None => {}
+                Some(launch::nested::Choice::Window) | None => {}
             }
         }
     }

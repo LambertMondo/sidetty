@@ -1,4 +1,4 @@
-"""Tests de recherche dans le contenu (cas partagés avec tui/src/search.rs, sans gi)."""
+"""Tests de recherche dans le contenu (cas partagés avec tui/src/files/search.rs, sans gi)."""
 
 import json
 from pathlib import Path

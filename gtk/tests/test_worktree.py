@@ -1,4 +1,4 @@
-"""Tests des worktrees Git (cas partagés avec tui/src/worktree.rs et bout en bout, sans gi)."""
+"""Tests des worktrees Git (cas partagés avec tui/src/git/worktree.rs et bout en bout, sans gi)."""
 
 import json
 import os

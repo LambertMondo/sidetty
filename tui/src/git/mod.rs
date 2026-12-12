@@ -1,6 +1,10 @@
 //! Accès à git par sa ligne de commande. Toutes les fonctions sont bloquantes :
 //! l'application les appelle depuis des threads.
 
+pub mod diff;
+pub mod graph;
+pub mod worktree;
+
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
@@ -429,7 +433,7 @@ impl Repo {
         let mut lines = s.lines();
         let root = PathBuf::from(lines.next()?);
         let git_dir = PathBuf::from(lines.next()?);
-        let worktree_of = crate::worktree::detect_main_repo(&root).map(|p| p.canonicalize().unwrap_or(p));
+        let worktree_of = crate::git::worktree::detect_main_repo(&root).map(|p| p.canonicalize().unwrap_or(p));
         Some(Repo { root, git_dir, worktree_of })
     }
 
@@ -841,7 +845,7 @@ pub fn generate_commit_message(repo: &Repo, command: Option<&[String]>) -> GitRe
 }
 
 pub fn claude_available() -> bool {
-    crate::editor::in_path("claude")
+    crate::files::editor::in_path("claude")
 }
 
 #[cfg(test)]

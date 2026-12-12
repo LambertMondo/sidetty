@@ -1,6 +1,8 @@
 //! Découverte des agents (sous-agents Claude Code et protocole générique sidetty),
 //! états, nettoyage, rendu des journaux en lignes neutres et instructions pour les IA.
 
+pub mod cli;
+
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};

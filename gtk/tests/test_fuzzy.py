@@ -1,4 +1,4 @@
-"""Tests de correspondance approximative (cas partagés avec tui/src/fuzzy.rs, sans gi)."""
+"""Tests de correspondance approximative (cas partagés avec tui/src/files/fuzzy.rs, sans gi)."""
 
 from pathlib import Path
 import tomllib

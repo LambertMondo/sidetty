@@ -1,4 +1,4 @@
-"""Tests de l'ouverture dans l'éditeur (mêmes cas partagés que tui/src/editor.rs, sans gi)."""
+"""Tests de l'ouverture dans l'éditeur (mêmes cas partagés que tui/src/files/editor.rs, sans gi)."""
 
 from pathlib import Path
 import tomllib

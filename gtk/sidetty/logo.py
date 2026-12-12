@@ -1,4 +1,4 @@
-"""Le logo « sidetty » pixelisé, le même que dans la version terminal (`tui/src/logo.rs`) :
+"""Le logo « sidetty » pixelisé, le même que dans la version terminal (`tui/src/ui/logo.rs`) :
 « side » en violet, « tty » en orange, en blocs, avec une ombre en double trait (style
 ANSI Shadow). Affiché dans les espaces vides."""
 
@@ -7,7 +7,7 @@ from gi.repository import Adw, Gtk
 SIDE = (0x8B / 255, 0x5C / 255, 0xF6 / 255)
 TTY = (0xF9 / 255, 0x73 / 255, 0x16 / 255)
 
-# Même dessin que `BIG` dans tui/src/logo.rs (vérifié par tests/test_logo.py) : les blocs
+# Même dessin que `BIG` dans tui/src/ui/logo.rs (vérifié par tests/test_logo.py) : les blocs
 # pleins sont la face, les traits doubles l'ombre en relief.
 BIG = (
     "███████╗██╗██████╗ ███████╗████████╗████████╗██╗   ██╗",

@@ -1,6 +1,6 @@
 """Correspondance approximative (fuzzy) pour l'ouverture rapide de fichiers.
 
-Algorithme (identique à tui/src/fuzzy.rs, arithmétique entière uniquement) :
+Algorithme (identique à tui/src/files/fuzzy.rs, arithmétique entière uniquement) :
 1. `parse_query(saisie)` retire les espaces de bord ; si la fin correspond à `:N`
    (`N` entier décimal strictement positif), `N` est renvoyé comme numéro de ligne
    et retiré avant le découpage en mots. Le reste est découpé sur les espaces et

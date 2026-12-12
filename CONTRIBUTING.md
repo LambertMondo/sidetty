@@ -50,7 +50,7 @@ both flavours.
 To add a new language `<code>`:
 1. Create `i18n/<code>.toml` translating every key from `i18n/en.toml` (keeping the
    exact same `{placeholders}`), and add `i18n/commit_prompt.<code>.txt`.
-2. Register `<code>` in both flavours (`tui/src/i18n.rs`, `tui/src/config.rs`,
+2. Register `<code>` in both flavours (`tui/src/i18n.rs`, `tui/src/config/mod.rs`,
    `gtk/sidetty/i18n.py`, `gtk/sidetty/config.py`) and add relative symlinks in
    `gtk/sidetty/data/i18n/` so wheels include the new files.
 3. Run the tests on both sides (`cargo test` in `tui/` and
@@ -61,8 +61,8 @@ To add a new language `<code>`:
 
 - **macOS and Windows ports.** The terminal flavour is the natural candidate:
   `alacritty_terminal`, `crossterm` and `ratatui` already support both. The
-  Linux-specific parts are in `tui/src/pane.rs` (`/proc` for the current folder and
-  the foreground process, `tcgetpgrp`) and `tui/src/git.rs` (`setsid` before
+  Linux-specific parts are in `tui/src/terminal/pane.rs` (`/proc` for the current folder and
+  the foreground process, `tcgetpgrp`) and `tui/src/git/mod.rs` (`setsid` before
   running git). The desktop app depends on VTE, which does not exist on Windows.
 - **Translations.** English and French are supported; other languages are welcome.
 - Distribution packages (Flatpak, AUR, Debian…).
@@ -141,7 +141,7 @@ partagé par les deux versions.
 Pour ajouter une langue `<code>` :
 1. Crée `i18n/<code>.toml` avec toutes les clés de `i18n/en.toml` (en gardant
    exactement les mêmes `{placeholders}`), ainsi que `i18n/commit_prompt.<code>.txt`.
-2. Enregistre `<code>` dans les deux versions (`tui/src/i18n.rs`, `tui/src/config.rs`,
+2. Enregistre `<code>` dans les deux versions (`tui/src/i18n.rs`, `tui/src/config/mod.rs`,
    `gtk/sidetty/i18n.py`, `gtk/sidetty/config.py`) et ajoute les liens symboliques
    relatifs dans `gtk/sidetty/data/i18n/` pour l'empaquetage en wheel.
 3. Lance les tests des deux côtés (`cargo test` dans `tui/` et
@@ -152,8 +152,8 @@ Pour ajouter une langue `<code>` :
 
 - **Portages macOS et Windows.** La version terminal est la candidate naturelle :
   `alacritty_terminal`, `crossterm` et `ratatui` gèrent déjà les deux. Les parties
-  propres à Linux sont dans `tui/src/pane.rs` (`/proc` pour le dossier courant et
-  le programme au premier plan, `tcgetpgrp`) et `tui/src/git.rs` (`setsid` avant de
+  propres à Linux sont dans `tui/src/terminal/pane.rs` (`/proc` pour le dossier courant et
+  le programme au premier plan, `tcgetpgrp`) et `tui/src/git/mod.rs` (`setsid` avant de
   lancer git). L'application de bureau dépend de VTE, qui n'existe pas sous Windows.
 - **Traductions.** L'anglais et le français sont pris en charge ; d'autres langues
   sont les bienvenues.
