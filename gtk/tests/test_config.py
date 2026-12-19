@@ -36,6 +36,15 @@ class EditorConfigTest(unittest.TestCase):
         self.assertEqual(settings["path_links"], "preview")
         self.assertEqual(settings["commands"], [])
 
+    def test_notification_modes(self):
+        for value in ("active", " ALL ", "off"):
+            settings, err = self._load(f'notifications = "{value}"')
+            self.assertEqual(settings["notifications"], value.strip().lower())
+            self.assertFalse(err)
+        settings, err = self._load("notifications = false")
+        self.assertEqual(settings["notifications"], "active")
+        self.assertIn("notifications", err)
+
     def test_valid_values(self):
         settings, stderr = self._load(
             'editor = "hx --vsplit"\n'

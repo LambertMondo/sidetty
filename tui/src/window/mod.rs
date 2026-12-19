@@ -8,7 +8,7 @@
 //! - plein écran (`F11`), zoom police (`Ctrl++`/`-`/`0`), IME/accents et HiDPI fractionnaire.
 
 mod backend;
-pub mod desktop;
+use crate::desktop;
 mod glyphs;
 mod input;
 mod render;
@@ -30,7 +30,7 @@ use winit::event::{ElementState, Ime, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
-use winit::window::{CursorIcon, Fullscreen, UserAttentionType, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
@@ -322,10 +322,6 @@ impl WindowApp {
             st.window.set_title(&title);
             st.last_title = title;
         }
-        if self.app.take_bell_triggered() && !self.app.focused_window {
-            st.window.request_user_attention(Some(UserAttentionType::Informational));
-        }
-
         let cursor_style = self.app.cursor_style();
         let border_frame = st.window.fullscreen().is_none() && !st.window.is_maximized();
         st.renderer.render(

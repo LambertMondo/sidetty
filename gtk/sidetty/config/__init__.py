@@ -72,6 +72,7 @@ DEFAULT_SETTINGS = {
     "agents_retention_days": 7,
     # Restaurer les onglets, divisions et dossiers de chaque projet au redémarrage.
     "restore_session": True,
+    "notifications": "active",
     # Éditeur pour ouvrir les fichiers (chaîne ou liste) ; vide = $VISUAL, $EDITOR ou Helix.
     "editor": None,
     # Où ouvrir l'éditeur : "split" (division à droite) ou "tab" (nouvel onglet).
@@ -201,6 +202,12 @@ def load_settings(config_dir=None):
         settings["helix_download"] = DEFAULT_SETTINGS["helix_download"]
     if not isinstance(settings.get("diff_side_by_side"), bool):
         settings["diff_side_by_side"] = DEFAULT_SETTINGS["diff_side_by_side"]
+    settings["notifications"] = _parse_choice(
+        settings.get("notifications"),
+        ("active", "all", "off"),
+        DEFAULT_SETTINGS["notifications"],
+        N_("notifications inconnu (« {val} ») : utilisation de « active »"),
+    )
     settings["path_links"] = _parse_choice(
         settings.get("path_links"),
         ("preview", "editor"),

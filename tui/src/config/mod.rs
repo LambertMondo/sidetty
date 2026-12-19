@@ -32,6 +32,7 @@ pub struct Settings {
     pub agents: bool,
     pub agents_retention_days: u64,
     pub restore_session: bool,
+    pub notifications: Notifications,
     /// Éditeur choisi dans `editor` (None = $VISUAL, $EDITOR ou Helix, voir `editor::resolve`).
     pub editor: Option<Vec<String>>,
     pub editor_placement: Placement,
@@ -68,6 +69,19 @@ pub enum Placement {
     #[default]
     Split,
     Tab,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notifications {
+    Active,
+    All,
+    Off,
+}
+
+impl Notifications {
+    pub fn allows(self, active: bool) -> bool {
+        self == Self::All || (self == Self::Active && active)
+    }
 }
 
 /// Ce que fait un `Ctrl+clic` (ou une étiquette) sur un chemin.
@@ -107,6 +121,7 @@ impl Default for Settings {
             agents: true,
             agents_retention_days: DEFAULT_AGENTS_RETENTION_DAYS,
             restore_session: true,
+            notifications: Notifications::Active,
             editor: None,
             editor_placement: Placement::Split,
             editor_reuse: true,
@@ -313,6 +328,15 @@ pub fn parse(content: &str) -> Result<(Settings, Option<String>), String> {
     if let Some(b) = table.get("diff_side_by_side").and_then(|v| v.as_bool()) {
         settings.diff_side_by_side = b;
     }
+
+    settings.notifications = parse_choice(
+        &table,
+        "notifications",
+        &[("active", Notifications::Active), ("all", Notifications::All), ("off", Notifications::Off)],
+        Notifications::Active,
+        i18n::n_("notifications inconnu (« {val} ») : utilisation de « active »"),
+        &mut warnings,
+    );
 
     settings.path_links = parse_choice(
         &table,
@@ -1052,6 +1076,18 @@ mod tests {
 
         let (s, _) = parse("agents_retention_days = -3").unwrap();
         assert_eq!(s.agents_retention_days, 7);
+    }
+
+    #[test]
+    fn notification_modes() {
+        for (value, expected) in [("active", Notifications::Active), (" ALL ", Notifications::All), ("off", Notifications::Off)] {
+            let (settings, warning) = parse(&format!("notifications = \"{value}\"")).unwrap();
+            assert_eq!(settings.notifications, expected);
+            assert!(warning.is_none());
+        }
+        let (settings, warning) = parse("notifications = false").unwrap();
+        assert_eq!(settings.notifications, Notifications::Active);
+        assert!(warning.is_some());
     }
 
     #[test]

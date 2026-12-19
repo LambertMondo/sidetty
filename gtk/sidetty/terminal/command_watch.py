@@ -1,5 +1,7 @@
 """Suivi de la fin des commandes longues dans un terminal (sans dépendance à gi)."""
 
+from pathlib import Path
+
 from ..i18n import tr
 
 LONG_COMMAND_SECS = 10
@@ -7,12 +9,21 @@ LONG_COMMAND_SECS = 10
 ACTIVITY_QUIET_SECONDS = 4
 
 
-def busy_burst_ended(busy_since, last_output, now, quiet=ACTIVITY_QUIET_SECONDS):
-    """Fin d'une série de sorties : les terminaux se sont tus depuis `quiet` secondes. Renvoie la
-    durée de la série (du premier au dernier octet écrit), ou `None` si elle continue."""
-    if busy_since is None or now - last_output <= quiet:
-        return None
-    return max(0.0, last_output - busy_since)
+def alert_allowed(mode, active, bell, last_alert, now):
+    if mode != "all" and not (mode == "active" and active):
+        return False
+    return not bell or last_alert is None or now - last_alert >= 10
+
+
+def alert_label(path, paths):
+    """Le plus court suffixe qui distingue les projets de même nom."""
+    target = Path(path)
+    others = [Path(p).parts for p in paths if p != path]
+    for parent in target.parents:
+        suffix = target.relative_to(parent)
+        if not any(parts[-len(suffix.parts):] == suffix.parts for parts in others):
+            return str(suffix)
+    return path
 
 
 def format_duration(secs):

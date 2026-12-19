@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "window")]
 use winit::window::Icon;
 
 use crate::util;
@@ -23,28 +24,36 @@ const ICON_SVG: &str = include_str!("../../assets/icon.svg");
 /// `python3 -c 'import gi; gi.require_version("GdkPixbuf", "2.0"); from gi.repository import GdkPixbuf;
 /// p = GdkPixbuf.Pixbuf.new_from_file_at_size("tui/assets/icon.svg", 64, 64); s = p.get_rowstride();
 /// d = p.get_pixels(); open("tui/assets/icon-64.rgba", "wb").write(b"".join(d[y*s:y*s+256] for y in range(64)))'`
+#[cfg(feature = "window")]
 const ICON_RGBA: &[u8] = include_bytes!("../../assets/icon-64.rgba");
+#[cfg(feature = "window")]
 const ICON_SIZE: u32 = 64;
 
+#[cfg(feature = "window")]
 pub fn window_icon() -> Option<Icon> {
     Icon::from_rgba(ICON_RGBA.to_vec(), ICON_SIZE, ICON_SIZE).ok()
 }
 
 /// Installe (ou met à jour) l'entrée `.desktop` et l'icône. Ne réécrit rien si elles sont déjà
 /// à jour ; en cas d'erreur, la fenêtre n'a simplement pas d'icône.
+#[cfg(feature = "window")]
 pub fn install() {
     let Some(exe) = std::env::current_exe().ok().and_then(|p| p.to_str().map(str::to_owned)) else {
         return;
     };
-    let data = data_home();
-    let icon = data.join("icons/hicolor/scalable/apps").join(format!("{APP_ID}.svg"));
-    let entry = data.join("applications").join(format!("{APP_ID}.desktop"));
-    let Some(icon_path) = icon.to_str() else {
-        return;
-    };
-    if write_if_changed(&icon, ICON_SVG).is_ok() {
-        let _ = write_if_changed(&entry, &desktop_entry(&exe, icon_path));
+    let entry = data_home().join("applications").join(format!("{APP_ID}.desktop"));
+    if let Some(icon) = install_icon() {
+        if let Some(icon_path) = icon.to_str() {
+            let _ = write_if_changed(&entry, &desktop_entry(&exe, icon_path));
+        }
     }
+}
+
+/// Également utilisée par notify-send en mode terminal, sans entrée de lanceur.
+pub fn install_icon() -> Option<PathBuf> {
+    let icon = data_home().join("icons/hicolor/scalable/apps").join(format!("{APP_ID}.svg"));
+    write_if_changed(&icon, ICON_SVG).ok()?;
+    Some(icon)
 }
 
 fn data_home() -> PathBuf {
@@ -56,6 +65,7 @@ fn data_home() -> PathBuf {
 
 /// Contenu de l'entrée `.desktop`. L'icône est donnée par son chemin : pas de cache de thème
 /// d'icônes à mettre à jour.
+#[cfg(feature = "window")]
 fn desktop_entry(exe: &str, icon: &str) -> String {
     format!(
         "[Desktop Entry]\n\
@@ -76,6 +86,7 @@ fn desktop_entry(exe: &str, icon: &str) -> String {
 
 /// Chemin de l'exécutable dans `Exec=` : entre guillemets s'il contient un caractère réservé
 /// (spécification Desktop Entry), `%` doublé, puis échappement de chaîne du fichier (`\` → `\\`).
+#[cfg(feature = "window")]
 fn exec_arg(path: &str) -> String {
     let path = path.replace('%', "%%");
     let arg = if path.chars().any(|c| " \t\n\"'\\><~|&;$*?#()`".contains(c)) {
@@ -102,7 +113,12 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let name = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_string_lossy();
     let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, content)?;
+    use std::io::Write;
+    let mut file = std::fs::File::create_new(&tmp)?;
+    if let Err(err) = file.write_all(content.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -113,6 +129,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "window")]
     fn desktop_entry_matches_the_window_and_quotes_the_command() {
         let entry = desktop_entry("/home/me/.local/bin/sidetty-tui", "/home/me/.local/share/icons/x.svg");
         assert!(entry.contains("\nExec=/home/me/.local/bin/sidetty-tui --window %F\n"));
@@ -126,6 +143,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "window")]
     fn icon_is_the_desktop_app_icon() {
         assert_eq!(ICON_RGBA.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
         assert!(ICON_SVG.starts_with("<svg"));

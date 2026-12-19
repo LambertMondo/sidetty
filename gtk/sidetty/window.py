@@ -15,8 +15,8 @@ from .ui.dialogs import branch_menu, project_menu
 from .launch import update as update_mod
 from .git import worktree as worktree_mod
 from .ui.sidebar.agents_panel import AgentsPanel
-from .terminal.command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, busy_burst_ended, format_duration
-from .config import CONFIG_DIR, safe_float, safe_int
+from .terminal.command_watch import ACTIVITY_QUIET_SECONDS, alert_allowed, alert_label, format_duration
+from .config import CONFIG_DIR, DATA_DIR, safe_float, safe_int
 from .config.edit import set_config_values
 from .ui.sidebar.git_panel import GitPanel
 from .git import GitError, Repo, display_ref
@@ -65,11 +65,7 @@ class Project:
         self.status = None
         self.activity = None  # None | running | done | bell
         self.last_output = 0.0
-        # Début de la série de sorties en cours de ses terminaux (pour notifier la fin d'un travail).
-        self.busy_since = None
-        # Vrai si une partie de cette série est arrivée hors de la vue de l'utilisateur : ce qu'il a
-        # regardé (ou tapé lui-même) ne donne pas de notification.
-        self.busy_unseen = False
+        self.last_alert = None
         self.draft = ""
         self.graph_key = None
         self.next_auto_refresh = 0.0
@@ -871,7 +867,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.main_stack.set_visible_child(view)
         project.activity = None
         if self.is_active():
-            self.app.withdraw_notification(f"done-{project.path}")
+            self._withdraw_alert(project)
         if previous is not None:
             self.projects_panel.update(previous)
         self.projects_panel.update(project)
@@ -1017,18 +1013,13 @@ class SidettyWindow(Adw.ApplicationWindow):
                 project.activity = "bell"
                 self.projects_panel.update(project)
                 self.sidebar_rail.refresh()
-                self._notify(project)
-        else:
-            project.last_output = time.monotonic()
-            if project.busy_since is None:
-                project.busy_since = project.last_output
-            if not self.is_project_visible(project):
-                project.busy_unseen = True
-            if project is not self.active and project.activity != "bell":
-                if project.activity != "running":
-                    project.activity = "running"
-                    self.projects_panel.update(project)
-                    self.sidebar_rail.refresh()
+                self._alert(project, tr("Un terminal demande ton attention."), bell=True)
+            return
+        project.last_output = time.monotonic()
+        if project is not self.active and project.activity not in ("bell", "running"):
+            project.activity = "running"
+            self.projects_panel.update(project)
+            self.sidebar_rail.refresh()
         # Un terminal qui écrit, c'est souvent un fichier qui change : on rafraîchit (au plus 1 fois / 2 s).
         self.git_ctl.request(project, 2000, auto=True)
 
@@ -1040,54 +1031,39 @@ class SidettyWindow(Adw.ApplicationWindow):
                 project.activity = "done"
                 self.projects_panel.update(project)
                 changed = True
-            busy = busy_burst_ended(project.busy_since, project.last_output, now)
-            if busy is not None:
-                project.busy_since = None
-                had_unseen_output, project.busy_unseen = project.busy_unseen, False
-                unseen = not self.is_active() or project is not self.active
-                if unseen and had_unseen_output and busy >= LONG_COMMAND_SECS:
-                    self._notify_work_done(project, busy)
         if changed:
             self.sidebar_rail.refresh()
         return True
 
-    def _notify(self, project):
-        if self.is_active() and project is self.active:
-            return
-        notification = Gio.Notification.new(f"Sidetty — {safe_text(project.name)}")
-        notification.set_body(tr("Un terminal demande ton attention."))
-        notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
-        self.app.send_notification(f"bell-{project.path}", notification)
+    def _withdraw_alert(self, project):
+        project.last_alert = None
+        self.app.withdraw_notification(f"done-{project.path}")
 
-    def _notify_work_done(self, project, busy_secs):
-        """Notification du bureau quand les terminaux d'un projet ont écrit longtemps puis se sont
-        tus (un agent qui a fini, ou qui attend une réponse), si l'utilisateur ne regarde pas."""
-        notification = Gio.Notification.new(f"Sidetty — {safe_text(project.name)}")
-        notification.set_body(tr("Activité terminée ({duration})", duration=format_duration(busy_secs)))
-        notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
+    def _alert(self, project, body, bell=False):
+        active = project is self.active
+        now = time.monotonic()
+        if not alert_allowed(self.settings["notifications"], active, bell, project.last_alert, now):
+            return
+        project.last_alert = now
+        label = safe_text(alert_label(project.path, (p.path for p in self.projects)))
+        label = "".join(c if c.isprintable() else " " for c in label)
+        if self.is_active():
+            self.toast(body if active else f"{label} — {body}")
+            return
+        notification = Gio.Notification.new(f"Sidetty — {label}")
+        icon = DATA_DIR / "icons/hicolor/scalable/apps/io.github.LambertMondo.Sidetty.svg"
+        notification.set_icon(Gio.FileIcon.new(Gio.File.new_for_path(str(icon))))
+        notification.set_body(body)
+        notification.set_default_action_and_target("app.activate-project", GLib.Variant("s", project.path))
         self.app.send_notification(f"done-{project.path}", notification)
 
     def on_long_command_done(self, project, name, secs):
-        # La fin de la commande est déjà signalée : pas de seconde notification pour ses sorties.
-        project.busy_since = None
-        project.busy_unseen = False
-        duration = format_duration(secs)
-        safe_name = safe_text(name)
-        safe_proj = safe_text(project.name)
-        if project is self.active:
-            message = tr("{name} terminé ({duration})", name=safe_name, duration=duration)
-        else:
-            message = tr("{name} terminé dans {project} ({duration})", name=safe_name, project=safe_proj, duration=duration)
-        self.toast(message)
+        name = "".join(c if c.isprintable() else " " for c in safe_text(name))
+        self._alert(project, tr("{name} terminé ({duration})", name=name, duration=format_duration(secs)))
         if project is not self.active and project.activity != "bell":
             project.activity = "done"
             self.projects_panel.update(project)
             self.sidebar_rail.refresh()
-        if not self.is_active():
-            notification = Gio.Notification.new(f"Sidetty — {safe_proj}")
-            notification.set_body(message)
-            notification.set_default_action_and_target_value("app.activate-project", GLib.Variant("s", project.path))
-            self.app.send_notification(f"done-{project.path}", notification)
 
     def _on_active_changed(self, *_args):
         if not self.is_active():
@@ -1101,8 +1077,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             view = self.current_view()
             if view is not None:
                 view.clear_selected_done()
-            self.app.withdraw_notification(f"bell-{self.active.path}")
-            self.app.withdraw_notification(f"done-{self.active.path}")
+            self._withdraw_alert(self.active)
             self.git_ctl.request(self.active, 0)
 
     # -- divers -------------------------------------------------------------- #
@@ -2928,6 +2903,8 @@ class SidettyWindow(Adw.ApplicationWindow):
         return True
 
     def _shutdown(self):
+        for project in self.projects:
+            self._withdraw_alert(project)
         self.cancel_hints()
         if self._project_popover is not None:
             self._project_popover.unparent()

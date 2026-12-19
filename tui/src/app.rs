@@ -327,11 +327,8 @@ pub struct Project {
     pub active_tab: usize,
     pub activity: Activity,
     pub last_output: Instant,
-    /// Début de la série de sorties en cours de ses terminaux (pour notifier la fin d'un travail).
-    busy_since: Option<Instant>,
-    /// Vrai si une partie de cette série est arrivée hors de la vue de l'utilisateur : ce qu'il a
-    /// regardé (ou tapé lui-même) ne donne pas de notification.
-    busy_unseen: bool,
+    /// Dernière alerte du projet, pour regrouper les sonneries rapprochées.
+    last_alert: Option<Instant>,
     pub draft: String,
     pub graph: Vec<GraphRow>,
     pub graph_key: Option<GraphKey>,
@@ -395,8 +392,7 @@ impl Project {
             active_tab: 0,
             activity: Activity::None,
             last_output: now,
-            busy_since: None,
-            busy_unseen: false,
+            last_alert: None,
             draft: String::new(),
             graph: Vec::new(),
             graph_key: None,
@@ -1127,8 +1123,6 @@ pub struct App {
     pub enhanced_keys: bool,
     /// Dimensions d'une cellule en pixels (utilisées pour CSI 16t / TextAreaSizeRequest).
     pub cell_px: (u16, u16),
-    /// Sonnerie déclenchée hors focus en mode fenêtre native.
-    bell_triggered: bool,
     /// Action demandée à la fenêtre native (boutons et menu de la fenêtre).
     #[cfg_attr(not(feature = "window"), allow(dead_code))]
     window_request: Option<WindowRequest>,
@@ -1149,6 +1143,7 @@ pub struct App {
     last_md_poll: Instant,
     last_viewer_check: Instant,
     last_cmd_watch: Instant,
+    last_activity_frame: Instant,
     last_tab_click: Option<(usize, Instant)>,
     pub update: UpdateState,
     /// Demandes de sidetty lancés dans nos terminaux, en attente d'une fenêtre libre.
@@ -1225,7 +1220,6 @@ impl App {
             dirty: true,
             enhanced_keys: false,
             cell_px: (8, 16),
-            bell_triggered: false,
             window_request: None,
             window_maximized: false,
             last_others_poll: now,
@@ -1241,6 +1235,7 @@ impl App {
             last_md_poll: now.checked_sub(FILES_POLL_INTERVAL).unwrap_or(now),
             last_viewer_check: now,
             last_cmd_watch: now,
+            last_activity_frame: now,
             last_tab_click: None,
             update: UpdateState::default(),
             nested_queue: VecDeque::new(),
@@ -1298,6 +1293,11 @@ impl App {
     fn set_modal(&mut self, next: Modal) {
         let prev = std::mem::replace(&mut self.modal, next);
         match prev {
+            Modal::Message { input, .. } => {
+                if let Some(project) = self.project_mut() {
+                    project.draft = input.text;
+                }
+            }
             Modal::Setup(setup) => {
                 let cancel = setup.cancel();
                 i18n::init(cancel.restore_lang);
@@ -1422,6 +1422,15 @@ impl App {
         if index >= self.projects.len() {
             return;
         }
+        // Une activation externe (clic sur une notification, lancement imbriqué)
+        // ne doit jamais transférer une action en attente à un autre dépôt.
+        if self.active != Some(index) {
+            if matches!(self.modal, Modal::Confirm { .. } | Modal::SwitchGuard { .. }
+                | Modal::Branches { .. } | Modal::ContextMenu { .. } | Modal::RenameTab { .. } | Modal::Message { .. })
+            {
+                self.set_modal(Modal::None);
+            }
+        }
         self.active = Some(index);
         self.git_watch_state = None;
         // Worktree d'un groupe replié : on déplie le groupe pour le montrer.
@@ -1449,6 +1458,7 @@ impl App {
         self.projects[index].session_initialized = true;
         self.projects[index].activity = Activity::None;
         if self.focused_window {
+            self.projects[index].last_alert = None;
             util::withdraw_desktop_notification(&self.projects[index].path);
         }
         if self.projects[index].tabs.is_empty() {
@@ -1461,7 +1471,7 @@ impl App {
         self.clear_active_tab_done();
         self.request_refresh(index, Duration::ZERO, false);
         let name = self.projects[index].name.clone();
-        let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::SetTitle(format!("{name} — sidetty")));
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::terminal::SetTitle(format!("{} — sidetty", util::one_line(&name))));
         self.reload_graph(false);
         match self.git_tab {
             GitTab::Files => self.refresh_files_tree(),
@@ -1489,6 +1499,7 @@ impl App {
                 continue;
             }
             let selected = self.selected_project_row();
+            util::withdraw_desktop_notification(path);
             self.projects.remove(index);
             self.state.sessions.remove(&path.to_string_lossy().into_owned());
             if let Some(a) = self.active {
@@ -2097,11 +2108,6 @@ impl App {
         if font_scale.is_some() {
             self.state.font_scale = font_scale;
         }
-    }
-
-    #[cfg(feature = "window")]
-    pub fn take_bell_triggered(&mut self) -> bool {
-        std::mem::replace(&mut self.bell_triggered, false)
     }
 
     #[cfg(feature = "window")]
@@ -2834,23 +2840,46 @@ impl App {
         }
     }
 
-    /// Notification du bureau quand les terminaux d'un projet ont écrit longtemps puis se sont
-    /// tus (un agent qui a fini, ou qui attend une réponse), si l'utilisateur ne regarde pas.
-    fn notify_work_done(&mut self, project_idx: usize, busy: Duration) {
-        let project = &self.projects[project_idx];
-        let title = format!("Sidetty — {}", project.name);
-        let body = i18n::trf(
-            "Activité terminée ({duration})",
-            &[("duration", &crate::terminal::pane::format_duration(busy.as_secs()))],
-        );
-        self.send_desktop_notification(project.path.clone(), title, body);
+    fn alert_label(&self, index: usize) -> String {
+        let project = &self.projects[index];
+        for parent in project.path.ancestors().skip(1) {
+            let Ok(suffix) = project.path.strip_prefix(parent) else { continue };
+            if !self.projects.iter().any(|p| p.path != project.path && p.path.ends_with(suffix)) {
+                return util::one_line(&suffix.to_string_lossy());
+            }
+        }
+        util::one_line(&project.path.to_string_lossy())
     }
 
-    fn send_desktop_notification(&mut self, path: PathBuf, title: String, body: String) {
+    fn alert(&mut self, index: usize, body: String, bell: bool) {
+        let active = self.active == Some(index);
+        if !self.settings.notifications.allows(active) {
+            return;
+        }
+        let now = Instant::now();
+        if bell && self.projects[index].last_alert.is_some_and(|t| now.duration_since(t) < Duration::from_secs(10)) {
+            return;
+        }
+        self.projects[index].last_alert = Some(now);
+        if self.focused_window {
+            self.toast(if active { body } else { format!("{} — {body}", self.alert_label(index)) });
+            return;
+        }
+        let path = self.projects[index].path.clone();
+        let title = format!("Sidetty — {}", self.alert_label(index));
         let tx = self.tx.clone();
         let action = i18n::tr("Ouvrir");
+        let Some(token) = util::reserve_notification(&path) else {
+            // En SSH ou en console, seule la sonnerie de l'hôte est disponible.
+            if !cfg!(test) && !util::is_window_mode() {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(b"\x07");
+                let _ = out.flush();
+            }
+            return;
+        };
         thread::spawn(move || {
-            if util::desktop_notify(&path, &title, &body, action) {
+            if util::desktop_notify(token, &title, &body, action) {
                 let _ = tx.send(AppEvent::NotificationClicked(path));
             }
         });
@@ -2860,32 +2889,12 @@ impl App {
         if let Some(Tab::Term { done, .. }) = self.projects[project_idx].tabs.get_mut(tab_idx) {
             *done = true;
         }
-        // La fin de la commande est déjà signalée : pas de seconde notification pour ses sorties.
-        self.projects[project_idx].busy_since = None;
-        self.projects[project_idx].busy_unseen = false;
         let duration = crate::terminal::pane::format_duration(secs);
-        let is_active_project = self.active == Some(project_idx);
-        let msg = if is_active_project {
-            i18n::trf("{name} terminé ({duration})", &[("name", name), ("duration", &duration)])
-        } else {
-            let project_name = self.projects[project_idx].name.clone();
-            i18n::trf(
-                "{name} terminé dans {project} ({duration})",
-                &[("name", name), ("project", &project_name), ("duration", &duration)],
-            )
-        };
-        let msg_for_notification = msg.to_string();
-        self.toast(msg);
-        if !is_active_project && self.projects[project_idx].activity != Activity::Bell {
+        let msg = i18n::trf("{name} terminé ({duration})", &[("name", &util::one_line(name)), ("duration", &duration)]);
+        if self.active != Some(project_idx) && self.projects[project_idx].activity != Activity::Bell {
             self.projects[project_idx].activity = Activity::Done;
         }
-        if !self.focused_window {
-            let mut out = std::io::stdout();
-            let _ = out.write_all(b"\x07");
-            let _ = out.flush();
-            let title = format!("Sidetty — {}", self.projects[project_idx].name);
-            self.send_desktop_notification(self.projects[project_idx].path.clone(), title, msg_for_notification);
-        }
+        self.alert(project_idx, msg, false);
         self.dirty = true;
     }
 
@@ -4912,17 +4921,16 @@ impl App {
             TermEvent::Wakeup => {
                 pane.pending.store(false, std::sync::atomic::Ordering::Release);
                 pane.last_output = Instant::now();
-                self.dirty = true;
-                if let Some(path) = self.pane_project.get(&id).cloned() {
-                    if let Some(index) = self.project_index(&path) {
+                if let Some(path) = self.pane_project.get(&id) {
+                    if let Some(index) = self.project_index(path) {
                         let now = Instant::now();
-                        let seen = self.focused_window && self.active == Some(index);
                         let project = &mut self.projects[index];
                         project.last_output = now;
-                        project.busy_since.get_or_insert(now);
-                        project.busy_unseen |= !seen;
-                        if Some(index) != self.active && project.activity != Activity::Bell {
+                        if Some(index) == self.active {
+                            self.dirty = true;
+                        } else if project.activity != Activity::Bell && project.activity != Activity::Running {
                             project.activity = Activity::Running;
+                            self.dirty = true;
                         }
                         // Un terminal qui écrit, c'est souvent un fichier qui change.
                         if project.refresh_due.is_none() {
@@ -4959,22 +4967,12 @@ impl App {
             }
             TermEvent::ClipboardStore(_, text) => util::copy_to_clipboard(&text, &mut self.clipboard),
             TermEvent::Bell => {
-                let visible = self.active_pane() == Some(id) && self.focused_window;
-                if !visible {
-                    if let Some(index) = self.pane_project.get(&id).cloned().and_then(|p| self.project_index(&p)) {
-                        if Some(index) != self.active {
-                            self.projects[index].activity = Activity::Bell;
-                        }
-                    }
-                    if util::is_window_mode() {
-                        self.bell_triggered = true;
-                    } else {
-                        // Relaie la sonnerie au terminal hôte (notification, icône d'urgence).
-                        let mut out = std::io::stdout();
-                        let _ = out.write_all(b"\x07");
-                        let _ = out.flush();
-                    }
+                let Some(index) = self.pane_project.get(&id).and_then(|path| self.project_index(path)) else { return };
+                if self.focused_window && self.active == Some(index) {
+                    return;
                 }
+                self.projects[index].activity = Activity::Bell;
+                self.alert(index, i18n::tr("Un terminal demande ton attention.").into(), true);
                 self.dirty = true;
             }
             TermEvent::ChildExit(_) | TermEvent::Exit => {
@@ -5280,12 +5278,14 @@ impl App {
                 }
             }
         }
-        // La pastille « en cours » clignote et l'indicateur des onglets tourne :
-        // on redessine tant qu'un terminal vient d'écrire (et une fois juste après).
-        if self.projects.iter().any(|p| p.activity == Activity::Running)
-            || self.panes.values().any(|p| p.last_output.elapsed() < crate::terminal::pane::BUSY_WINDOW + Duration::from_millis(400))
-        {
-            self.dirty = true;
+        // Les indicateurs changent bien moins vite que le texte du terminal.
+        if now.duration_since(self.last_activity_frame) >= Duration::from_millis(120) {
+            self.last_activity_frame = now;
+            if self.projects.iter().any(|p| p.activity == Activity::Running)
+                || self.panes.values().any(|p| now.duration_since(p.last_output) < crate::terminal::pane::BUSY_WINDOW + Duration::from_millis(400))
+            {
+                self.dirty = true;
+            }
         }
         for i in 0..self.projects.len() {
             if self.projects[i].refresh_due.is_some_and(|due| due <= now) {
@@ -5295,14 +5295,6 @@ impl App {
             if p.activity == Activity::Running && now.duration_since(p.last_output) > QUIET_AFTER {
                 p.activity = Activity::Done;
                 self.dirty = true;
-            }
-            if let Some(busy) = busy_burst_ended(p.busy_since, p.last_output, now) {
-                p.busy_since = None;
-                let had_unseen_output = std::mem::take(&mut p.busy_unseen);
-                let unseen = !self.focused_window || self.active != Some(i);
-                if unseen && had_unseen_output && busy >= Duration::from_secs(crate::terminal::pane::LONG_COMMAND_SECS) {
-                    self.notify_work_done(i, busy);
-                }
             }
         }
         if let Some((_, error, at)) = &self.toast {
@@ -5444,6 +5436,8 @@ impl App {
                 self.focused_window = true;
                 self.clear_active_tab_done();
                 if let Some(i) = self.active {
+                    self.projects[i].activity = Activity::None;
+                    self.projects[i].last_alert = None;
                     util::withdraw_desktop_notification(&self.projects[i].path);
                     self.request_refresh(i, Duration::ZERO, false);
                 }
@@ -8418,13 +8412,6 @@ fn is_repo_root(path: &Path, repo: &Repo) -> bool {
     canon(path) == canon(&repo.root)
 }
 
-/// Fin d'une série de sorties : les terminaux se sont tus depuis `QUIET_AFTER`. Renvoie la durée
-/// de la série (du premier au dernier octet écrit).
-fn busy_burst_ended(busy_since: Option<Instant>, last_output: Instant, now: Instant) -> Option<Duration> {
-    let since = busy_since?;
-    (now.duration_since(last_output) > QUIET_AFTER).then(|| last_output.saturating_duration_since(since))
-}
-
 fn git_dir_mtimes(git_dir: &Path) -> (Option<SystemTime>, Option<SystemTime>) {
     let mtime = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     (mtime(git_dir.to_path_buf()), mtime(git_dir.join("refs/heads")))
@@ -8551,7 +8538,6 @@ pub(crate) mod tests {
             dirty: false,
             enhanced_keys: false,
             cell_px: (8, 16),
-            bell_triggered: false,
             window_request: None,
             window_maximized: false,
             last_others_poll: now,
@@ -8567,6 +8553,7 @@ pub(crate) mod tests {
             last_md_poll: now,
             last_viewer_check: now,
             last_cmd_watch: now,
+            last_activity_frame: now,
             last_tab_click: None,
             update: UpdateState::default(),
             nested_queue: VecDeque::new(),
@@ -8785,17 +8772,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn busy_burst_ends_after_quiet_period() {
-        let start = Instant::now();
-        let last = start + Duration::from_secs(30);
-        assert_eq!(busy_burst_ended(None, last, last + Duration::from_secs(10)), None);
-        // Toujours en train d'écrire (silence plus court que QUIET_AFTER).
-        assert_eq!(busy_burst_ended(Some(start), last, last + Duration::from_secs(1)), None);
-        // Silence : la série a duré du premier au dernier octet écrit.
-        assert_eq!(
-            busy_burst_ended(Some(start), last, last + QUIET_AFTER + Duration::from_secs(1)),
-            Some(Duration::from_secs(30))
-        );
+    fn notification_click_cancels_cross_project_actions_and_keeps_drafts() {
+        let mut app = test_app_with_projects();
+        for project in &mut app.projects {
+            project.tabs.push(dummy_doc_tab("doc"));
+        }
+        app.ask_discard(vec![Change { path: "file".into(), group: Group::Untracked, code: 'U', orig_path: None }]);
+        assert!(matches!(app.modal, Modal::Confirm { .. }));
+        app.handle(AppEvent::NotificationClicked("/tmp/beta".into()));
+        assert!(matches!(app.modal, Modal::None));
+        assert_eq!(app.active, Some(1));
+        app.set_modal(Modal::Message { input: TextInput::new("draft"), amend: false });
+        app.handle(AppEvent::NotificationClicked("/tmp/alpha".into()));
+        assert_eq!(app.projects[1].draft, "draft");
+        assert!(matches!(app.modal, Modal::None));
+    }
+
+    #[test]
+    fn project_alerts_follow_settings_and_disambiguate_names() {
+        let mut app = test_app_with_projects();
+        app.projects.push(Project::new("/work/alpha".into()));
+        assert_eq!(app.alert_label(0), "tmp/alpha");
+        assert_eq!(app.alert_label(1), "beta");
+        app.alert(1, "bell".into(), true);
+        assert!(app.toast.is_none());
+        app.alert(0, "first".into(), false);
+        app.alert(0, "bell".into(), true);
+        assert_eq!(app.toast.take().unwrap().0, "first");
+        app.settings.notifications = crate::config::Notifications::Off;
+        app.alert(0, "ignored".into(), false);
+        assert!(app.toast.is_none());
     }
 
     #[test]
@@ -9003,7 +9009,6 @@ pub(crate) mod tests {
             dirty: false,
             enhanced_keys: false,
             cell_px: (8, 16),
-            bell_triggered: false,
             window_request: None,
             window_maximized: false,
             last_others_poll: now,
@@ -9019,6 +9024,7 @@ pub(crate) mod tests {
             last_md_poll: now,
             last_viewer_check: now,
             last_cmd_watch: now,
+            last_activity_frame: now,
             last_tab_click: None,
             update: UpdateState::default(),
             nested_queue: VecDeque::new(),
@@ -9320,6 +9326,7 @@ pub(crate) mod tests {
         assert!(matches!(app.projects[0].tabs[1], Tab::Term { done: false, .. }));
 
         // Notification sur un autre projet : coche + toast avec nom du projet + Activity::Done.
+        app.settings.notifications = crate::config::Notifications::All;
         app.notify_command_done(1, 0, "cargo", 3725);
         assert!(matches!(app.projects[1].tabs[0], Tab::Term { done: true, .. }));
         assert_eq!(app.projects[1].activity, Activity::Done);

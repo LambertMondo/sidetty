@@ -708,9 +708,8 @@
 "{m} min {s} s" = "{m} min {s} s"
 "{h} h {m} min" = "{h} h {m} min"
 "{name} terminé ({duration})" = "{name} finished ({duration})"
-"{name} terminé dans {project} ({duration})" = "{name} finished in {project} ({duration})"
-"Activité terminée ({duration})" = "Activity finished ({duration})"
 "… (ligne de journal trop volumineuse)" = "… (log line too large)"
+"notifications inconnu (« {val} ») : utilisation de « active »" = "Unknown notifications value (“{val}”), using “active”"
 "Ouvrir" = "Open"
 
 # --- Défilement dans l'historique (repère et aide) ---

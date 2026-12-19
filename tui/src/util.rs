@@ -10,103 +10,101 @@ use crate::i18n;
 
 static IN_WINDOW_MODE: AtomicBool = AtomicBool::new(false);
 
-/// `notify-send` qui attendent le clic sur leur notification, un au plus par clé (un projet).
-/// Un processus n'est attendu (`wait`) qu'une fois sorti de cette liste : son PID reste à lui tant
-/// qu'il y est, et le signal de `withdraw_locked` ne peut pas toucher un autre processus.
-static PENDING_NOTIFICATIONS: Mutex<Vec<(PathBuf, u64, std::process::Child)>> = Mutex::new(Vec::new());
+/// Une réservation par projet, même pendant la détection des options de notify-send.
+struct Notification {
+    key: PathBuf,
+    token: u64,
+    child: Option<std::process::Child>,
+}
+
+static PENDING_NOTIFICATIONS: Mutex<Vec<Notification>> = Mutex::new(Vec::new());
 static NEXT_NOTIFICATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn pending_notifications() -> std::sync::MutexGuard<'static, Vec<(PathBuf, u64, std::process::Child)>> {
+fn pending_notifications() -> std::sync::MutexGuard<'static, Vec<Notification>> {
     PENDING_NOTIFICATIONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Le bouton (`--action`) n'existe que depuis libnotify 0.7.10 : Ubuntu 22.04 et Debian 11 ont
-/// la 0.7.9, dont `notify-send` refuserait l'option et n'afficherait rien.
-fn notify_send_has_actions() -> bool {
-    static HAS_ACTIONS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HAS_ACTIONS.get_or_init(|| {
-        std::process::Command::new("notify-send")
-            .arg("--help")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--action"))
-    })
+pub fn one_line(text: &str) -> String {
+    text.replace(char::is_control, " ")
 }
 
-/// Envoie une notification du bureau avec `notify-send` et un bouton `action_label`, à la place
-/// de celle encore ouverte pour la même clé `key` (un projet). Rien en SSH (elle s'afficherait
-/// sur la machine distante) ni sans session de bureau. Attend que la notification soit fermée :
-/// à appeler hors du fil de l'interface. Vrai si elle a été cliquée.
-pub fn desktop_notify(key: &Path, title: &str, body: &str, action_label: &str) -> bool {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
+/// Réserver avant de lancer le fil permet d'annuler un envoi encore en préparation.
+pub fn reserve_notification(key: &Path) -> Option<u64> {
     let in_ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].iter().any(|v| env::var_os(v).is_some());
     let has_session = ["DBUS_SESSION_BUS_ADDRESS", "WAYLAND_DISPLAY", "DISPLAY"]
         .iter()
         .any(|v| env::var_os(v).is_some_and(|x| !x.is_empty()));
-    // Les tests n'envoient jamais de vraie notification.
     if in_ssh || !has_session || cfg!(test) {
-        return false;
+        return None;
     }
+    let mut pending = pending_notifications();
+    withdraw_locked(&mut pending, Some(key));
+    let token = NEXT_NOTIFICATION.fetch_add(1, Ordering::Relaxed);
+    pending.push(Notification { key: key.to_owned(), token, child: None });
+    Some(token)
+}
+
+/// Attend le clic hors du fil de l'interface. Les anciennes versions de libnotify
+/// ne prennent pas en charge --action (0.7.10) ou --app-icon.
+pub fn desktop_notify(token: u64, title: &str, body: &str, action_label: &str) -> bool {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    static OPTIONS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let &(actions, app_icon) = OPTIONS.get_or_init(|| {
+        let Ok(help) = Command::new("notify-send").arg("--help").output() else { return (false, false) };
+        let text = String::from_utf8_lossy(&help.stdout);
+        (text.contains("--action"), text.contains("--app-icon"))
+    });
     let mut command = Command::new("notify-send");
-    command.args(["--app-name=Sidetty", "--icon=utilities-terminal"]);
-    if !notify_send_has_actions() {
-        // Sans bouton, `notify-send` rend la main tout de suite : rien à suivre.
-        let _ = command.arg("--").arg(title).arg(body).stdin(Stdio::null()).stderr(Stdio::null()).status();
-        return false;
+    command.args(["--app-name=Sidetty", "--expire-time=8000"]);
+    let icon = crate::desktop::install_icon().unwrap_or_else(|| crate::desktop::APP_ID.into());
+    command.arg("--icon").arg(&icon);
+    if app_icon {
+        command.arg("--app-icon").arg(&icon);
     }
-    command
-        .arg(format!("--action=default={action_label}"))
-        .arg("--")
-        .arg(title)
-        .arg(body)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let (token, mut stdout) = {
+    if actions {
+        command.arg(format!("--action=default={action_label}"));
+    }
+    let body = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    command.arg("--").arg(title).arg(body).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut stdout = {
         let mut pending = pending_notifications();
-        withdraw_locked(&mut pending, Some(key));
-        let Ok(mut child) = command.spawn() else { return false };
-        let Some(stdout) = child.stdout.take() else {
-            reap_in_background(child);
+        let Some(i) = pending.iter().position(|n| n.token == token) else { return false };
+        let Ok(mut child) = command.spawn() else {
+            pending.remove(i);
             return false;
         };
-        let token = NEXT_NOTIFICATION.fetch_add(1, Ordering::Relaxed);
-        pending.push((key.to_path_buf(), token, child));
-        (token, stdout)
+        let stdout = child.stdout.take().expect("stdout piped");
+        pending[i].child = Some(child);
+        stdout
     };
-    // `notify-send` écrit le nom de l'action cliquée, puis se termine (fin du flux).
     let mut out = String::new();
     let _ = stdout.read_to_string(&mut out);
     let mut child = {
         let mut pending = pending_notifications();
-        // Retirée entre-temps : celui qui l'a retirée attend le processus.
-        let Some(i) = pending.iter().position(|(_, t, _)| *t == token) else { return false };
-        pending.remove(i).2
+        let Some(i) = pending.iter().position(|n| n.token == token) else { return false };
+        pending.remove(i).child.expect("notify-send started")
     };
-    child.wait().is_ok_and(|s| s.success()) && out.trim() == "default"
+    child.wait().is_ok_and(|s| s.success()) && actions && out.trim() == "default"
 }
 
-/// Ferme la notification encore ouverte pour `key` (le projet est de nouveau sous les yeux).
 pub fn withdraw_desktop_notification(key: &Path) {
     withdraw_locked(&mut pending_notifications(), Some(key));
 }
 
-/// Ferme toutes les notifications encore ouvertes (à la sortie : plus personne pour le clic).
 pub fn withdraw_desktop_notifications() {
     withdraw_locked(&mut pending_notifications(), None);
 }
 
-fn withdraw_locked(pending: &mut Vec<(PathBuf, u64, std::process::Child)>, key: Option<&Path>) {
+fn withdraw_locked(pending: &mut Vec<Notification>, key: Option<&Path>) {
     let mut i = 0;
     while i < pending.len() {
-        if key.is_some_and(|k| pending[i].0 != k) {
+        if key.is_some_and(|k| pending[i].key != k) {
             i += 1;
             continue;
         }
-        let (_, _, child) = pending.remove(i);
-        // Sur SIGINT, `notify-send` ferme sa notification avant de quitter.
+        let Some(child) = pending.remove(i).child else { continue };
+        // Sur SIGINT, notify-send ferme sa notification avant de quitter.
         // SAFETY : le processus n'a pas encore été attendu, son PID est toujours le sien.
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
         reap_in_background(child);

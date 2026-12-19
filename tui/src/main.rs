@@ -7,6 +7,8 @@
 mod agents;
 mod app;
 mod config;
+#[path = "window/desktop.rs"]
+mod desktop;
 mod files;
 mod git;
 mod i18n;
@@ -126,7 +128,7 @@ fn main() -> std::io::Result<()> {
         if want_window {
             // Avant d'ouvrir la fenêtre : le bureau doit déjà connaître son entrée `.desktop`
             // pour lui donner l'icône de sidetty.
-            window::desktop::install();
+            desktop::install();
             if !opts.foreground && caller.is_tty {
                 match launch::spawn_detached_window(&opts.dirs, caller, opts.close_terminal) {
                     DetachOutcome::Launched { close_parent } => {

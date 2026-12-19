@@ -3,19 +3,22 @@
 import unittest
 
 from sidetty import i18n
-from sidetty.terminal.command_watch import ACTIVITY_QUIET_SECONDS, LONG_COMMAND_SECS, CommandWatch, busy_burst_ended, format_duration
+from sidetty.terminal.command_watch import LONG_COMMAND_SECS, CommandWatch, alert_allowed, alert_label, format_duration
 
 
 class CommandWatchTest(unittest.TestCase):
     def test_constant(self):
         self.assertEqual(LONG_COMMAND_SECS, 10)
 
-    def test_busy_burst_ends_after_quiet_period(self):
-        self.assertIsNone(busy_burst_ended(None, 30.0, 40.0))
-        # Toujours en train d'écrire (silence plus court que le délai de repos).
-        self.assertIsNone(busy_burst_ended(0.0, 30.0, 31.0))
-        # Silence : la série a duré du premier au dernier octet écrit.
-        self.assertEqual(busy_burst_ended(0.0, 30.0, 30.0 + ACTIVITY_QUIET_SECONDS + 1), 30.0)
+    def test_project_alerts(self):
+        paths = ["/tmp/alpha", "/tmp/beta", "/work/alpha"]
+        self.assertEqual(alert_label(paths[0], paths), "tmp/alpha")
+        self.assertEqual(alert_label(paths[1], paths), "beta")
+        self.assertFalse(alert_allowed("active", False, True, None, 42))
+        self.assertFalse(alert_allowed("off", True, False, None, 42))
+        self.assertFalse(alert_allowed("active", True, True, 33, 42))
+        self.assertTrue(alert_allowed("active", True, True, 32, 42))
+        self.assertTrue(alert_allowed("all", False, False, 41, 42))
 
     def test_idle_stays_silent(self):
         watch = CommandWatch()
