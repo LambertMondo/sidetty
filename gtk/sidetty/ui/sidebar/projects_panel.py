@@ -2,6 +2,7 @@
 
 from gi.repository import Gdk, Gtk, Pango
 
+from ...config import safe_int
 from ...git import display_ref
 from ...git import worktree as worktree_mod
 from ...i18n import N_, tr, tr_n
@@ -301,11 +302,69 @@ class ProjectsPanel(Gtk.Box):
         self.scroller = Gtk.ScrolledWindow(
             hscrollbar_policy=Gtk.PolicyType.NEVER,
             propagate_natural_height=True,
+            min_content_height=48,
             max_content_height=230,
+            vexpand=True,
         )
         self.scroller.set_child(self.list)
         self.append(header)
-        self.append(self.scroller)
+        # Garder le titre au-dessus du séparateur. Quand la liste est repliée,
+        # Gtk.Paned masque aussi sa poignée et rend la place aux cartes suivantes.
+        self.split = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL, wide_handle=True, vexpand=True)
+        self.split.add_css_class("projects-split")
+        self.split.set_start_child(self.scroller)
+        self.split.set_resize_start_child(False)
+        self.split.set_resize_end_child(True)
+        self.split.set_shrink_start_child(False)
+        self.split.set_shrink_end_child(False)
+        self._height = safe_int(window.state.get("projects_height"), None, min_value=48, max_value=16384)
+        self._applying_height = False
+        self.append(self.split)
+        self.split.connect("notify::position", self._position_changed)
+        self.split.connect("notify::max-position", self._apply_height)
+        adjustment = self.scroller.get_vadjustment()
+        adjustment.connect("changed", self._apply_height)
+        adjustment.connect("changed", self._reveal_selection)
+
+    def preferred_height(self):
+        return self._height
+
+    def _target_height(self):
+        natural = self._height
+        if natural is None:
+            _, natural, _, _ = self.scroller.measure(Gtk.Orientation.VERTICAL, -1)
+        limits = self.split.props
+        return max(limits.min_position, min(natural, limits.max_position or 16384))
+
+    def _apply_height(self, *_args):
+        if self._collapsed or not self.split.props.max_position:
+            return
+        # Le mode automatique suit la liste. Le redimensionnement de la fenêtre
+        # peut contraindre la hauteur sans écraser le choix de l'utilisateur.
+        self._applying_height = True
+        try:
+            self.split.set_position(self._target_height())
+        finally:
+            self._applying_height = False
+
+    def _position_changed(self, *_args):
+        if self._collapsed or self._applying_height or not self.split.props.position_set:
+            return
+        position = self.split.get_position()
+        if position != self._target_height():
+            self._height = position
+
+    def adjust_height(self, delta):
+        current = self.split.get_position() or self._target_height()
+        self._height = max(48, min(current + delta, self.split.props.max_position or 16384)) if delta else None
+        self._apply_height()
+
+    def _reveal_selection(self, adjustment):
+        row = self.list.get_selected_row()
+        if row is None or not row.get_visible() or row.get_height() <= 0:
+            return
+        rect = row.get_allocation()
+        adjustment.clamp_page(rect.y, rect.y + rect.height)
 
     def _on_row_activated(self, _list, row):
         if isinstance(row, WorktreeGroupRow):
@@ -409,6 +468,7 @@ class ProjectsPanel(Gtk.Box):
     def set_collapsed(self, collapsed):
         self._collapsed = bool(collapsed)
         self.scroller.set_visible(not self._collapsed)
+        self._apply_height()
         self._refresh_header()
 
     def add(self, project, index=None):
@@ -429,6 +489,10 @@ class ProjectsPanel(Gtk.Box):
         self._relayout()
         for row in self.rows.values():
             row.refresh()
+        # Quand la liste raccourcit et tient déjà dans le cadre, son ajustement
+        # de défilement ne change pas. Recalculer aussi après retrait ou repli.
+        if self._height is None:
+            self._apply_height()
 
     def update(self, project):
         row = self.rows.get(project.path)
@@ -447,3 +511,4 @@ class ProjectsPanel(Gtk.Box):
         if not row.get_visible() and project.worktree_of in self.groups:
             self.window.toggle_worktree_group(project.worktree_of)
         self.list.select_row(row)
+        self._reveal_selection(self.scroller.get_vadjustment())

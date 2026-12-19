@@ -177,6 +177,15 @@ label.deleted-file {
   100% { opacity: 1; }
 }
 
+paned.projects-split > separator {
+  min-height: 6px;
+  background-color: alpha(currentColor, 0.06);
+}
+
+paned.projects-split > separator:hover {
+  background-color: alpha(@accent_color, 0.32);
+}
+
 /* Terminaux et diffs */
 paned.terminal-split > separator {
   min-width: 1px;

@@ -857,6 +857,7 @@ pub enum Action {
     ToggleAllBranches,
     ToggleSidebar,
     ToggleCard(Card),
+    ProjectsHeight(i16),
     SidebarWider,
     SidebarNarrower,
     GraphBigger,
@@ -936,6 +937,8 @@ fn shortcut_action(key: &KeyEvent) -> Option<Action> {
                 'X' => Action::OpenPalette,
                 'C' => Action::CommitMessage,
                 'B' => Action::ToggleSidebar,
+                'J' => Action::ProjectsHeight(2),
+                'K' => Action::ProjectsHeight(-2),
                 'R' => Action::Refresh,
                 'H' => Action::Help,
                 'Q' => Action::Quit,
@@ -972,6 +975,7 @@ fn terminal_scroll_key(key: &KeyEvent, mode: TermMode) -> Option<Scroll> {
 #[derive(Clone)]
 pub enum Drag {
     Sidebar,
+    Projects,
     Graph { start_y: u16, dragged: bool },
     Viewer,
     Separator(Sep),
@@ -1042,6 +1046,7 @@ pub struct HitMap {
     pub viewer_border: Option<Rect>,
     pub sidebar_area: Rect,
     pub sidebar_border: Option<Rect>,
+    pub projects_border: Option<Rect>,
     pub graph_border: Option<Rect>,
     pub seps: Vec<Sep>,
     pub split_area: Rect,
@@ -1090,6 +1095,7 @@ pub struct App {
     pub sidebar_collapsed: bool,
     pub collapsed_cards: HashSet<Card>,
     pub sidebar_width: u16,
+    pub projects_height: Option<u16>,
     pub viewer_width: Option<u16>,
     pub all_branches: bool,
     pub busy: usize,
@@ -1207,6 +1213,7 @@ impl App {
             focused_window: true,
             theme: state.theme.as_deref().and_then(themes::find),
             graph_height: state.graph_height,
+            projects_height: state.projects_height,
             drag: None,
             clipboard: None,
             last_selection: None,
@@ -1792,6 +1799,7 @@ impl App {
         self.state.graph_all_branches = Some(self.all_branches);
         self.state.theme = self.theme.as_ref().map(|t| t.id.clone());
         self.state.graph_height = self.graph_height;
+        self.state.projects_height = self.projects_height;
         self.state.viewer_width = self.viewer_width;
         if self.persist {
             self.state.save();
@@ -5803,6 +5811,9 @@ impl App {
         ));
         v.push(e(i18n::tr("Affichage : élargir la barre latérale"), "", Action::SidebarWider));
         v.push(e(i18n::tr("Affichage : rétrécir la barre latérale"), "", Action::SidebarNarrower));
+        v.push(e(i18n::tr("Affichage : agrandir le panneau Projets"), i18n::tr("Alt+Maj+J"), Action::ProjectsHeight(2)));
+        v.push(e(i18n::tr("Affichage : réduire le panneau Projets"), i18n::tr("Alt+Maj+K"), Action::ProjectsHeight(-2)));
+        v.push(e(i18n::tr("Affichage : hauteur automatique du panneau Projets"), "", Action::ProjectsHeight(0)));
         v.push(e(i18n::tr("Affichage : agrandir le graphe"), "", Action::GraphBigger));
         v.push(e(i18n::tr("Affichage : réduire le graphe"), "", Action::GraphSmaller));
         v.push(e(i18n::tr("Affichage : thème…"), "", Action::ThemeMenu));
@@ -5981,6 +5992,21 @@ impl App {
             Action::ToggleCard(card) => {
                 self.set_sidebar_collapsed(false);
                 self.toggle_card(card);
+            }
+            Action::ProjectsHeight(delta) => {
+                self.set_sidebar_collapsed(false);
+                self.expand_card(Card::Projects);
+                if delta == 0 {
+                    self.projects_height = None;
+                } else {
+                    let current = if self.hit.projects_area.height >= 3 {
+                        self.hit.projects_area.height
+                    } else {
+                        self.projects_height.unwrap_or_else(|| crate::ui::auto_projects_height(self.project_rows().len()))
+                    };
+                    self.resize_projects(current.saturating_add_signed(delta));
+                }
+                self.save_state();
             }
             Action::SidebarWider => {
                 self.set_sidebar_collapsed(false);
@@ -7814,6 +7840,10 @@ impl App {
                 self.open_add_project();
                 return;
             }
+            if self.hit.projects_border.is_some_and(|r| inside(&r)) {
+                self.drag = Some(Drag::Projects);
+                return;
+            }
             if self.hit.graph_border.is_some_and(|r| inside(&r)) {
                 self.drag = Some(Drag::Graph { start_y: y, dragged: false });
                 return;
@@ -8220,16 +8250,26 @@ impl App {
         true
     }
 
+    fn resize_projects(&mut self, height: u16) {
+        let max = if self.hit.sidebar_area.height == 0 {
+            u16::MAX
+        } else {
+            crate::ui::max_projects_height(self.hit.sidebar_area.height, self.hit.agents_area.height, &self.collapsed_cards)
+        };
+        self.projects_height = Some(height.clamp(3, max));
+    }
+
     fn drag_to(&mut self, drag: &Drag, x: u16, y: u16) {
         match drag {
             Drag::Sidebar => {
                 let total = self.hit.sidebar_area.width + self.hit.workspace_area.width;
-                self.sidebar_width = (x.saturating_sub(self.hit.sidebar_area.x) + 1).clamp(24, total.saturating_sub(30).max(24));
+                self.sidebar_width = x.saturating_sub(self.hit.sidebar_area.x).saturating_add(1).clamp(24, total.saturating_sub(30).clamp(24, 120));
             }
+            Drag::Projects => self.resize_projects(y.saturating_sub(self.hit.sidebar_area.y).saturating_add(1)),
             Drag::Graph { .. } => {
                 let side = self.hit.sidebar_area;
                 let height = side.bottom().saturating_sub(y);
-                let max = side.height.saturating_sub(self.hit.projects_area.height + self.hit.agents_area.height + 6).max(3);
+                let max = side.height.saturating_sub(self.hit.projects_area.height).saturating_sub(self.hit.agents_area.height).saturating_sub(8).max(3);
                 self.graph_height = Some(height.clamp(3, max));
             }
             Drag::Viewer => {
@@ -8537,6 +8577,7 @@ pub(crate) mod tests {
             focused_window: true,
             theme: themes::find("nord"),
             graph_height: None,
+            projects_height: None,
             drag: None,
             clipboard: None,
             last_selection: None,
@@ -9009,6 +9050,7 @@ pub(crate) mod tests {
             focused_window: true,
             theme: None,
             graph_height: None,
+            projects_height: None,
             drag: None,
             clipboard: None,
             last_selection: None,
@@ -9066,6 +9108,38 @@ pub(crate) mod tests {
         collapsed.insert(Card::Git);
         collapsed.insert(Card::Graph);
         assert_eq!(next_section(Section::Projects, true, &collapsed, true), None);
+    }
+
+    #[test]
+    fn project_panel_drag_shortcuts_collapse_and_reset() {
+        let mut app = test_app_with_projects();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|frame| app.render(frame)).unwrap();
+        assert_eq!(app.hit.projects_area.height, 4);
+        let grip = app.hit.projects_border.unwrap();
+        let mouse = |kind, dy| MouseEvent {
+            kind, column: grip.x + 4, row: grip.y + dy, modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0));
+        app.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 9));
+        app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 9));
+        assert_eq!(app.state.projects_height, Some(13));
+        term.draw(|frame| app.render(frame)).unwrap();
+        assert_eq!(app.hit.projects_area.height, 13);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::ALT | KeyModifiers::SHIFT));
+        assert_eq!(app.state.projects_height, Some(11));
+        app.run_action(Action::ToggleCard(Card::Projects));
+        term.draw(|frame| app.render(frame)).unwrap();
+        assert_eq!(app.hit.projects_area.height, 1);
+        assert!(app.hit.projects_border.is_none());
+        app.handle_key(KeyEvent::new(KeyCode::Char('J'), KeyModifiers::ALT));
+        term.draw(|frame| app.render(frame)).unwrap();
+        assert_eq!(app.hit.projects_area.height, 13);
+        app.run_action(Action::ProjectsHeight(0));
+        term.draw(|frame| app.render(frame)).unwrap();
+        assert_eq!(app.state.projects_height, None);
+        assert_eq!(app.hit.projects_area.height, 4);
     }
 
     #[test]

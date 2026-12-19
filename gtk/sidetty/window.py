@@ -458,12 +458,13 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.agents_panel = AgentsPanel(self)
         self.git_panel = GitPanel(self)
         self.sidebar.append(self.projects_panel)
+        lower = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        lower.append(self.agents_panel)
         agents_sep = Gtk.Separator()
-        self.sidebar.append(agents_sep)
-        self.sidebar.append(self.agents_panel)
+        lower.append(agents_sep)
         self.agents_panel.bind_separator(agents_sep)
-        self.sidebar.append(Gtk.Separator())
-        self.sidebar.append(self.git_panel)
+        lower.append(self.git_panel)
+        self.projects_panel.split.set_end_child(lower)
 
         self.sidebar_rail = SidebarRail(self)
         self.sidebar_stack = Gtk.Stack(hhomogeneous=False, vhomogeneous=False)
@@ -565,6 +566,9 @@ class SidettyWindow(Adw.ApplicationWindow):
             ("install-helix", self.open_helix_install),
             ("sidebar-wider", lambda: self._adjust_sidebar(40)),
             ("sidebar-narrower", lambda: self._adjust_sidebar(-40)),
+            ("projects-bigger", lambda: self._adjust_projects(60)),
+            ("projects-smaller", lambda: self._adjust_projects(-60)),
+            ("projects-auto", lambda: self._adjust_projects(0)),
             ("graph-bigger", lambda: self._adjust_graph(60)),
             ("graph-smaller", lambda: self._adjust_graph(-60)),
             ("search-terminal", lambda: self._with_view(lambda v: v.open_search())),
@@ -2027,6 +2031,12 @@ class SidettyWindow(Adw.ApplicationWindow):
         self._expanded_sidebar_width = pos
         self.paned.set_position(pos)
 
+    def _adjust_projects(self, delta):
+        self.set_sidebar_collapsed(False)
+        self.expand_card("projects")
+        self.projects_panel.adjust_height(delta)
+        self.save_state()
+
     def _adjust_graph(self, delta):
         self.set_sidebar_collapsed(False)
         self.expand_card("git")
@@ -2123,6 +2133,9 @@ class SidettyWindow(Adw.ApplicationWindow):
             (tr("Affichage : replier ou déplier la carte {name}", name=tr("Graphe")), "", lambda: self.toggle_card("graph", expand_sidebar=True)),
             (tr("Affichage : élargir la barre latérale"), "", act("win.sidebar-wider")),
             (tr("Affichage : rétrécir la barre latérale"), "", act("win.sidebar-narrower")),
+            (tr("Affichage : agrandir le panneau Projets"), tr("Alt+Maj+J"), act("win.projects-bigger")),
+            (tr("Affichage : réduire le panneau Projets"), tr("Alt+Maj+K"), act("win.projects-smaller")),
+            (tr("Affichage : hauteur automatique du panneau Projets"), "", act("win.projects-auto")),
             (tr("Affichage : agrandir le graphe"), "", act("win.graph-bigger")),
             (tr("Affichage : réduire le graphe"), "", act("win.graph-smaller")),
             (tr("Affichage : thème…"), "", act("win.theme-menu")),
@@ -2816,6 +2829,7 @@ class SidettyWindow(Adw.ApplicationWindow):
                 (tr("Remonter / redescendre dans l'historique"), "<Shift>Page_Up <Shift>Page_Down <Shift>Home <Shift>End"),
                 (tr("Rechercher dans l'historique"), "<Alt><Shift>s"),
                 (tr("Projet suivant / précédent"), "<Alt><Shift>Page_Down <Alt><Shift>Page_Up"),
+                (tr("Agrandir / réduire le panneau Projets"), "<Alt><Shift>j <Alt><Shift>k"),
                 (tr("Ajouter un projet"), "<Alt><Shift>o"),
                 (tr("Carré des agents (ou historique)"), "<Alt><Shift>a"),
                 (tr("Panneau git / message de commit"), "<Alt><Shift>g <Alt><Shift>c"),
@@ -2873,6 +2887,7 @@ class SidettyWindow(Adw.ApplicationWindow):
         if not self._sidebar_collapsed and self.paned.get_position() >= 200:
             self._expanded_sidebar_width = self.paned.get_position()
         st.set("sidebar_width", int(self._expanded_sidebar_width))
+        st.set("projects_height", self.projects_panel.preferred_height())
         st.set("collapsed_cards", serialize_collapsed_cards(self._collapsed_cards))
         graph_split = self.git_panel.graph_split_position()
         if graph_split > 0:

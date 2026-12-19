@@ -52,7 +52,7 @@ const NEW_WORKTREE_SIZE: (u16, u16) = (80, 19);
 const OPEN_WORKTREE_SIZE: (u16, u16) = (80, 18);
 const RENAME_TAB_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
-const HELP_SIZE: (u16, u16) = (96, 48);
+const HELP_SIZE: (u16, u16) = (96, 49);
 const INSTRUCTIONS_SIZE: (u16, u16) = (92, 24);
 
 /// Symbole d'état d'un agent (indicateur animé quand actif, comme les onglets).
@@ -666,6 +666,17 @@ pub struct SidebarRects {
     pub graph: Option<Rect>,
 }
 
+pub fn auto_projects_height(count: usize) -> u16 {
+    count.clamp(1, 8) as u16 + 2
+}
+
+pub fn max_projects_height(height: u16, agents_height: u16, collapsed: &HashSet<Card>) -> u16 {
+    // Garder accessibles les en-têtes, les commandes Git et au moins un fichier.
+    let git = if collapsed.contains(&Card::Git) { 1 } else { 8 };
+    let graph = if collapsed.contains(&Card::Graph) { 1 } else { 3 };
+    height.saturating_sub(agents_height).saturating_sub(git + graph).max(3)
+}
+
 /// Répartit la hauteur de la barre latérale entre Projets, Agents, Git et Graphe.
 /// Une carte repliée n'occupe qu'une ligne ; la hauteur libérée va à Git s'il est déplié,
 /// sinon au Graphe ; si les deux sont repliés, l'espace restant reste vide en bas.
@@ -673,38 +684,33 @@ pub fn sidebar_card_rects(
     area: Rect,
     projects_count: usize,
     visible_agents_count: usize,
+    projects_height: Option<u16>,
     graph_height: Option<u16>,
     collapsed: &HashSet<Card>,
 ) -> SidebarRects {
     let mut y = area.y;
     let bottom = area.bottom();
 
+    let agents_h = if visible_agents_count == 0 {
+        0
+    } else if collapsed.contains(&Card::Agents) {
+        1
+    } else {
+        visible_agents_count.min(agents::MAX_PANEL_ROWS) as u16 + 2
+    };
     let proj_wanted = if collapsed.contains(&Card::Projects) {
         1
     } else {
-        (projects_count.clamp(1, 8) as u16) + 2
+        let max = max_projects_height(area.height, agents_h, collapsed);
+        projects_height.unwrap_or_else(|| auto_projects_height(projects_count)).clamp(3, max)
     };
     let projects_h = proj_wanted.min(bottom.saturating_sub(y));
     let projects = Rect::new(area.x, y, area.width, projects_h);
     y += projects_h;
 
-    let agents = if visible_agents_count > 0 {
-        let wanted = if collapsed.contains(&Card::Agents) {
-            1
-        } else {
-            (visible_agents_count.clamp(1, agents::MAX_PANEL_ROWS) as u16) + 2
-        };
-        let h = wanted.min(bottom.saturating_sub(y));
-        if h > 0 {
-            let r = Rect::new(area.x, y, area.width, h);
-            y += h;
-            Some(r)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let agents_h = agents_h.min(bottom.saturating_sub(y));
+    let agents = (agents_h > 0).then(|| Rect::new(area.x, y, area.width, agents_h));
+    y += agents_h;
 
     let rest = bottom.saturating_sub(y);
     let git_col = collapsed.contains(&Card::Git);
@@ -713,8 +719,8 @@ pub fn sidebar_card_rects(
     let (git_h, graph_h) = match (git_col, graph_col) {
         (false, false) => {
             if rest >= 7 {
-                let default_graph = (rest * 2 / 5).max(5);
-                let max_graph = rest.saturating_sub(5).max(3);
+                let default_graph = ((rest as u32 * 2 / 5) as u16).max(5);
+                let max_graph = rest.saturating_sub(8).max(3);
                 let gh = graph_height.unwrap_or(default_graph).clamp(3, max_graph);
                 let gh = gh.min(rest.saturating_sub(4));
                 (rest - gh, gh)
@@ -1658,9 +1664,10 @@ impl App {
         } else {
             0
         };
-        let rects = sidebar_card_rects(area, self.project_rows().len(), visible_agents_len, self.graph_height, &self.collapsed_cards);
+        let rows = self.project_rows();
+        let rects = sidebar_card_rects(area, rows.len(), visible_agents_len, self.projects_height, self.graph_height, &self.collapsed_cards);
         if rects.projects.height > 0 {
-            self.render_projects(f, rects.projects);
+            self.render_projects(f, rects.projects, &rows);
         }
         if let Some(agents_area) = rects.agents {
             self.render_agents(f, agents_area);
@@ -1738,7 +1745,7 @@ impl App {
         f.render_widget(Paragraph::new(lines), inner);
     }
 
-    fn render_projects(&mut self, f: &mut Frame, area: Rect) {
+    fn render_projects(&mut self, f: &mut Frame, area: Rect, rows: &[ProjectRow]) {
         let focused = self.focus == Focus::Sidebar && self.section == Section::Projects;
         self.hit.projects_area = area;
         if area.width >= 10 {
@@ -1763,11 +1770,14 @@ impl App {
             return;
         }
         let title = format!("▾ {}", i18n::tr("Projets"));
-        let b = block(&title, focused).title(Line::from(buttons).right_aligned());
+        let mut b = block(&title, focused).title(Line::from(buttons).right_aligned());
+        if area.height >= 3 {
+            self.hit.projects_border = Some(Rect::new(area.x, area.bottom() - 1, area.width.saturating_sub(1), 1));
+            b = b.title_bottom(Line::from(Span::styled(" ━━━ ", dim())).centered());
+        }
         let inner = b.inner(area);
         f.render_widget(b, area);
         let height = inner.height as usize;
-        let rows = self.project_rows();
         // Garde-fou : la sélection reste dans la liste, sinon le cadre défilerait dans le vide.
         self.sel_project = self.sel_project.min(rows.len().saturating_sub(1));
         let offset = self.sel_project.saturating_sub(height.saturating_sub(1));
@@ -4132,6 +4142,7 @@ fn help_lines() -> Vec<Line<'static>> {
         key(i18n::tr("Maj+PgPréc/Suiv · Début/Fin"), i18n::tr("remonter / redescendre dans l'historique")),
         key(i18n::tr("Alt+Maj+S"), i18n::tr("rechercher dans l'historique")),
         key(i18n::tr("Alt+Maj+PgSuiv · PgPréc"), i18n::tr("projet suivant · précédent")),
+        key(i18n::tr("Alt+Maj+J · Alt+Maj+K"), i18n::tr("Agrandir / réduire le panneau Projets")),
         key(i18n::tr("Alt+Maj+O"), i18n::tr("ajouter un projet (dossier)")),
         key(i18n::tr("Alt+Maj+A"), i18n::tr("carré des agents (ou historique)")),
         key(i18n::tr("Alt+Maj+G · Alt+Maj+C"), i18n::tr("panneau git · message de commit")),
@@ -4800,12 +4811,33 @@ mod tests {
     }
 
     #[test]
+    fn projects_height_adapts_without_hiding_neighbouring_panels() {
+        let cards = HashSet::new();
+        let layout = |height, preferred| {
+            sidebar_card_rects(Rect::new(0, 0, 30, height), 80, 2, preferred, Some(10), &cards)
+        };
+        assert_eq!(layout(40, None).projects.height, 10);
+        assert_eq!(layout(40, Some(0)).projects.height, 3);
+        let r = layout(40, Some(u16::MAX));
+        assert_eq!(r.projects.height, 25);
+        assert_eq!(r.agents.unwrap().height, 4);
+        assert_eq!(r.git.height, 8);
+        assert_eq!(r.graph.unwrap().height, 3);
+        for h in 0..40 {
+            let r = layout(h, Some(20));
+            assert!(r.projects.bottom() <= h && r.git.bottom() <= h);
+            assert!(r.graph.is_none_or(|g| g.bottom() == h));
+        }
+        assert_eq!(layout(40, Some(20)).projects.height, 20);
+    }
+
+    #[test]
     fn sidebar_card_rects_redistributes_freed_height() {
         let area = Rect::new(0, 0, 42, 40);
         let mut collapsed = HashSet::new();
 
         // Tout déplié sans agents, hauteur graphe mémorisée = 10.
-        let r = sidebar_card_rects(area, 3, 0, Some(10), &collapsed);
+        let r = sidebar_card_rects(area, 3, 0, None, Some(10), &collapsed);
         assert_eq!(r.projects.height, 5); // 3 + 2
         assert!(r.agents.is_none());
         assert_eq!(r.git.height, 25);
@@ -4814,14 +4846,14 @@ mod tests {
 
         // Projets replié : ses 4 lignes libérées vont à Git (graphe garde 10).
         collapsed.insert(Card::Projects);
-        let r = sidebar_card_rects(area, 3, 0, Some(10), &collapsed);
+        let r = sidebar_card_rects(area, 3, 0, None, Some(10), &collapsed);
         assert_eq!(r.projects.height, 1);
         assert_eq!(r.git.height, 29);
         assert_eq!(r.graph.unwrap().height, 10);
 
         // Agents visible et replié : 1 ligne.
         collapsed.insert(Card::Agents);
-        let r = sidebar_card_rects(area, 3, 2, Some(10), &collapsed);
+        let r = sidebar_card_rects(area, 3, 2, None, Some(10), &collapsed);
         assert_eq!(r.projects.height, 1);
         assert_eq!(r.agents.unwrap().height, 1);
         assert_eq!(r.git.height, 28);
@@ -4830,7 +4862,7 @@ mod tests {
         // Graphe replié, Git déplié : Git prend tout le reste sauf 1 ligne pour Graphe.
         collapsed.clear();
         collapsed.insert(Card::Graph);
-        let r = sidebar_card_rects(area, 3, 0, Some(10), &collapsed);
+        let r = sidebar_card_rects(area, 3, 0, None, Some(10), &collapsed);
         assert_eq!(r.projects.height, 5);
         assert_eq!(r.git.height, 34);
         assert_eq!(r.graph.unwrap().height, 1);
@@ -4839,7 +4871,7 @@ mod tests {
         // Git replié, Graphe déplié : Graphe prend tout le reste sauf 1 ligne pour Git.
         collapsed.clear();
         collapsed.insert(Card::Git);
-        let r = sidebar_card_rects(area, 3, 0, Some(10), &collapsed);
+        let r = sidebar_card_rects(area, 3, 0, None, Some(10), &collapsed);
         assert_eq!(r.projects.height, 5);
         assert_eq!(r.git.height, 1);
         assert_eq!(r.graph.unwrap().height, 34);
@@ -4847,12 +4879,34 @@ mod tests {
 
         // Git et Graphe tous deux repliés : 1 ligne chacun, espace restant vide en bas.
         collapsed.insert(Card::Graph);
-        let r = sidebar_card_rects(area, 3, 0, Some(10), &collapsed);
+        let r = sidebar_card_rects(area, 3, 0, None, Some(10), &collapsed);
         assert_eq!(r.projects.height, 5);
         assert_eq!(r.git.height, 1);
         assert_eq!(r.graph.unwrap().height, 1);
         assert_eq!(r.graph.unwrap().bottom(), 7);
         assert!(r.graph.unwrap().bottom() < area.bottom());
+    }
+
+    #[test]
+    fn git_change_hits_follow_scrolling_and_mixed_groups() {
+        let mut app = crate::app::tests::test_app_with_projects();
+        app.projects[0].repo = Some(git::Repo { root: "/tmp/alpha".into(), git_dir: "/tmp/alpha/.git".into(), worktree_of: None });
+        let mut data = String::from("1 M. N... 100644 100644 100644 aaa bbb staged\0");
+        for i in 0..10_000 {
+            let prefix = if i % 2 == 0 { "?" } else { "1 .M N... 100644 100644 100644 aaa bbb" };
+            data.push_str(&format!("{prefix} file{i:05}\0"));
+        }
+        app.projects[0].status = Some(git::parse_status(data.as_bytes()));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(36, 8)).unwrap();
+        for (selected, expected) in [(0, "staged"), (10_000, "file09999"), (3, "file00002")] {
+            app.hit.changes.clear();
+            app.sel_change = selected;
+            term.draw(|f| app.render_changes_tab(f, f.area(), 0, true)).unwrap();
+            assert!(app.hit.changes.len() <= 6);
+            let (_, rect) = app.hit.changes.iter().find(|(i, _)| *i == selected).unwrap();
+            let row: String = (0..36).map(|x| term.backend().buffer()[(x, rect.y)].symbol()).collect();
+            assert!(row.contains(expected), "{row}");
+        }
     }
 
     #[test]
@@ -4890,28 +4944,6 @@ mod tests {
         assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Expand));
         assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Project(0)));
         assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Project(1)));
-    }
-
-    #[test]
-    fn git_change_hits_follow_scrolling_and_mixed_groups() {
-        let mut app = crate::app::tests::test_app_with_projects();
-        app.projects[0].repo = Some(git::Repo { root: "/tmp/alpha".into(), git_dir: "/tmp/alpha/.git".into(), worktree_of: None });
-        let mut data = String::from("1 M. N... 100644 100644 100644 aaa bbb staged\0");
-        for i in 0..10_000 {
-            let prefix = if i % 2 == 0 { "?" } else { "1 .M N... 100644 100644 100644 aaa bbb" };
-            data.push_str(&format!("{prefix} file{i:05}\0"));
-        }
-        app.projects[0].status = Some(git::parse_status(data.as_bytes()));
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(36, 8)).unwrap();
-        for (selected, expected) in [(0, "staged"), (10_000, "file09999"), (3, "file00002")] {
-            app.hit.changes.clear();
-            app.sel_change = selected;
-            term.draw(|f| app.render_changes_tab(f, f.area(), 0, true)).unwrap();
-            assert!(app.hit.changes.len() <= 6);
-            let (_, rect) = app.hit.changes.iter().find(|(i, _)| *i == selected).unwrap();
-            let row: String = (0..36).map(|x| term.backend().buffer()[(x, rect.y)].symbol()).collect();
-            assert!(row.contains(expected), "{row}");
-        }
     }
 
     #[test]

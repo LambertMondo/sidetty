@@ -35,6 +35,8 @@ ACCELS = {
     "win.zoom-in": ["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"],
     "win.zoom-out": ["<Ctrl>minus", "<Ctrl>KP_Subtract"],
     "win.zoom-reset": ["<Ctrl>0", "<Ctrl>KP_0", "<Ctrl>agrave"],
+    "win.projects-bigger": ["<Alt><Shift>j"],
+    "win.projects-smaller": ["<Alt><Shift>k"],
     "win.next-project": ["<Alt><Shift>Page_Down", "<Ctrl><Alt>Page_Down"],
     "win.prev-project": ["<Alt><Shift>Page_Up", "<Ctrl><Alt>Page_Up"],
     "win.focus-left": ["<Alt><Shift>Left"],

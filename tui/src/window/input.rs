@@ -273,7 +273,7 @@ pub fn cursor_for_cell(app: &App, col: u16, row: u16, ctrl_held: bool) -> Cursor
     if app.hit.sidebar_border.is_some_and(|r| inside(&r)) || app.hit.viewer_border.is_some_and(|r| inside(&r)) {
         return CursorIcon::ColResize;
     }
-    if app.hit.graph_border.is_some_and(|r| inside(&r)) {
+    if app.hit.projects_border.is_some_and(|r| inside(&r)) || app.hit.graph_border.is_some_and(|r| inside(&r)) {
         return CursorIcon::RowResize;
     }
     if let Some(sep) = app.hit.seps.iter().find(|s| inside(&s.rect)) {

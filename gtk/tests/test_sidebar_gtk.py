@@ -13,9 +13,43 @@ except (ImportError, ValueError):
 
 from sidetty import window
 from sidetty.ui.sidebar.git_panel import GitPanel
+from sidetty.ui.sidebar.projects_panel import ProjectsPanel
 
 
-class DraftTest(unittest.TestCase):
+class ProjectsPanelTest(unittest.TestCase):
+    def test_height_clamps_without_losing_preference_and_resets_to_natural(self):
+        split = Mock()
+        split.props = SimpleNamespace(min_position=58, max_position=120, position_set=True)
+        scroller = Mock()
+        scroller.measure.return_value = (58, 230, -1, -1)
+        panel = SimpleNamespace(split=split, scroller=scroller, _height=318, _applying_height=False, _collapsed=False)
+        panel._target_height = lambda: ProjectsPanel._target_height(panel)
+        panel._apply_height = lambda: ProjectsPanel._apply_height(panel)
+        panel._apply_height()
+        split.set_position.assert_called_with(120)
+        split.get_position.return_value = 120
+        ProjectsPanel._position_changed(panel)
+        self.assertEqual(panel._height, 318)
+        split.props.max_position = 340
+        panel._apply_height()
+        split.set_position.assert_called_with(318)
+        split.get_position.return_value = 290
+        ProjectsPanel._position_changed(panel)
+        self.assertEqual(panel._height, 290)
+        ProjectsPanel.adjust_height(panel, -60)
+        split.set_position.assert_called_with(230)
+        ProjectsPanel.adjust_height(panel, 0)
+        self.assertIsNone(panel._height)
+        split.set_position.assert_called_with(230)
+
+    def test_smaller_list_remeasures_only_in_auto_mode(self):
+        panel = Mock(rows={}, _height=None)
+        ProjectsPanel.refresh_all(panel)
+        panel._apply_height.assert_called_once()
+        panel._height = 300
+        ProjectsPanel.refresh_all(panel)
+        panel._apply_height.assert_called_once()
+
     def test_draft_updates_only_if_unchanged_in_original_project(self):
         project = SimpleNamespace(draft="old")
         panel = Mock(project=project)

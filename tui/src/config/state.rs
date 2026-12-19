@@ -173,6 +173,8 @@ pub struct State {
     pub projects: Vec<PathBuf>,
     pub active_project: Option<PathBuf>,
     pub sidebar_width: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects_height: Option<u16>,
     pub graph_all_branches: Option<bool>,
     pub theme: Option<String>,
     pub graph_height: Option<u16>,
@@ -284,16 +286,19 @@ mod tests {
         assert!(!state.sidebar_collapsed);
         assert!(state.collapsed_cards.is_empty());
         assert_eq!(state.sidebar_width, Some(36));
+        assert_eq!(state.projects_height, None);
     }
 
     #[test]
     fn sidebar_collapsed_and_collapsed_cards_round_trip() {
         let mut state = State::default();
         state.sidebar_collapsed = true;
+        state.projects_height = Some(14);
         state.collapsed_cards = vec!["projects".into(), "graph".into()];
         let json = serde_json::to_string(&state).unwrap();
         let decoded: State = serde_json::from_str(&json).unwrap();
         assert!(decoded.sidebar_collapsed);
+        assert_eq!(decoded.projects_height, Some(14));
         assert_eq!(decoded.collapsed_cards, vec!["projects", "graph"]);
     }
 
