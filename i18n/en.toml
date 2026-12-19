@@ -710,6 +710,7 @@
 "{name} terminé ({duration})" = "{name} finished ({duration})"
 "{name} terminé dans {project} ({duration})" = "{name} finished in {project} ({duration})"
 "Activité terminée ({duration})" = "Activity finished ({duration})"
+"… (ligne de journal trop volumineuse)" = "… (log line too large)"
 "Ouvrir" = "Open"
 
 # --- Défilement dans l'historique (repère et aide) ---

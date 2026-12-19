@@ -228,6 +228,21 @@ class AgentsModelTest(unittest.TestCase):
             at_exp = (FIXTURES_ROOT / "conversations" / "expected" / "agy-transcript.txt").read_text(encoding="utf-8").splitlines()
             self.assertEqual(_serialize_entries(at_entries), at_exp)
 
+    def test_log_backlog_and_oversized_partial_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "output.log"
+            log.write_bytes(b"ready\n")
+            tailer = agents.LogTailer(_make_test_agent("generic", log), brain_dir=Path(tmp))
+            tailer.read_next()
+            with log.open("ab") as handle:
+                handle.write(b"x" * (2 * agents.MAX_INITIAL_LOG_BYTES + 1) + b"\nnext")
+            self.assertEqual(tailer.read_next(eof_flush=True)[1], [])
+            self.assertTrue(tailer.has_more)
+            self.assertEqual(len(tailer.read_next(eof_flush=True)[1]), 1)
+            self.assertFalse(tailer.partial)
+            self.assertEqual([e.text for e in tailer.read_next(eof_flush=True)[1]], ["next"])
+            self.assertFalse(tailer.has_more)
+
     def test_incremental_tailer_and_partial_line(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "agent.jsonl"

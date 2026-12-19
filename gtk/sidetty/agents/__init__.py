@@ -1175,6 +1175,8 @@ class LogTailer:
         self.offset = 0
         self.initialized = False
         self.partial = b""
+        self.has_more = False
+        self._skip_line = False
         self.detected_model: str | None = None
         self._mode = "claude-code" if agent.source == "claude" else "undecided"
         self._agy_conv_id: str | None = None
@@ -1188,6 +1190,8 @@ class LogTailer:
         self.offset = 0
         self.initialized = False
         self.partial = b""
+        self.has_more = False
+        self._skip_line = False
         self.detected_model = None
         self.active_path = self.log_path
         self._mode = "claude-code" if self.source == "claude" else "undecided"
@@ -1201,6 +1205,7 @@ class LogTailer:
     def _push(self, out: list[LogEntry], kind: str, text: str) -> None:
         self._last_kind = kind
         out.append(LogEntry(kind, text))
+        prune_entries(out)
 
     def _emit_command_prompt(self, out: list[LogEntry]) -> None:
         prompt = prompt_from_command(self.command)
@@ -1266,36 +1271,43 @@ class LogTailer:
                 return reset, out
 
         try:
-            size = self.active_path.stat().st_size
             with open(self.active_path, "rb") as handle:
-                if not self.initialized:
-                    self.initialized = True
-                    if size > MAX_INITIAL_LOG_BYTES:
-                        start = size - MAX_INITIAL_LOG_BYTES
-                        handle.seek(start)
-                        raw = handle.read()
-                        self.offset = start + len(raw)
-                        nl = raw.find(b"\n")
-                        raw = raw[nl + 1 :] if nl != -1 else b""
-                    else:
-                        raw = handle.read()
-                        self.offset = len(raw)
-                elif size > self.offset:
-                    handle.seek(self.offset)
-                    raw = handle.read()
-                    self.offset += len(raw)
-                else:
-                    raw = b""
+                size = os.fstat(handle.fileno()).st_size
+                start = self.offset if self.initialized else max(0, size - MAX_INITIAL_LOG_BYTES)
+                handle.seek(start)
+                raw = handle.read(min(MAX_INITIAL_LOG_BYTES, max(0, size - start)))
         except OSError:
+            return reset, out
+
+        if not self.initialized and start:
+            self._skip_line = True
+        self.initialized = True
+        self.offset = start + len(raw)
+        self.has_more = self.offset < size
+        eof_flush = eof_flush and not self.has_more
+        if not raw and not eof_flush:
             return reset, out
 
         buf = self.partial + raw
         self.partial = b""
-        parts = buf.split(b"\n")
-        complete = parts[:-1]
-        remainder = parts[-1]
-        for chunk in complete:
-            self._decode_raw_line(chunk, out)
+        pos = 0
+        while True:
+            end = buf.find(b"\n", pos)
+            line = buf[pos:end] if end >= 0 else buf[pos:]
+            if self._skip_line:
+                self._skip_line = end < 0
+            elif len(line) > MAX_INITIAL_LOG_BYTES:
+                self._push(out, "plain", i18n.tr("… (ligne de journal trop volumineuse)"))
+                self._skip_line = end < 0
+            elif end >= 0:
+                self._decode_raw_line(line, out)
+            else:
+                break
+            if end < 0:
+                line = b""
+                break
+            pos = end + 1
+        remainder = line
         if remainder:
             if eof_flush:
                 if self._mode == "plain":

@@ -52,7 +52,9 @@ Principes :
 - L'onglet suit le journal **en direct** : les nouvelles entrées arrivent en bas ; le défilement
   automatique s'arrête quand on remonte et reprend quand on revient en bas.
 - À l'ouverture, seuls les **2 derniers Mio** du journal sont lus ; ensuite, lecture incrémentale à
-  partir du dernier octet lu (toutes les 250 à 500 ms, seulement pour les onglets ouverts). Si le
+  partir du dernier octet lu (toutes les 250 à 500 ms, seulement pour les onglets ouverts).
+  Chaque lecture traite au plus 2 Mio. Une ligne de plus de 2 Mio est signalée puis ignorée
+  jusqu’au prochain saut de ligne. Le fichier sur disque reste intact. Si le
   fichier suivi rétrécit (réécriture), la vue repart de zéro (détection comprise). Au-delà de 5 000
   entrées gardées dans un onglet, les plus anciennes sont retirées pour revenir à 4 000.
 - L'onglet reste ouvert quand l'agent se termine ; une dernière entrée indique le résultat

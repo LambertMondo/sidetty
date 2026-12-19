@@ -1433,6 +1433,7 @@ fn extract_user_request(content: &str) -> String {
 fn push_entry(out: &mut Vec<LogEntry>, last_kind: &mut Option<EntryKind>, kind: EntryKind, text: String) {
     *last_kind = Some(kind);
     out.push(LogEntry { kind, text });
+    prune_entries(out);
 }
 
 /// Décode une ligne JSON d'un journal Claude Code (`.jsonl`) ou d'un flux `claude -p`.
@@ -1728,6 +1729,8 @@ pub struct LogTailer {
     pub offset: u64,
     pub initialized: bool,
     pub partial: Vec<u8>,
+    pub has_more: bool,
+    skip_line: bool,
     pub detected_model: Option<String>,
     mode: DecoderMode,
     seen_prompt: bool,
@@ -1755,6 +1758,8 @@ impl LogTailer {
             offset: 0,
             initialized: false,
             partial: Vec::new(),
+            has_more: false,
+            skip_line: false,
             detected_model: None,
             mode,
             seen_prompt: false,
@@ -1768,6 +1773,8 @@ impl LogTailer {
         self.offset = 0;
         self.initialized = false;
         self.partial.clear();
+        self.has_more = false;
+        self.skip_line = false;
         self.detected_model = None;
         self.active_path = self.log_path.clone();
         self.mode = match self.source {
@@ -1860,37 +1867,47 @@ impl LogTailer {
             return ReadChunk { reset, entries: out };
         };
         let len = meta.len();
-        let mut raw = Vec::new();
-        if !self.initialized {
+        let start = if self.initialized { self.offset } else { len.saturating_sub(MAX_INITIAL_LOG_BYTES) };
+        if start == self.offset && len == start && !eof_flush {
             self.initialized = true;
-            if len > MAX_INITIAL_LOG_BYTES {
-                let start = len - MAX_INITIAL_LOG_BYTES;
-                if file.seek(SeekFrom::Start(start)).is_ok() && file.read_to_end(&mut raw).is_ok() {
-                    self.offset = start + raw.len() as u64;
-                    if let Some(nl) = raw.iter().position(|&b| b == b'\n') {
-                        raw.drain(..=nl);
-                    } else {
-                        raw.clear();
-                    }
-                }
-            } else if file.read_to_end(&mut raw).is_ok() {
-                self.offset = raw.len() as u64;
-            }
-        } else if len > self.offset && file.seek(SeekFrom::Start(self.offset)).is_ok() && file.read_to_end(&mut raw).is_ok() {
-            self.offset += raw.len() as u64;
+            self.has_more = false;
+            return ReadChunk { reset, entries: out };
         }
+        let mut raw = Vec::new();
+        let count = len.saturating_sub(start).min(MAX_INITIAL_LOG_BYTES);
+        if file.seek(SeekFrom::Start(start)).is_err() || file.take(count).read_to_end(&mut raw).is_err() {
+            return ReadChunk { reset, entries: out };
+        }
+        if !self.initialized && start > 0 {
+            self.skip_line = true;
+        }
+        self.initialized = true;
+        self.offset = start + raw.len() as u64;
+        self.has_more = self.offset < len;
+        let eof_flush = eof_flush && !self.has_more;
 
-        let mut buf = std::mem::take(&mut self.partial);
-        buf.extend_from_slice(&raw);
-        let mut start = 0;
-        for (idx, &b) in buf.iter().enumerate() {
-            if b == b'\n' {
-                let slice = &buf[start..idx];
-                self.decode_raw_line(slice, &mut out);
-                start = idx + 1;
+        let buf = if self.partial.is_empty() {
+            raw
+        } else {
+            let mut partial = std::mem::take(&mut self.partial);
+            partial.extend_from_slice(&raw);
+            partial
+        };
+        let mut lines = buf.split(|&b| b == b'\n').peekable();
+        let mut remainder = &[][..];
+        while let Some(line) = lines.next() {
+            let complete = lines.peek().is_some();
+            if self.skip_line {
+                self.skip_line = !complete;
+            } else if line.len() > MAX_INITIAL_LOG_BYTES as usize {
+                push_entry(&mut out, &mut self.last_kind, EntryKind::Plain, i18n::tr("… (ligne de journal trop volumineuse)").into());
+                self.skip_line = !complete;
+            } else if complete {
+                self.decode_raw_line(line, &mut out);
+            } else {
+                remainder = line;
             }
         }
-        let remainder = &buf[start..];
         if !remainder.is_empty() {
             if eof_flush {
                 match self.mode {
@@ -2423,6 +2440,27 @@ mod tests {
                 .collect();
             assert_eq!(serialize_entries(&at_chunk.entries), at_exp);
         });
+    }
+
+    #[test]
+    fn log_backlog_and_oversized_partial_line() {
+        let tmp = TempDir::new("tail-backlog");
+        let log = tmp.0.join("output.log");
+        fs::write(&log, "ready\n").unwrap();
+        let agent = make_test_agent(AgentSource::Generic, log.clone(), Vec::new());
+        let mut tailer = LogTailer::with_brain_dir(&agent, tmp.0.clone());
+        tailer.read_next(false);
+        let mut file = OpenOptions::new().append(true).open(log).unwrap();
+        file.write_all(&vec![b'x'; 2 * MAX_INITIAL_LOG_BYTES as usize + 1]).unwrap();
+        file.write_all(b"\nnext").unwrap();
+        assert!(tailer.read_next(true).entries.is_empty());
+        assert!(tailer.has_more);
+        assert_eq!(tailer.read_next(true).entries.len(), 1);
+        assert!(tailer.partial.is_empty());
+        let last = tailer.read_next(true);
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].text, "next");
+        assert!(!tailer.has_more);
     }
 
     #[test]

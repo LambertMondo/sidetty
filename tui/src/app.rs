@@ -4099,7 +4099,10 @@ impl App {
         }
         *inflight = true;
         *last_poll = Instant::now();
+        // Un seul lecteur en vol, inutile de recopier une longue ligne incomplète.
+        let partial = std::mem::take(&mut tailer.partial);
         let mut tailer_clone = tailer.clone();
+        tailer_clone.partial = partial;
         let agent_clone = agent.clone();
         let eof_flush = !agent.state.is_active();
         let need_end = !agent.state.is_active() && !*end_appended;
@@ -4108,7 +4111,7 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let chunk = tailer_clone.read_next(eof_flush);
-            let end_entry = if need_end { agents::end_line(&agent_clone, util::now_secs()) } else { None };
+            let end_entry = if need_end && !tailer_clone.has_more { agents::end_line(&agent_clone, util::now_secs()) } else { None };
             let _ = tx.send(AppEvent::Agents(AgentsMsg::LogChunk {
                 project,
                 key,

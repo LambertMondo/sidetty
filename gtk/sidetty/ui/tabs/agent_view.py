@@ -285,7 +285,7 @@ class AgentView(Gtk.Box):
 
         def work():
             reset, entries = self._tailer.read_next(eof_flush=eof_flush)
-            end = agent_mod.end_line(agent_snapshot, int(time.time())) if need_end else None
+            end = agent_mod.end_line(agent_snapshot, int(time.time())) if need_end and not self._tailer.has_more else None
             return reset, entries, end, self._tailer.detected_model
 
         def done(result, error):

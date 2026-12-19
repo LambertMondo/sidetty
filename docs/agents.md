@@ -52,7 +52,9 @@ Principles:
 - The tab tails the log **live**: new entries appear at the bottom; auto-scroll pauses when you
   scroll up and resumes when you return to the bottom.
 - On open, only the **last 2 MiB** of the log are read; afterwards, incremental reads continue from
-  the last byte offset (every 250–500 ms, only for open tabs). If the tailed file shrinks
+  the last byte offset (every 250–500 ms, only for open tabs). Each read handles up to 2 MiB.
+  The viewer marks lines longer than 2 MiB and skips to the next newline. The log on disk
+  stays intact. If the tailed file shrinks
   (rewritten), the view resets and re-detects from the start. Beyond 5,000 kept entries in a tab,
   the oldest entries are pruned back down to 4,000.
 - The tab stays open when the agent finishes; a final entry shows the outcome
