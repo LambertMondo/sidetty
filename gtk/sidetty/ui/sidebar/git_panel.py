@@ -971,7 +971,7 @@ class GitPanel(Gtk.Box):
 
     def run_git(self, description, func, success=None, on_done=None, project=None):
         project = self.project if project is None else project
-        if project is None:
+        if project is None or project not in self.window.projects:
             return
         repo = project.repo
         self._set_busy(1)
@@ -1029,7 +1029,7 @@ class GitPanel(Gtk.Box):
         untracked = [c for c in changes if c.group == "untracked"]
         if len(changes) == 1:
             change = changes[0]
-            heading = tr("Annuler les modifications de « {name} » ?", name=os.path.basename(safe_text(change.path)))
+            heading = tr("Annuler les modifications de « {name} » ?", name=safe_text(change.path))
             body = tr("Le fichier non suivi sera supprimé définitivement.") if untracked else tr("Les modifications non indexées seront perdues.")
         else:
             heading = tr("Annuler les modifications de {n} fichiers ?", n=len(changes))
@@ -1076,7 +1076,8 @@ class GitPanel(Gtk.Box):
         st = project.status if project else None
         if st is None or self._busy:
             return
-        message = self._message_text().strip()
+        submitted = self._message_text()
+        message = submitted.strip()
         if st.conflicts:
             self.window.toast(tr("Résous et indexe d'abord les conflits"))
             return
@@ -1097,9 +1098,7 @@ class GitPanel(Gtk.Box):
             return out
 
         def done(_result):
-            if self.project is project:
-                self.message.get_buffer().set_text("")
-            project.draft = ""
+            self._replace_draft(project, submitted, "")
 
         if amend and push:
             success = tr("Commit modifié et poussé")
@@ -1134,7 +1133,14 @@ class GitPanel(Gtk.Box):
                 self.window.toast(tr("{op} terminé", op=title))
             self.window.git_ctl.request(project, 0)
 
-        run_async(operation, done)
+        def work():
+            if method in ("fetch", "push"):
+                return operation()
+            # Pull et sync changent les fichiers comme les autres écritures.
+            with project.repo.lock:
+                return operation()
+
+        run_async(work, done)
 
     def _init_repo(self):
         project = self.project
@@ -1166,11 +1172,23 @@ class GitPanel(Gtk.Box):
 
     # -- message généré ------------------------------------------------------ #
 
+    def _replace_draft(self, project, expected, replacement):
+        # L'utilisateur peut continuer à écrire ou passer sur un autre projet
+        # pendant un hook de commit ou la génération d'un message.
+        current = self._message_text() if self.project is project else project.draft
+        if current != expected:
+            return False
+        project.draft = replacement
+        if self.project is project:
+            self.message.get_buffer().set_text(replacement)
+        return True
+
     def generate_message(self):
         project = self.project
         if self._ai_busy or project is None or not project.repo.is_repo:
             return
         repo = project.repo
+        submitted = self._message_text()
         command = self.window.settings.get("commit_message_command")
         self._ai_busy = True
         self.ai_button.set_sensitive(False)
@@ -1238,10 +1256,7 @@ class GitPanel(Gtk.Box):
             if error is not None:
                 self.window.show_error(tr("Génération du message"), str(error))
                 return
-            if text:
-                if self.project is project:
-                    self.message.get_buffer().set_text(text)
-                else:
-                    project.draft = text
+            if text and not self._replace_draft(project, submitted, text) and self.project is project:
+                self.window.toast(tr("Brouillon modifié, message généré ignoré."))
 
         run_async(work, done)

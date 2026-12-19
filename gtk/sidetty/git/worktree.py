@@ -175,6 +175,17 @@ def insert_index(projects: list[tuple[str, str | None]], main_repo: str) -> int:
     return pos
 
 
+def _project_groups(projects):
+    """Indexe les worktrees une fois pour la liste ou le rail."""
+    children = {path: [] for path, _ in projects}
+    for i, (_, parent) in enumerate(projects):
+        if parent in children:
+            children[parent].append(i)
+    for i, (path, parent) in enumerate(projects):
+        if parent not in children:
+            yield i, path, children[path]
+
+
 def project_rows(
     projects: list[tuple[str, str | None]],
     expanded: list[str],
@@ -190,13 +201,9 @@ def project_rows(
     `("branches", dépôt, nombre, déplié)` ou `("branch", dépôt, nom)`. Même calcul dans
     tui/src/git/worktree.rs (`tests/fixtures/branches/cases.toml`)."""
     branches = branches or {}
-    open_paths = {path for path, _of in projects}
     rows: list[tuple] = []
-    for i, (path, of) in enumerate(projects):
-        if of is not None and of in open_paths:
-            continue  # affiché sous son dépôt
+    for i, path, kids in _project_groups(projects):
         rows.append(("project", i))
-        kids = [j for j, (_p, o) in enumerate(projects) if o == path]
         if len(kids) >= 2:
             is_open = path in expanded
             rows.append(("worktrees", path, len(kids), is_open))
@@ -217,12 +224,7 @@ def rail_groups(projects: list[tuple[str, str | None]]) -> list[list[int]]:
     """Projets du rail (barre latérale rétractée) : un worktree dont le dépôt est ouvert n'y a pas
     de ligne à lui (son initiale serait celle du dépôt), il compte avec son dépôt. Chaque élément :
     l'indice du projet affiché, suivi de ceux des worktrees qu'il représente."""
-    open_paths = {path for path, _of in projects}
-    return [
-        [i] + [j for j, (_p, o) in enumerate(projects) if o == path]
-        for i, (path, of) in enumerate(projects)
-        if of is None or of not in open_paths
-    ]
+    return [[i, *kids] for i, _, kids in _project_groups(projects)]
 
 
 def filter_openable_worktrees(worktrees: list[Worktree], main_repo: str, open_paths: list[str]) -> list[Worktree]:

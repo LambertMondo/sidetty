@@ -25,6 +25,10 @@ const MESSAGE_TIMEOUT: Duration = Duration::from_secs(180);
 
 fn base_command(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
+    // Les chemins sélectionnés viennent du statut, jamais d'un motif de recherche.
+    if matches!(args.first(), Some(&("add" | "reset" | "rm" | "checkout" | "clean" | "diff"))) && args.contains(&"--") {
+        cmd.arg("--literal-pathspecs");
+    }
     cmd.args(["-c", "core.quotepath=off", "-c", "color.ui=false"])
         .args(args)
         .current_dir(cwd)
@@ -49,7 +53,21 @@ pub struct Output {
 
 /// Exécute `cmd` en nouvelle session avec un délai limite ; tue tout le groupe de
 /// processus si l'échéance est dépassée.
-pub fn run_command(mut cmd: Command, input: Option<&[u8]>, timeout: Duration, label: &str) -> GitResult<Output> {
+pub fn run_command(cmd: Command, input: Option<&[u8]>, timeout: Duration, label: &str) -> GitResult<Output> {
+    run_command_limited(cmd, input, timeout, label, u64::MAX)
+}
+
+/// Vider le tube même après la limite : Git peut encore écrire avant de terminer.
+fn read_pipe(mut pipe: impl Read, max_bytes: u64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = pipe.by_ref().take(max_bytes).read_to_end(&mut buf);
+    if buf.len() as u64 == max_bytes {
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+    }
+    buf
+}
+
+fn run_command_limited(mut cmd: Command, input: Option<&[u8]>, timeout: Duration, label: &str, max_bytes: u64) -> GitResult<Output> {
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -73,22 +91,10 @@ pub fn run_command(mut cmd: Command, input: Option<&[u8]>, timeout: Duration, la
             }
         })
     });
-    let mut stdout_pipe = child.stdout.take();
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe.take() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let mut stderr_pipe = child.stderr.take();
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe.take() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let stdout_pipe = child.stdout.take().expect("stdout piped");
+    let stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_thread = thread::spawn(move || read_pipe(stdout_pipe, max_bytes));
+    let stderr_thread = thread::spawn(move || read_pipe(stderr_pipe, MAX_OUTPUT as u64));
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -235,6 +241,9 @@ pub struct Status {
     pub operation: Option<String>,
     pub remotes: Vec<String>,
     pub refs_sig: u64,
+    // Un statut est remplacé en bloc à chaque rafraîchissement.
+    pub unique_paths: std::sync::OnceLock<usize>,
+    pub working_order: std::sync::OnceLock<Vec<usize>>,
 }
 
 impl Status {
@@ -243,24 +252,42 @@ impl Status {
     }
 
     pub fn total(&self) -> usize {
-        let mut paths: Vec<&str> = self
-            .staged
-            .iter()
-            .chain(&self.unstaged)
-            .chain(&self.untracked)
-            .chain(&self.conflicts)
-            .map(|c| c.path.as_str())
-            .collect();
-        paths.sort_unstable();
-        paths.dedup();
-        paths.len()
+        *self.unique_paths.get_or_init(|| {
+            let mut paths: Vec<_> = self.conflicts.iter().chain(&self.staged)
+                .chain(&self.unstaged).chain(&self.untracked).map(|c| c.path.as_str()).collect();
+            paths.sort_unstable();
+            paths.dedup();
+            paths.len()
+        })
     }
 
-    /// Modifications non indexées et fichiers non suivis, triés ensemble.
-    pub fn working_changes(&self) -> Vec<Change> {
-        let mut v: Vec<Change> = self.unstaged.iter().chain(&self.untracked).cloned().collect();
-        v.sort_by_key(|c| c.path.to_lowercase());
-        v
+    pub fn change_count(&self) -> usize {
+        self.conflicts.len() + self.staged.len() + self.unstaged.len() + self.untracked.len()
+    }
+
+    /// Même ordre pour le rendu et les actions. Seuls les indices du groupe mixte
+    /// sont triés, une fois par statut, sans recopier les noms de fichier.
+    pub fn change(&self, index: usize) -> Option<&Change> {
+        if index < self.conflicts.len() {
+            return self.conflicts.get(index);
+        }
+        let index = index - self.conflicts.len();
+        if index < self.staged.len() {
+            return self.staged.get(index);
+        }
+        let index = index - self.staged.len();
+        let working = |i: usize| {
+            if i < self.unstaged.len() { self.unstaged.get(i) } else { self.untracked.get(i - self.unstaged.len()) }
+        };
+        if self.unstaged.is_empty() || self.untracked.is_empty() {
+            return working(index);
+        }
+        let order = self.working_order.get_or_init(|| {
+            let mut indices: Vec<_> = (0..self.unstaged.len() + self.untracked.len()).collect();
+            indices.sort_by_cached_key(|&i| working(i).unwrap().path.to_lowercase());
+            indices
+        });
+        working(*order.get(index)?)
     }
 }
 
@@ -420,7 +447,7 @@ pub fn parse_status(data: &[u8]) -> Status {
         }
     }
     for group in [&mut st.staged, &mut st.unstaged, &mut st.untracked, &mut st.conflicts] {
-        group.sort_by_key(|c| c.path.to_lowercase());
+        group.sort_by_cached_key(|c| c.path.to_lowercase());
     }
     st
 }
@@ -508,6 +535,9 @@ impl Repo {
             return Err(text(&out.stderr).trim().to_string());
         }
         let mut st = parse_status(&out.stdout);
+        // Préparer les compteurs et l'ordre hors du fil de l'interface.
+        st.total();
+        st.change(st.conflicts.len() + st.staged.len());
         st.operation = self.operation();
         st.remotes = self.remotes();
         if let Ok(refs) = run(&self.root, &["for-each-ref", "--format=%(objectname) %(refname)"], None) {
@@ -545,12 +575,18 @@ impl Repo {
     // -- index ---------------------------------------------------------------- //
 
     pub fn stage(&self, paths: &[String]) -> GitResult<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
         let mut args = vec!["add", "-A", "--"];
         args.extend(paths.iter().map(String::as_str));
         self.git(&args).map(|_| ())
     }
 
     pub fn unstage(&self, paths: &[String]) -> GitResult<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
         let mut args: Vec<&str> = if self.has_head() { vec!["reset", "-q", "HEAD", "--"] } else { vec!["rm", "--cached", "-r", "-q", "--"] };
         args.extend(paths.iter().map(String::as_str));
         self.git(&args).map(|_| ())
@@ -567,6 +603,17 @@ impl Repo {
     pub fn discard(&self, changes: &[Change]) -> GitResult<()> {
         let tracked: Vec<&str> = changes.iter().filter(|c| c.group == Group::Unstaged).map(|c| c.path.as_str()).collect();
         let untracked: Vec<&str> = changes.iter().filter(|c| c.group == Group::Untracked).map(|c| c.path.as_str()).collect();
+        // Un chemin explicite autorise git clean à supprimer un dossier même
+        // sans -d. Contrôler tout le lot avant la première modification.
+        for &path in tracked.iter().chain(&untracked) {
+            match self.root.join(path).symlink_metadata() {
+                Ok(info) if info.is_dir() => {
+                    return Err(i18n::trf("Annulation refusée, « {path} » est un dossier. Actualise le dépôt.", &[("path", path)]));
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+                _ => {} // un fichier suivi supprimé peut être restauré
+            }
+        }
         if !tracked.is_empty() {
             let mut args = vec!["checkout", "--"];
             args.extend(tracked);
@@ -788,6 +835,16 @@ impl Repo {
 
     // -- diffs --------------------------------------------------------------- //
 
+    /// Un octet de plus permet à la vue de signaler la troncature.
+    fn preview(&self, args: &[&str], limit: usize) -> GitResult<String> {
+        let label = format!("git {}", args[0]);
+        let out = run_command_limited(base_command(&self.root, args), None, DEFAULT_TIMEOUT, &label, limit as u64 + 1)?;
+        if args.contains(&"--no-index") && out.code == 1 {
+            return Ok(text(&out.stdout));
+        }
+        check(out, args[0])
+    }
+
     pub fn diff_change(&self, change: &Change) -> GitResult<String> {
         if change.group == Group::Untracked {
             let full = self.root.join(&change.path);
@@ -803,8 +860,7 @@ impl Repo {
                     ));
                 }
             }
-            let out = run(&self.root, &["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", &change.path], None)?;
-            let s = text(&out.stdout);
+            let s = self.preview(&["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", &change.path], MAX_OUTPUT)?;
             return Ok(if s.is_empty() { format!("{}\n", i18n::tr("(fichier vide)")) } else { limit(s) });
         }
         let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-M"];
@@ -814,7 +870,7 @@ impl Repo {
         args.push("--");
         let paths = change.paths();
         args.extend(paths.iter().map(String::as_str));
-        let s = self.git(&args)?;
+        let s = self.preview(&args, MAX_OUTPUT)?;
         Ok(if s.is_empty() {
             format!("{}\n", i18n::tr("(aucune différence de contenu : changement de mode ou de type)"))
         } else {
@@ -831,7 +887,7 @@ impl Repo {
             i18n::tr("Auteur  : "),
             i18n::tr("Date    : ")
         );
-        self.git(&[
+        self.preview(&[
             "show",
             "--no-color",
             "--no-ext-diff",
@@ -842,19 +898,19 @@ impl Repo {
             &fmt_arg,
             sha,
             "--",
-        ])
+        ], MAX_OUTPUT)
         .map(limit)
     }
 
     pub fn diff_for_message(&self) -> GitResult<String> {
-        let mut diff = self.git(&["diff", "--cached", "--no-color", "--no-ext-diff", "--stat", "--patch"])?;
+        let mut diff = self.preview(&["diff", "--cached", "--no-color", "--no-ext-diff", "--stat", "--patch"], 60_000)?;
         if diff.trim().is_empty() {
             let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--stat", "--patch"];
             if self.has_head() {
                 args.push("HEAD");
             }
-            diff = self.git(&args).unwrap_or_default();
-            let untracked = self.git(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default();
+            diff = self.preview(&args, 60_000).unwrap_or_default();
+            let untracked = self.preview(&["ls-files", "--others", "--exclude-standard"], 60_000).unwrap_or_default();
             if !untracked.trim().is_empty() {
                 diff.push('\n');
                 diff.push_str(i18n::tr("Nouveaux fichiers non suivis :"));
@@ -1065,6 +1121,52 @@ mod tests {
         assert_eq!(out.code, 0);
         assert_eq!(out.stdout.len(), payload.len());
         assert_eq!(out.stdout, payload);
+    }
+
+    #[test]
+    fn literal_paths_and_bounded_preview() {
+        let dir = std::env::temp_dir().join(format!("sidetty-git-literal-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        check(run(&dir, &["init", "-q"], None).unwrap(), "init").unwrap();
+        let repo = Repo::discover(&dir).unwrap();
+        let target = dir.join("*.txt");
+        let other = dir.join("keep.txt");
+        std::fs::write(&target, "selected\n").unwrap();
+        std::fs::write(&other, "untouched\n").unwrap();
+        repo.stage(&[]).unwrap();
+        assert!(repo.status().unwrap().staged.is_empty());
+        repo.stage(&["*.txt".into()]).unwrap();
+        repo.unstage(&[]).unwrap();
+        assert_eq!(repo.status().unwrap().staged.len(), 1);
+        repo.stage(&["keep.txt".into()]).unwrap();
+        std::fs::write(&target, "modified\n").unwrap();
+        std::fs::write(&other, "important\n").unwrap();
+        let selected = repo.status().unwrap().unstaged.into_iter().find(|c| c.path == "*.txt").unwrap();
+        assert!(!repo.diff_change(&selected).unwrap().contains("important"));
+        repo.discard(&[selected]).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "selected\n");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "important\n");
+        repo.unstage(&["*.txt".into()]).unwrap();
+        assert_eq!(repo.status().unwrap().staged.len(), 1);
+        let extra = dir.join("extra.txt");
+        std::fs::write(&extra, "extra\n").unwrap();
+        let untracked = repo.status().unwrap().untracked.into_iter().find(|c| c.path == "*.txt").unwrap();
+        repo.discard(&[untracked]).unwrap();
+        assert!(!target.exists());
+        assert!(extra.exists());
+        let status = repo.status().unwrap();
+        let mut batch = status.unstaged;
+        batch.extend(status.untracked);
+        std::fs::remove_file(&extra).unwrap();
+        std::fs::create_dir(&extra).unwrap();
+        let child = extra.join("keep");
+        std::fs::write(&child, "new").unwrap();
+        assert!(repo.discard(&batch).is_err());
+        assert_eq!(std::fs::read_to_string(&child).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "important\n");
+        std::fs::write(&other, vec![b'x'; 500_000]).unwrap();
+        assert_eq!(repo.preview(&["diff"], 100).unwrap().len(), 101);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

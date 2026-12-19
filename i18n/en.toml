@@ -206,6 +206,8 @@
 "Annuler les modifications" = "Discard changes"
 "Annuler toutes les modifications" = "Discard all changes"
 "Rien à annuler ici (fichier indexé : retire-le d'abord de l'index)" = "Nothing to discard here (staged file: unstage it first)"
+"Annulation refusée, « {path} » est un dossier. Actualise le dépôt." = "Cannot discard changes, \"{path}\" is a directory. Refresh the repository."
+"Brouillon modifié, message généré ignoré." = "Draft changed. Generated message ignored."
 "Annuler les modifications de « {name} » ?" = "Discard changes to \"{name}\"?"
 "Annuler les modifications de {n} fichiers ?" = "Discard changes to {n} files?"
 "Le fichier non suivi sera supprimé définitivement." = "The untracked file will be permanently deleted."

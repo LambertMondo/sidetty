@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::git::{self, GitResult};
+use crate::git::{self, GitResult, LocalBranch};
 use crate::i18n;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,57 +215,57 @@ pub enum ProjectRow {
 /// ensuite les branches locales du dépôt (`branches`, dans l'ordre donné), à partir de deux, sous
 /// une ligne repliable dépliée si le dépôt est dans `expanded_branches`. Même calcul dans
 /// `gtk/sidetty/git/worktree.py` (`tests/fixtures/branches/cases.toml`).
-pub fn project_rows(
-    projects: &[(PathBuf, Option<PathBuf>)],
+pub fn project_rows<'a>(
+    projects: &[(&Path, Option<&Path>)],
     expanded: &[PathBuf],
-    branches: &HashMap<PathBuf, Vec<String>>,
+    branches: impl Fn(usize) -> &'a [LocalBranch],
     expanded_branches: &[PathBuf],
 ) -> Vec<ProjectRow> {
-    let is_open = |main: &Path| projects.iter().any(|(path, _)| path == main);
-    let children = |main: &Path| -> Vec<usize> {
-        projects.iter().enumerate().filter(|(_, (_, of))| of.as_deref() == Some(main)).map(|(j, _)| j).collect()
-    };
     let mut rows = Vec::with_capacity(projects.len() + 1);
-    for (i, (path, of)) in projects.iter().enumerate() {
-        if of.as_deref().is_some_and(is_open) {
-            continue; // affiché sous son dépôt
-        }
+    for (i, kids) in project_groups(projects) {
+        let path = projects[i].0;
         rows.push(ProjectRow::Project(i));
-        let kids = children(path);
+        let show_kids = kids.len() < 2 || expanded.iter().any(|p| p == path);
         if kids.len() >= 2 {
-            let open = expanded.contains(path);
-            rows.push(ProjectRow::Worktrees { main: path.clone(), count: kids.len(), expanded: open });
-            if open {
-                rows.extend(kids.into_iter().map(ProjectRow::Project));
-            }
-        } else {
+            rows.push(ProjectRow::Worktrees { main: path.to_owned(), count: kids.len(), expanded: show_kids });
+        }
+        if show_kids {
             rows.extend(kids.into_iter().map(ProjectRow::Project));
         }
-        let names = branches.get(path).map(Vec::as_slice).unwrap_or_default();
-        if names.len() >= 2 {
-            let open = expanded_branches.contains(path);
-            rows.push(ProjectRow::Branches { main: path.clone(), count: names.len(), expanded: open });
+        // Aucun nom de branche copié pour les groupes repliés.
+        let items = branches(i);
+        if items.len() >= 2 {
+            let open = expanded_branches.iter().any(|p| p == path);
+            rows.push(ProjectRow::Branches { main: path.to_owned(), count: items.len(), expanded: open });
             if open {
-                rows.extend(names.iter().map(|name| ProjectRow::Branch { main: path.clone(), name: name.clone() }));
+                rows.extend(items.iter().map(|b| ProjectRow::Branch { main: path.to_owned(), name: b.name.clone() }));
             }
         }
     }
     rows
 }
 
+/// Indexe les worktrees une seule fois pour toute la liste, dans l'ordre des projets.
+fn project_groups(projects: &[(&Path, Option<&Path>)]) -> Vec<(usize, Vec<usize>)> {
+    let mut children: HashMap<&Path, Vec<usize>> = projects.iter().map(|&(path, _)| (path, Vec::new())).collect();
+    let mut roots = Vec::with_capacity(projects.len());
+    for (i, &(_, parent)) in projects.iter().enumerate() {
+        if let Some(group) = parent.and_then(|main| children.get_mut(main)) {
+            group.push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    roots.into_iter().map(|i| (i, children.remove(projects[i].0).unwrap_or_default())).collect()
+}
+
 /// Projets du rail (barre latérale rétractée) : un worktree dont le dépôt est ouvert n'y a pas
 /// de ligne à lui (son initiale serait celle du dépôt), il compte avec son dépôt. Chaque élément :
 /// le projet affiché, suivi des worktrees qu'il représente.
-pub fn rail_groups(projects: &[(PathBuf, Option<PathBuf>)]) -> Vec<Vec<usize>> {
-    let is_open = |main: &Path| projects.iter().any(|(path, _)| path == main);
-    projects
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, of))| !of.as_deref().is_some_and(is_open))
-        .map(|(i, (path, _))| {
-            let kids = projects.iter().enumerate().filter(|(_, (_, of))| of.as_deref() == Some(path.as_path()));
-            std::iter::once(i).chain(kids.map(|(j, _)| j)).collect()
-        })
+pub fn rail_groups(projects: &[(&Path, Option<&Path>)]) -> Vec<Vec<usize>> {
+    project_groups(projects)
+        .into_iter()
+        .map(|(i, kids)| std::iter::once(i).chain(kids).collect())
         .collect()
 }
 
@@ -628,13 +628,20 @@ mod tests {
                     (PathBuf::from(pair[0].as_str().unwrap()), (!of.is_empty()).then(|| PathBuf::from(of)))
                 })
                 .collect();
-            let branches: HashMap<PathBuf, Vec<String>> = case["branches"]
+            let branches: HashMap<PathBuf, Vec<LocalBranch>> = case["branches"]
                 .as_table()
                 .unwrap()
                 .iter()
-                .map(|(k, v)| (PathBuf::from(k), v.as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect()))
+                .map(|(k, v)| {
+                    let items = v.as_array().unwrap().iter().map(|name| LocalBranch {
+                        name: name.as_str().unwrap().into(), current: false, worktree_path: None, date: 0,
+                    }).collect();
+                    (PathBuf::from(k), items)
+                })
                 .collect();
-            let got: Vec<String> = project_rows(&projects, &paths(&case["expanded"]), &branches, &paths(&case["expanded_branches"]))
+            let refs: Vec<_> = projects.iter().map(|(path, of)| (path.as_path(), of.as_deref())).collect();
+            let items = |i: usize| branches.get(refs[i].0).map(Vec::as_slice).unwrap_or_default();
+            let got: Vec<String> = project_rows(&refs, &paths(&case["expanded"]), items, &paths(&case["expanded_branches"]))
                 .into_iter()
                 .map(|row| match row {
                     ProjectRow::Project(i) => format!("project|{i}"),
@@ -885,10 +892,11 @@ mod tests {
             (p("billing-worker-x"), Some(p("billing-worker"))),
             (p("orphan-wt"), Some(p("closed-repo"))),
         ];
+        let projects: Vec<_> = projects.iter().map(|(path, of)| (path.as_path(), of.as_deref())).collect();
         let group = |expanded| ProjectRow::Worktrees { main: p("acme-api"), count: 2, expanded };
         // Replié : la ligne de groupe remplace les deux worktrees ; un seul worktree reste affiché.
         assert_eq!(
-            project_rows(&projects, &[], &HashMap::new(), &[]),
+            project_rows(&projects, &[], |_| &[], &[]),
             vec![
                 ProjectRow::Project(0),
                 group(false),
@@ -899,7 +907,7 @@ mod tests {
         );
         // Déplié : les worktrees suivent la ligne de groupe.
         assert_eq!(
-            project_rows(&projects, &[p("acme-api")], &HashMap::new(), &[]),
+            project_rows(&projects, &[p("acme-api")], |_| &[], &[]),
             vec![
                 ProjectRow::Project(0),
                 group(true),

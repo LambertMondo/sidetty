@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sidetty.git import Repo, parse_decorations, parse_status, run_git
+from sidetty.git import GitError, Repo, parse_decorations, parse_status, run_git
 
 
 class ParseStatusTest(unittest.TestCase):
@@ -96,6 +96,55 @@ class ParseDecorationsTest(unittest.TestCase):
 
 
 class RepoIntegrationTest(unittest.TestCase):
+    def test_literal_paths_and_bounded_preview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(tmp)
+            repo.init()
+            target, other = Path(tmp) / "*.txt", Path(tmp) / "keep.txt"
+            target.write_text("selected\n")
+            other.write_text("untouched\n")
+            repo.stage([])
+            self.assertFalse(repo.status().staged)
+            repo.stage([target.name])
+            repo.unstage([])
+            self.assertEqual([c.path for c in repo.status().staged], [target.name])
+            repo.stage([other.name])
+            target.write_text("modified\n")
+            other.write_text("important\n")
+            selected = next(c for c in repo.status().unstaged if c.path == target.name)
+            self.assertNotIn("important", repo.diff_change(selected))
+            repo.discard([selected])
+            self.assertEqual(target.read_text(), "selected\n")
+            self.assertEqual(other.read_text(), "important\n")
+            repo.unstage([target.name])
+            self.assertEqual([c.path for c in repo.status().staged], [other.name])
+            extra = Path(tmp) / "extra.txt"
+            extra.write_text("extra\n")
+            repo.discard([next(c for c in repo.status().untracked if c.path == target.name)])
+            self.assertFalse(target.exists())
+            self.assertTrue(extra.exists())
+            other.write_text("x" * 500_000)
+            out = run_git(["diff"], repo.root, preview_limit=100)
+            self.assertEqual(len(out.stdout), 404)
+
+    def test_discard_refuses_directory_before_modifying_any_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Repo(tmp)
+            repo.init()
+            tracked, extra = Path(tmp) / "tracked", Path(tmp) / "extra"
+            tracked.write_text("old")
+            repo.stage([tracked.name])
+            tracked.write_text("important")
+            extra.touch()
+            status = repo.status()
+            extra.unlink()
+            extra.mkdir()
+            (extra / "keep").write_text("new")
+            with self.assertRaises(GitError):
+                repo.discard(status.unstaged + status.untracked)
+            self.assertEqual(tracked.read_text(), "important")
+            self.assertEqual((extra / "keep").read_text(), "new")
+
     def test_init_stage_commit_lifecycle(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Repo(tmp)

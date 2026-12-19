@@ -6,11 +6,14 @@ prendre le verrou de l'index pendant que l'utilisateur (ou Claude) lance git.
 """
 
 import os
+import selectors
 import signal
+import time
 import stat
 import subprocess
 import threading
 from dataclasses import dataclass, field
+from functools import cached_property
 
 from ..i18n import N_, tr
 
@@ -37,8 +40,36 @@ def _git_env():
     return env
 
 
-def run_git(args, cwd, input=None, timeout=30, check=True):
-    cmd = ["git", "-c", "core.quotepath=off", "-c", "color.ui=false", *args]
+def _read_preview(proc, timeout, limit):
+    """Vider les deux tubes sans garder en mémoire le diff complet."""
+    deadline = time.monotonic() + timeout
+    stdout, stderr = bytearray(), bytearray()
+    with selectors.DefaultSelector() as pipes:
+        # Quatre octets par caractère UTF-8 au plus et un caractère témoin.
+        pipes.register(proc.stdout, selectors.EVENT_READ, (stdout, 4 * (limit + 1)))
+        pipes.register(proc.stderr, selectors.EVENT_READ, (stderr, MAX_OUTPUT_CHARS))
+        while pipes.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            for key, _ in pipes.select(remaining):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    pipes.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                target, cap = key.data
+                target.extend(chunk[:cap - len(target)])
+    proc.wait(timeout=max(0, deadline - time.monotonic()))
+    return bytes(stdout), bytes(stderr)
+
+
+def run_git(args, cwd, input=None, timeout=30, check=True, preview_limit=None):
+    cmd = ["git", "-c", "core.quotepath=off", "-c", "color.ui=false"]
+    # Un nom de fichier du statut peut contenir * ou commencer par :.
+    if args[0] in ("add", "reset", "rm", "checkout", "clean", "diff") and "--" in args:
+        cmd.append("--literal-pathspecs")
+    cmd.extend(args)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -55,7 +86,10 @@ def run_git(args, cwd, input=None, timeout=30, check=True):
     except OSError as exc:
         raise GitError(tr("Impossible de lancer git dans {cwd} : {err}", cwd=cwd, err=exc.strerror)) from None
     try:
-        stdout, stderr = proc.communicate(input=input, timeout=timeout)
+        if preview_limit is not None and input is None:
+            stdout, stderr = _read_preview(proc, timeout, preview_limit)
+        else:
+            stdout, stderr = proc.communicate(input=input, timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
@@ -145,7 +179,7 @@ class Status:
     def has_changes(self):
         return bool(self.staged or self.unstaged or self.untracked or self.conflicts)
 
-    @property
+    @cached_property
     def total(self):
         paths = {c.path for group in (self.staged, self.unstaged, self.untracked, self.conflicts) for c in group}
         return len(paths)
@@ -393,10 +427,10 @@ class Repo:
         self.discovered = True
         return self.is_repo
 
-    def git(self, *args, input=None, timeout=30, check=True):
+    def git(self, *args, input=None, timeout=30, check=True, preview_limit=None):
         if isinstance(input, str):
             input = input.encode("utf-8")
-        proc = run_git(list(args), self.root or self.path, input=input, timeout=timeout, check=check)
+        proc = run_git(list(args), self.root or self.path, input=input, timeout=timeout, check=check, preview_limit=preview_limit)
         return _decode(proc.stdout)
 
     # -- état ---------------------------------------------------------------- #
@@ -436,9 +470,13 @@ class Repo:
     # -- index ----------------------------------------------------------------- #
 
     def stage(self, paths):
+        if not paths:
+            return
         self.git("add", "-A", "--", *paths)
 
     def unstage(self, paths):
+        if not paths:
+            return
         if self.has_head():
             self.git("reset", "-q", "HEAD", "--", *paths)
         else:
@@ -456,6 +494,17 @@ class Repo:
     def discard(self, changes):
         tracked = [c.path for c in changes if c.group == "unstaged"]
         untracked = [c.path for c in changes if c.group == "untracked"]
+        # Avec un chemin explicite, git clean peut supprimer tout un dossier
+        # même sans -d. Vérifier la sélection entière avant le premier checkout.
+        for path in tracked + untracked:
+            try:
+                info = os.lstat(os.path.join(self.root, path))
+            except FileNotFoundError:
+                continue  # fichier suivi supprimé à restaurer
+            except OSError as exc:
+                raise GitError(str(exc)) from exc
+            if stat.S_ISDIR(info.st_mode):
+                raise GitError(tr("Annulation refusée, « {path} » est un dossier. Actualise le dépôt.", path=path))
         if tracked:
             self.git("checkout", "--", *tracked)
         if untracked:
@@ -674,12 +723,12 @@ class Repo:
                     return tr("(aucune différence de contenu : changement de mode ou de type)") + "\n"
                 if stat.S_ISREG(st.st_mode) and st.st_size > MAX_OUTPUT_CHARS:
                     return tr("Fichier non suivi trop volumineux pour l'aperçu ({size} Kio).", size=st.st_size // 1024) + "\n"
-            out = self.git("diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", change.path, check=False)
+            out = self.git("diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", change.path, check=False, preview_limit=MAX_OUTPUT_CHARS)
             return self._limit(out) or tr("(fichier vide)") + "\n"
         args = ["diff", "--no-color", "--no-ext-diff", "-M"]
         if change.group == "staged":
             args.append("--cached")
-        out = self.git(*args, "--", *change.paths)
+        out = self.git(*args, "--", *change.paths, preview_limit=MAX_OUTPUT_CHARS)
         return self._limit(out) or tr("(aucune différence de contenu : changement de mode ou de type)") + "\n"
 
     def show_commit(self, sha):
@@ -689,17 +738,17 @@ class Repo:
         out = self.git(
             "show", "--no-color", "--no-ext-diff", "-M", "--patch-with-stat",
             "--diff-merges=first-parent", f"--date=format:{date_fmt}",
-            f"--format={fmt}", sha, "--",
+            f"--format={fmt}", sha, "--", preview_limit=MAX_OUTPUT_CHARS,
         )
         return self._limit(out)
 
     def diff_for_message(self, limit=60_000):
         """Le diff à décrire : l'index s'il contient quelque chose, sinon tout."""
-        diff = self.git("diff", "--cached", "--no-color", "--no-ext-diff", "--stat", "--patch")
+        diff = self.git("diff", "--cached", "--no-color", "--no-ext-diff", "--stat", "--patch", preview_limit=limit)
         if not diff.strip():
             base = ["HEAD"] if self.has_head() else []
-            diff = self.git("diff", "--no-color", "--no-ext-diff", "--stat", "--patch", *base, check=False)
-            untracked = self.git("ls-files", "--others", "--exclude-standard")
+            diff = self.git("diff", "--no-color", "--no-ext-diff", "--stat", "--patch", *base, check=False, preview_limit=limit)
+            untracked = self.git("ls-files", "--others", "--exclude-standard", preview_limit=limit)
             if untracked.strip():
                 diff += "\n" + tr("Nouveaux fichiers non suivis :") + "\n" + untracked
         if len(diff) > limit:

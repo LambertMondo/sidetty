@@ -322,12 +322,14 @@ class ProjectsPanel(Gtk.Box):
         puis ses worktrees, masqués quand le groupe est replié."""
         projects = [p for p in self.window.projects if p.path in self.rows]
         branches = self.window.project_branches()
+        expanded = set(self.window.expanded_branches())
         rows = worktree_mod.project_rows(
             [(p.path, p.worktree_of) for p in projects],
             self.window.expanded_worktrees(),
             {main: [b.name for b in items] for main, items in branches.items()},
-            self.window.expanded_branches(),
+            expanded,
         )
+        by_name = {main: {b.name: b for b in items} for main, items in branches.items() if main in expanded}
         order = []
         mains = set()
         branch_mains = set()
@@ -347,7 +349,7 @@ class ProjectsPanel(Gtk.Box):
                 continue
             if row[0] == "branch":
                 _kind, main, name = row
-                branch = next(b for b in branches[main] if b.name == name)
+                branch = by_name[main][name]
                 key = (main, name)
                 branch_keys.add(key)
                 item = self.branch_rows.get(key)
@@ -394,7 +396,7 @@ class ProjectsPanel(Gtk.Box):
                 self.list.remove(child)
             for widget in wanted:
                 self.list.append(widget)
-            if selected is not None and selected.get_visible():
+            if selected is not None and selected.get_parent() is self.list and selected.get_visible():
                 self.list.select_row(selected)
 
     def _refresh_header(self):

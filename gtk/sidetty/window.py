@@ -111,32 +111,32 @@ class AgentsController:
         self.window = window
         self._inflight = False
         self._tick_count = 0
-        self._running = False
+        self._sources = []
         if window.settings.get("agents", True):
             self.start()
 
     def start(self):
-        if self._running:
+        if self._sources:
             return
-        self._running = True
         self._tick_count = 0
         self._run_cleanup()
-        GLib.timeout_add_seconds(1, self._tick)
-        GLib.timeout_add_seconds(3600, self._run_cleanup)
+        self._sources = [
+            GLib.timeout_add_seconds(1, self._tick),
+            GLib.timeout_add_seconds(3600, self._run_cleanup),
+        ]
+
+    def stop(self):
+        for source in self._sources:
+            GLib.source_remove(source)
+        self._sources.clear()
 
     def _run_cleanup(self):
-        if not self.window.settings.get("agents", True):
-            self._running = False
-            return False
         directory = agent_mod.agents_dir()
         retention = self.window.settings.get("agents_retention_days", 7)
         run_async(lambda: agent_mod.cleanup_agents(directory, retention))
         return True
 
     def _tick(self):
-        if not self.window.settings.get("agents", True):
-            self._running = False
-            return False
         self._tick_count += 1
         all_projects = self._tick_count == 1 or (self._tick_count % 5 == 0)
         self.scan(all_projects=all_projects)
@@ -162,9 +162,8 @@ class AgentsController:
 
         def done(result, error):
             self._inflight = False
-            if error is not None or result is None:
-                return
-            self.window.on_agents_scanned(result)
+            if self._sources and error is None and result is not None:
+                self.window.on_agents_scanned(result)
 
         run_async(work, done)
 
@@ -184,27 +183,45 @@ class GitController:
         self.again = set()
         self.monitors = []
         interval = max(1, int(window.settings.get("poll_interval") or 3))
-        GLib.timeout_add_seconds(interval, self._poll_active)
-        GLib.timeout_add_seconds(OTHER_PROJECTS_POLL_SECONDS, self._poll_others)
+        self._sources = [
+            GLib.timeout_add_seconds(interval, self._poll_active),
+            GLib.timeout_add_seconds(OTHER_PROJECTS_POLL_SECONDS, self._poll_others),
+        ]
+
+    def stop(self):
+        self.watch(None)
+        for source in self._sources:
+            GLib.source_remove(source)
+        self._sources.clear()
+        for _, source in self.timers.values():
+            GLib.source_remove(source)
+        self.timers.clear()
+        self.again.clear()
 
     def request(self, project, delay_ms=150, auto=False):
         """Demande un rafraîchissement. `auto` (sondage, activité, fichiers) respecte
         un délai minimal proportionnel au coût du dernier `git status` du projet."""
-        if project is None or project.path in self.timers:
+        if not self._sources or project is None or project not in self.window.projects:
             return
+        now = time.monotonic()
+        due = now + max(0, delay_ms) / 1000
         if auto:
-            wait_ms = int((project.next_auto_refresh - time.monotonic()) * 1000)
-            delay_ms = max(delay_ms, wait_ms)
-        self.timers[project.path] = GLib.timeout_add(max(0, delay_ms), self._fire, project)
+            due = max(due, project.next_auto_refresh)
+        previous = self.timers.get(project)
+        if previous is not None:
+            if previous[0] <= due:
+                return
+            GLib.source_remove(previous[1])
+        self.timers[project] = (due, GLib.timeout_add(round((due - now) * 1000), self._fire, project))
 
     def _fire(self, project):
-        self.timers.pop(project.path, None)
+        self.timers.pop(project, None)
         if project not in self.window.projects:
             return False
-        if project.path in self.inflight:
-            self.again.add(project.path)
+        if project in self.inflight:
+            self.again.add(project)
             return False
-        self.inflight.add(project.path)
+        self.inflight.add(project)
         repo = project.repo
         was_repo = repo.is_repo
 
@@ -234,7 +251,10 @@ class GitController:
         started = time.monotonic()
 
         def done(status, error):
-            self.inflight.discard(project.path)
+            self.inflight.discard(project)
+            if not self._sources or project not in self.window.projects:
+                self.again.discard(project)
+                return
             cost = time.monotonic() - started
             # Dépôt lent (des dizaines de milliers de fichiers) : on espace les sondages.
             project.next_auto_refresh = time.monotonic() + min(30.0, cost * 6)
@@ -254,8 +274,8 @@ class GitController:
                 self.window.sync_discovered_worktrees(project, found["worktrees"])
             if repo.is_repo and not was_repo and project is self.window.active:
                 self.watch(project)
-            if project.path in self.again:
-                self.again.discard(project.path)
+            if project in self.again:
+                self.again.discard(project)
                 self.request(project, 100)
 
         run_async(work, done)
@@ -355,11 +375,11 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.agents_ctl = AgentsController(self)
         self.connect("close-request", self._on_close_request)
         self.connect("notify::is-active", self._on_active_changed)
-        Adw.StyleManager.get_default().connect("notify::dark", self._on_theme_changed)
-        GLib.timeout_add_seconds(1, self._tick_activity)
+        self._theme_handler = Adw.StyleManager.get_default().connect("notify::dark", self._on_theme_changed)
+        self._sources = [GLib.timeout_add_seconds(1, self._tick_activity)]
         if self.settings.get("check_updates", True):
             GLib.idle_add(lambda: (self._check_updates(), False)[1])
-            GLib.timeout_add_seconds(update_mod.CHECK_INTERVAL, lambda: (self._check_updates(), True)[1])
+            self._sources.append(GLib.timeout_add_seconds(update_mod.CHECK_INTERVAL, lambda: (self._check_updates(), True)[1]))
 
         raw_projects = self.state.get("projects", [])
         if isinstance(raw_projects, list):
@@ -884,12 +904,16 @@ class SidettyWindow(Adw.ApplicationWindow):
         self.save_state()
 
     def _do_remove_project(self, project):
+        if project not in self.projects:
+            return
+        self._withdraw_alert(project)
         view = self.views.get(project.path)
-        self._exit_pane_mode()
-        timer_id = self.git_ctl.timers.pop(project.path, None)
-        if timer_id is not None:
-            GLib.source_remove(timer_id)
-        self.git_ctl.again.discard(project.path)
+        if self.active is project:
+            self._exit_pane_mode()
+        timer = self.git_ctl.timers.pop(project, None)
+        if timer is not None:
+            GLib.source_remove(timer[1])
+        self.git_ctl.again.discard(project)
         if view is not None:
             view.terminate_all()
             self.main_stack.remove(view)
@@ -899,8 +923,6 @@ class SidettyWindow(Adw.ApplicationWindow):
         sessions = self.state.get("sessions")
         if isinstance(sessions, dict):
             sessions.pop(project.path, None)
-        if project not in self.projects:
-            return
         index = self.projects.index(project)
         self.projects.remove(project)
         self.projects_panel.remove(project)
@@ -1864,6 +1886,7 @@ class SidettyWindow(Adw.ApplicationWindow):
             self.agents_ctl.start()
             self.agents_ctl.scan(all_projects=True)
         else:
+            self.agents_ctl.stop()
             for project in self.projects:
                 project.agents = []
                 project.active_agents = 0
@@ -2315,7 +2338,8 @@ class SidettyWindow(Adw.ApplicationWindow):
 
             def on_done(_res):
                 prefill = self.settings.get("worktree_prefill")
-                self.add_worktree_project(folder, main_repo=main_repo, prefill=prefill, activate=True)
+                if project in self.projects:
+                    self.add_worktree_project(folder, main_repo=main_repo, prefill=prefill, activate=self.active is project)
                 self.git_ctl.request(project, 0)
                 self.toast(tr("Worktree créé : {path}", path=shorten_home(folder)))
 
@@ -2400,9 +2424,9 @@ class SidettyWindow(Adw.ApplicationWindow):
         branch = project.status.branch if project.status and project.status.branch else "HEAD"
 
         def do_git_remove():
-            view = self.views.get(project.path)
-            if view is not None:
-                view.close_all_terminals()
+            # Garder les terminaux ouverts jusqu'à la réussite de git worktree remove.
+            if project not in self.projects:
+                return
             main_proj = next((p for p in self.projects if p.path == main_repo), None)
             lock = main_proj.repo.lock if main_proj is not None else project.repo.lock
             self.git_panel._set_busy(1)
@@ -2909,9 +2933,11 @@ class SidettyWindow(Adw.ApplicationWindow):
         if self._project_popover is not None:
             self._project_popover.unparent()
             self._project_popover = None
-        self.git_ctl.watch(None)
-        for timer_id in self.git_ctl.timers.values():
-            GLib.source_remove(timer_id)
-        self.git_ctl.timers.clear()
+        self.agents_ctl.stop()
+        self.git_ctl.stop()
+        Adw.StyleManager.get_default().disconnect(self._theme_handler)
+        for source in self._sources:
+            GLib.source_remove(source)
+        self._sources.clear()
         for view in self.views.values():
             view.terminate_all()

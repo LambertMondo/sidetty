@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -245,28 +245,28 @@ pub enum GitMsg {
     /// `worktrees` et `branches` : worktrees liés et branches locales, pour un dépôt principal
     /// ouvert à sa racine.
     Status {
-        project: PathBuf,
+        project: ProjectId,
         repo: Option<Repo>,
         status: Option<Result<Status, String>>,
         worktrees: Option<Vec<PathBuf>>,
         branches: Option<Vec<LocalBranch>>,
         cost: Duration,
     },
-    Log { project: PathBuf, key: GraphKey, rows: Vec<GraphRow>, count: usize },
-    Done { project: PathBuf, desc: String, result: Result<String, String>, success: Option<String>, commit: bool },
+    Log { project: ProjectId, key: GraphKey, rows: Vec<GraphRow>, count: usize },
+    Done { project: ProjectId, desc: String, result: Result<String, String>, success: Option<String>, submitted: Option<String> },
     Branches { project: PathBuf, result: Result<Vec<Branch>, String> },
-    Document { project: PathBuf, key: String, result: Result<Box<DiffDoc>, String> },
-    AiMessage { project: PathBuf, result: Result<String, String> },
+    Document { project: ProjectId, key: String, result: Result<Box<DiffDoc>, String> },
+    AiMessage { project: ProjectId, submitted: String, result: Result<String, String> },
     CommitLookup { project: PathBuf, sha: String, commit: Option<Commit> },
     Worktrees { project: PathBuf, main_repo: PathBuf, result: Result<Vec<Worktree>, String> },
-    WorktreeAdded { project: PathBuf, main_repo: PathBuf, folder: PathBuf, result: Result<String, String> },
-    WorktreeRemoved { project: PathBuf, main_repo: PathBuf, name: String, result: Result<String, String> },
+    WorktreeAdded { project: ProjectId, main_repo: PathBuf, folder: PathBuf, result: Result<String, String> },
+    WorktreeRemoved { project: ProjectId, main_repo: PathBuf, name: String, result: Result<String, String> },
 }
 
 pub type GraphKey = (u64, Option<String>, Option<String>, bool);
 
-/// Verrou pris par une opération git : celui du projet pour les écritures, aucun pour
-/// le réseau (fetch, pull, push, sync), comme la version GTK.
+/// Les opérations qui modifient le dossier de travail, y compris pull et sync,
+/// se partagent le verrou du projet. Fetch et push peuvent avancer en parallèle.
 #[derive(Clone, Copy)]
 enum GitLock {
     Project,
@@ -314,7 +314,12 @@ pub enum Tab {
     },
 }
 
+/// Une ouverture du projet. Le même chemin peut être rouvert pendant une lecture Git.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProjectId(usize);
+
 pub struct Project {
+    id: ProjectId,
     pub path: PathBuf,
     pub name: String,
     pub repo: Option<Repo>,
@@ -380,7 +385,9 @@ impl Project {
     fn new(path: PathBuf) -> Project {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         let now = Instant::now();
+        static NEXT_PROJECT: AtomicUsize = AtomicUsize::new(1);
         Project {
+            id: ProjectId(NEXT_PROJECT.fetch_add(1, Ordering::Relaxed)),
             repo: None,
             worktree_of: None,
             branches: None,
@@ -462,11 +469,8 @@ impl Project {
         agents::panel_agents(&self.agents, self.last_active_agent, now)
     }
 
-    pub fn changes(&self) -> Vec<Change> {
-        let Some(st) = &self.status else { return Vec::new() };
-        let mut v: Vec<Change> = st.conflicts.iter().chain(&st.staged).cloned().collect();
-        v.extend(st.working_changes());
-        v
+    fn change_count(&self) -> usize {
+        self.status.as_ref().map_or(0, Status::change_count)
     }
 }
 
@@ -1328,6 +1332,10 @@ impl App {
         self.active.map(|i| &mut self.projects[i])
     }
 
+    fn open_project_index(&self, id: ProjectId) -> Option<usize> {
+        self.projects.iter().position(|p| p.id == id)
+    }
+
     fn project_index(&self, path: &Path) -> Option<usize> {
         self.projects.iter().position(|p| p.path == path)
     }
@@ -1399,23 +1407,6 @@ impl App {
             }
         }
         self.save_state();
-    }
-
-    fn close_project_terminals(&mut self, path: &Path) {
-        let ids: Vec<PaneId> = self.pane_project.iter().filter(|(_, p)| p.as_path() == path).map(|(id, _)| *id).collect();
-        for id in ids {
-            if matches!(self.modal, Modal::Search { pane, .. } if pane == id) {
-                self.modal = Modal::None;
-            }
-            self.pane_project.remove(&id);
-            self.panes.remove(&id);
-            self.forget_pane_ui(id);
-        }
-        if let Some(index) = self.project_index(path) {
-            let project = &mut self.projects[index];
-            project.tabs.retain(|t| !matches!(t, Tab::Term { .. }));
-            project.active_tab = project.active_tab.min(project.tabs.len().saturating_sub(1));
-        }
     }
 
     pub fn activate(&mut self, index: usize) {
@@ -1520,17 +1511,18 @@ impl App {
         }
     }
 
+    pub fn project_paths(&self) -> Vec<(&Path, Option<&Path>)> {
+        self.projects.iter().map(|p| (p.path.as_path(), p.worktree_of.as_deref())).collect()
+    }
+
     /// Lignes de la liste des projets (worktrees et branches regroupés sous leur dépôt).
     pub fn project_rows(&self) -> Vec<ProjectRow> {
-        let pairs: Vec<(PathBuf, Option<PathBuf>)> =
-            self.projects.iter().map(|p| (p.path.clone(), p.worktree_of.clone())).collect();
-        let branches: HashMap<PathBuf, Vec<String>> = self
-            .projects
-            .iter()
-            .filter(|p| p.worktree_of.is_none())
-            .filter_map(|p| p.branches.as_ref().map(|bs| (p.path.clone(), bs.iter().map(|b| b.name.clone()).collect())))
-            .collect();
-        worktree::project_rows(&pairs, &self.state.expanded_worktrees, &branches, &self.state.expanded_branches)
+        worktree::project_rows(
+            &self.project_paths(),
+            &self.state.expanded_worktrees,
+            |i| self.projects[i].branches.as_deref().unwrap_or_default(),
+            &self.state.expanded_branches,
+        )
     }
 
     /// Branche locale `name` du dépôt ouvert `main`, si elle existe encore.
@@ -1767,15 +1759,22 @@ impl App {
             self.panes.remove(&id);
             self.forget_pane_ui(id);
         }
+        util::withdraw_desktop_notification(path);
         self.projects.remove(index);
         self.state.sessions.remove(&path.to_string_lossy().into_owned());
-        if self.projects.is_empty() {
-            self.active = None;
+        if let Some(active) = self.active.filter(|&i| i != index) {
+            // Retrait en arrière-plan : conserver l'onglet, les défilements et
+            // l'éditeur du projet actif, même si son indice vient de changer.
+            self.active = Some(active - usize::from(active > index));
+            self.restore_project_row(None);
         } else {
-            let next = index.min(self.projects.len() - 1);
             self.active = None;
-            self.activate(next);
+            self.sel_project = 0;
+            if !self.projects.is_empty() {
+                self.activate(index.min(self.projects.len() - 1));
+            }
         }
+        self.dirty = true;
         self.save_state();
     }
 
@@ -3707,7 +3706,6 @@ impl App {
             due = project.next_auto;
         }
         project.refresh_due = Some(match project.refresh_due {
-            Some(existing) if auto => existing.min(due),
             Some(existing) => existing.min(due),
             None => due,
         });
@@ -3723,6 +3721,7 @@ impl App {
         project.inflight = true;
         project.refresh_due = None;
         project.last_poll = Instant::now();
+        let id = project.id;
         let path = project.path.clone();
         let repo = project.repo.clone();
         let tx = self.tx.clone();
@@ -3733,7 +3732,7 @@ impl App {
             let main_root = repo.as_ref().filter(|r| r.worktree_of.is_none() && is_repo_root(&path, r));
             let worktrees = main_root.and_then(|r| worktree::linked_worktrees(&r.root, &r.git_dir));
             let branches = main_root.and_then(|r| r.local_branches().ok());
-            let _ = tx.send(AppEvent::Git(GitMsg::Status { project: path, repo, status, worktrees, branches, cost: start.elapsed() }));
+            let _ = tx.send(AppEvent::Git(GitMsg::Status { project: id, repo, status, worktrees, branches, cost: start.elapsed() }));
         });
     }
 
@@ -3749,14 +3748,14 @@ impl App {
         }
         project.graph_key = Some(key.clone());
         let limit = project.graph_limit;
-        let path = project.path.clone();
+        let id = project.id;
         let tx = self.tx.clone();
         thread::spawn(move || {
             let commits = repo.log(limit, all);
             let count = commits.len();
             // Largeur des couloirs : calculée à l'affichage, sur les seules lignes visibles.
             let (rows, _) = graph::build(commits);
-            let _ = tx.send(AppEvent::Git(GitMsg::Log { project: path, key, rows, count }));
+            let _ = tx.send(AppEvent::Git(GitMsg::Log { project: id, key, rows, count }));
         });
     }
 
@@ -3773,7 +3772,8 @@ impl App {
             }
             return;
         };
-        let path = project.path.clone();
+        let id = project.id;
+        let submitted = commit.then(|| project.draft.clone());
         let lock = matches!(lock, GitLock::Project).then(|| project.write_lock.clone());
         let tx = self.tx.clone();
         let desc = desc.to_string();
@@ -3787,7 +3787,7 @@ impl App {
                 }
                 None => op(&repo),
             };
-            let _ = tx.send(AppEvent::Git(GitMsg::Done { project: path, desc, result, success, commit }));
+            let _ = tx.send(AppEvent::Git(GitMsg::Done { project: id, desc, result, success, submitted }));
         });
     }
 
@@ -3800,6 +3800,7 @@ impl App {
 
     fn init_repo(&mut self) {
         let Some(project) = self.project() else { return };
+        let id = project.id;
         let path = project.path.clone();
         let lock = project.write_lock.clone();
         let tx = self.tx.clone();
@@ -3812,11 +3813,11 @@ impl App {
                 })
             };
             let _ = tx.send(AppEvent::Git(GitMsg::Done {
-                project: path,
+                project: id,
                 desc: i18n::tr("Initialisation").into(),
                 result,
                 success: Some(i18n::tr("Dépôt git initialisé").into()),
-                commit: false,
+                submitted: None,
             }));
         });
     }
@@ -3837,13 +3838,13 @@ impl App {
                 project.active_tab = project.tabs.len() - 1;
             }
         }
-        let path = project.path.clone();
+        let id = project.id;
         let tx = self.tx.clone();
         let highlight = self.settings.syntax_highlight;
         thread::spawn(move || {
             // Analyse et coloration hors du fil de l'interface.
             let result = load().map(|text| Box::new(DiffDoc::new(&text, highlight)));
-            let _ = tx.send(AppEvent::Git(GitMsg::Document { project: path, key, result }));
+            let _ = tx.send(AppEvent::Git(GitMsg::Document { project: id, key, result }));
         });
         self.focus = Focus::Main;
         self.dirty = true;
@@ -3877,7 +3878,7 @@ impl App {
     }
 
     fn selected_change(&self) -> Option<Change> {
-        self.project()?.changes().get(self.sel_change).cloned()
+        self.project()?.status.as_ref()?.change(self.sel_change).cloned()
     }
 
     fn stage_toggle(&mut self, change: Change) {
@@ -3916,7 +3917,7 @@ impl App {
     }
 
     fn commit(&mut self, message: String, amend: bool, push: bool) {
-        let Some(st) = self.project().and_then(|p| p.status.clone()) else { return };
+        let Some(st) = self.project().and_then(|p| p.status.as_ref()) else { return };
         if !st.conflicts.is_empty() {
             self.toast(i18n::tr("Résous et indexe d'abord les conflits"));
             return;
@@ -3947,7 +3948,8 @@ impl App {
 
     fn network(&mut self, label: &'static str, which: &'static str) {
         let label = i18n::tr(label);
-        self.spawn_git_op(label, Some(i18n::trf("{op} terminé", &[("op", label)])), false, GitLock::None, move |r| match which {
+        let lock = if matches!(which, "fetch" | "push") { GitLock::None } else { GitLock::Project };
+        self.spawn_git_op(label, Some(i18n::trf("{op} terminé", &[("op", label)])), false, lock, move |r| match which {
             "fetch" => r.fetch(),
             "pull" => r.pull(),
             "push" => r.push(),
@@ -3965,14 +3967,15 @@ impl App {
         }
         let Some(project) = self.project() else { return };
         let Some(repo) = project.repo.clone() else { return };
-        let path = project.path.clone();
+        let id = project.id;
+        let submitted = project.draft.clone();
         let command = self.settings.commit_message_command.clone();
         let tx = self.tx.clone();
         self.ai_busy = true;
         self.toast(i18n::tr("Claude rédige le message…"));
         thread::spawn(move || {
             let result = git::generate_commit_message(&repo, command.as_deref());
-            let _ = tx.send(AppEvent::Git(GitMsg::AiMessage { project: path, result }));
+            let _ = tx.send(AppEvent::Git(GitMsg::AiMessage { project: id, submitted, result }));
         });
     }
 
@@ -4989,7 +4992,7 @@ impl App {
         self.dirty = true;
         match msg {
             GitMsg::Status { project, repo, status, worktrees, branches, cost } => {
-                let Some(index) = self.project_index(&project) else { return };
+                let Some(index) = self.open_project_index(project) else { return };
                 if self.projects[index].branches != branches {
                     let selected = self.selected_project_row();
                     self.projects[index].branches = branches;
@@ -5033,35 +5036,36 @@ impl App {
                     self.request_refresh(index, Duration::from_millis(100), false);
                 }
                 if Some(index) == self.active {
-                    let n = self.projects[index].changes().len();
+                    let n = self.projects[index].change_count();
                     if self.sel_change >= n {
                         self.sel_change = n.saturating_sub(1);
                     }
                     self.reload_graph(false);
                 }
                 if let Some(found) = worktrees {
-                    self.sync_discovered_worktrees(&project, &found);
+                    let path = self.projects[index].path.clone();
+                    self.sync_discovered_worktrees(&path, &found);
                 }
             }
             GitMsg::Log { project, key, rows, count } => {
-                let Some(index) = self.project_index(&project) else { return };
+                let Some(index) = self.open_project_index(project) else { return };
                 let p = &mut self.projects[index];
                 if p.graph_key.as_ref() != Some(&key) {
                     return; // résultat périmé
                 }
                 p.graph_has_more = count >= p.graph_limit;
                 p.graph = rows;
-                if self.sel_commit >= p.graph.len() {
+                if self.active == Some(index) && self.sel_commit >= p.graph.len() {
                     self.sel_commit = p.graph.len().saturating_sub(1);
                 }
             }
-            GitMsg::Done { project, desc, result, success, commit } => {
+            GitMsg::Done { project, desc, result, success, submitted } => {
                 self.busy = self.busy.saturating_sub(1);
-                let index = self.project_index(&project);
+                let index = self.open_project_index(project);
                 match result {
                     Ok(_) => {
-                        if commit {
-                            if let Some(i) = index {
+                        if let (Some(i), Some(submitted)) = (index, submitted) {
+                            if self.projects[i].draft == submitted {
                                 self.projects[i].draft.clear();
                             }
                         }
@@ -5099,7 +5103,7 @@ impl App {
                 }
             }
             GitMsg::Document { project, key, result } => {
-                let Some(index) = self.project_index(&project) else { return };
+                let Some(index) = self.open_project_index(project) else { return };
                 let tab = self.projects[index].tabs.iter_mut().find(|t| matches!(t, Tab::Doc { key: k, .. } if *k == key));
                 if let Some(Tab::Doc { lines, loading, scroll, diff, .. }) = tab {
                     *loading = false;
@@ -5117,19 +5121,27 @@ impl App {
                     }
                 }
             }
-            GitMsg::AiMessage { project, result } => {
+            GitMsg::AiMessage { project, submitted, result } => {
                 self.ai_busy = false;
+                let Some(index) = self.open_project_index(project) else { return };
+                let active = self.active == Some(index);
                 match result {
                     Ok(text) => {
-                        if let Some(index) = self.project_index(&project) {
-                            self.projects[index].draft = text.clone();
-                        }
-                        if self.project().map(|p| p.path == project).unwrap_or(false) {
-                            if let Modal::Message { input, .. } = &mut self.modal {
-                                *input = TextInput::new(&text);
-                            } else {
-                                self.set_modal(Modal::Message { input: TextInput::new(&text), amend: false });
+                        let editing = active && matches!(&self.modal, Modal::Message { input, .. } if input.text != submitted);
+                        if editing || self.projects[index].draft != submitted {
+                            if active {
+                                self.toast(i18n::tr("Brouillon modifié, message généré ignoré."));
                             }
+                            return;
+                        }
+                        self.projects[index].draft = text.clone();
+                        if !active {
+                            return;
+                        }
+                        match &mut self.modal {
+                            Modal::Message { input, .. } => *input = TextInput::new(&text),
+                            Modal::None => self.set_modal(Modal::Message { input: TextInput::new(&text), amend: false }),
+                            _ => return,
                         }
                         self.toast(i18n::tr("Message généré : Entrée pour valider le commit"));
                     }
@@ -5168,11 +5180,14 @@ impl App {
                 self.busy = self.busy.saturating_sub(1);
                 match result {
                     Ok(_) => {
-                        let prefill = self.settings.worktree_prefill.clone();
-                        self.add_worktree_project(&folder, Some(&main_repo), prefill.as_deref(), true);
-                        self.focus = Focus::Main;
-                        if let Some(i) = self.project_index(&project) {
+                        if let Some(i) = self.open_project_index(project) {
+                            let activate = self.active == Some(i) && matches!(self.modal, Modal::None);
+                            let prefill = self.settings.worktree_prefill.clone();
                             self.request_refresh(i, Duration::ZERO, false);
+                            self.add_worktree_project(&folder, Some(&main_repo), prefill.as_deref(), activate);
+                            if activate {
+                                self.focus = Focus::Main;
+                            }
                         }
                         self.toast(i18n::trf("Worktree créé : {path}", &[("path", &util::shorten_home(&folder))]));
                     }
@@ -5183,7 +5198,10 @@ impl App {
                 self.busy = self.busy.saturating_sub(1);
                 match result {
                     Ok(_) => {
-                        self.remove_project(&project);
+                        if let Some(i) = self.open_project_index(project) {
+                            let path = self.projects[i].path.clone();
+                            self.remove_project(&path);
+                        }
                         if let Some(i) = self.project_index(&main_repo) {
                             self.request_refresh(i, Duration::ZERO, false);
                         }
@@ -5191,7 +5209,7 @@ impl App {
                     }
                     Err(e) => {
                         self.error(&i18n::trf("{op} : échec", &[("op", i18n::tr("Suppression du worktree"))]), &worktree::error_body(&e));
-                        if let Some(i) = self.project_index(&project) {
+                        if let Some(i) = self.open_project_index(project) {
                             self.request_refresh(i, Duration::ZERO, false);
                         }
                     }
@@ -6125,7 +6143,7 @@ impl App {
             return;
         }
         let mode = compute_worktree_mode(&branch, &branches);
-        let path = project.path.clone();
+        let id = project.id;
         let lock = project.write_lock.clone();
         let tx = self.tx.clone();
         self.busy += 1;
@@ -6135,7 +6153,7 @@ impl App {
                 let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 worktree::add_worktree(&repo.root, &branch, &folder, mode)
             };
-            let _ = tx.send(AppEvent::Git(GitMsg::WorktreeAdded { project: path, main_repo, folder, result }));
+            let _ = tx.send(AppEvent::Git(GitMsg::WorktreeAdded { project: id, main_repo, folder, result }));
         });
     }
 
@@ -6184,7 +6202,9 @@ impl App {
         if key.code == KeyCode::Char('e') {
             let change = self.project().and_then(|p| {
                 let Some(Tab::Doc { key, .. }) = p.tabs.get(p.active_tab) else { return None };
-                p.changes().into_iter().find(|c| format!("diff:{:?}:{}", c.group, c.path) == *key)
+                let st = p.status.as_ref()?;
+                st.conflicts.iter().chain(&st.staged).chain(&st.unstaged).chain(&st.untracked)
+                    .find(|c| format!("diff:{:?}:{}", c.group, c.path) == *key).cloned()
             });
             if let Some(change) = change {
                 self.open_change_in_editor(change);
@@ -6478,8 +6498,7 @@ impl App {
                 }
                 match self.git_tab {
                     GitTab::Changes => {
-                        let changes = self.project().map(|p| p.changes()).unwrap_or_default();
-                        let selected = changes.get(self.sel_change).cloned();
+                        let selected = self.selected_change();
                         match key.code {
                             KeyCode::Enter => {
                                 if let Some(change) = selected {
@@ -6507,8 +6526,9 @@ impl App {
                                 }
                             }
                             KeyCode::Char('X') | KeyCode::Char('D') => {
-                                let all: Vec<Change> = changes.into_iter().filter(|c| matches!(c.group, Group::Unstaged | Group::Untracked)).collect();
-                                self.ask_discard(all);
+                                if let Some(st) = self.project().and_then(|p| p.status.as_ref()) {
+                                    self.ask_discard(st.unstaged.iter().chain(&st.untracked).cloned().collect());
+                                }
                             }
                             KeyCode::Char('a') => self.git_op(i18n::tr("Indexation"), None, false, |r| r.stage_all().map(|_| String::new())),
                             KeyCode::Char('A') => self.git_op(i18n::tr("Retrait de l'index"), None, false, |r| r.unstage_all().map(|_| String::new())),
@@ -6565,7 +6585,7 @@ impl App {
             }
             Section::Changes => match self.git_tab {
                 GitTab::Changes => {
-                    let n = self.project().map(|p| p.changes().len()).unwrap_or(0);
+                    let n = self.project().map(|p| p.change_count()).unwrap_or(0);
                     self.sel_change = clamp(self.sel_change, n);
                 }
                 GitTab::Files => {
@@ -7414,16 +7434,12 @@ impl App {
                         return;
                     }
                 }
-                let name = self
-                    .project_index(&path)
-                    .map(|i| self.projects[i].name.clone())
-                    .unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-                let lock = self
-                    .project_index(&main_repo)
-                    .or_else(|| self.project_index(&path))
-                    .map(|i| self.projects[i].write_lock.clone())
-                    .unwrap_or_else(|| Arc::new(Mutex::new(())));
-                self.close_project_terminals(&path);
+                // Les terminaux restent utilisables si Git refuse la suppression.
+                // Seul le succès de cette opération fermera le projet d'origine.
+                let Some(i) = self.project_index(&path) else { return };
+                let id = self.projects[i].id;
+                let name = self.projects[i].name.clone();
+                let lock = self.projects[self.project_index(&main_repo).unwrap_or(i)].write_lock.clone();
                 let tx = self.tx.clone();
                 self.busy += 1;
                 self.dirty = true;
@@ -7432,7 +7448,7 @@ impl App {
                         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         worktree::remove_worktree(&main_repo, &path)
                     };
-                    let _ = tx.send(AppEvent::Git(GitMsg::WorktreeRemoved { project: path, main_repo, name, result }));
+                    let _ = tx.send(AppEvent::Git(GitMsg::WorktreeRemoved { project: id, main_repo, name, result }));
                 });
             }
         }
@@ -8734,8 +8750,8 @@ pub(crate) mod tests {
     #[test]
     fn project_selection_survives_worktrees_joining_their_group() {
         // Au démarrage, les worktrees ne sont pas encore reconnus : une ligne par projet.
-        let status_for = |project: &str, of: Option<&str>| GitMsg::Status {
-            project: PathBuf::from(project),
+        let status_for = |app: &App, project: &str, of: Option<&str>| GitMsg::Status {
+            project: app.projects[app.project_index(Path::new(project)).unwrap()].id,
             repo: Some(Repo {
                 root: PathBuf::from(project),
                 git_dir: PathBuf::from(format!("{project}/.git")),
@@ -8758,15 +8774,15 @@ pub(crate) mod tests {
 
         // Projet actif après le groupe : il garde sa ligne, et le cadre ne défile pas dans le vide.
         let mut app = setup(3);
-        app.handle_git(status_for("/tmp/alpha-a", Some("/tmp/alpha")));
-        app.handle_git(status_for("/tmp/alpha-b", Some("/tmp/alpha")));
+        app.handle_git(status_for(&app, "/tmp/alpha-a", Some("/tmp/alpha")));
+        app.handle_git(status_for(&app, "/tmp/alpha-b", Some("/tmp/alpha")));
         assert_eq!(app.project_rows().len(), 3, "alpha, worktrees (2), beta");
         assert_eq!(app.project_rows()[app.sel_project], ProjectRow::Project(3));
 
         // Projet actif dans le groupe : le groupe se déplie pour le montrer.
         let mut app = setup(2);
-        app.handle_git(status_for("/tmp/alpha-a", Some("/tmp/alpha")));
-        app.handle_git(status_for("/tmp/alpha-b", Some("/tmp/alpha")));
+        app.handle_git(status_for(&app, "/tmp/alpha-a", Some("/tmp/alpha")));
+        app.handle_git(status_for(&app, "/tmp/alpha-b", Some("/tmp/alpha")));
         assert_eq!(app.project_rows().len(), 5);
         assert_eq!(app.project_rows()[app.sel_project], ProjectRow::Project(2));
     }
@@ -8812,8 +8828,9 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&wt).unwrap();
         let wt = wt.canonicalize().unwrap();
         let main = PathBuf::from("/tmp/alpha");
+        let id = app.projects[0].id;
         let status = |found: Vec<PathBuf>| GitMsg::Status {
-            project: main.clone(),
+            project: id,
             repo: None,
             status: None,
             worktrees: Some(found),
@@ -9049,6 +9066,62 @@ pub(crate) mod tests {
         collapsed.insert(Card::Git);
         collapsed.insert(Card::Graph);
         assert_eq!(next_section(Section::Projects, true, &collapsed, true), None);
+    }
+
+    #[test]
+    fn removing_a_background_project_preserves_the_active_session() {
+        for removed in [0, 2] {
+            let mut app = test_app_with_projects();
+            app.projects.push(Project::new("/tmp/third".into()));
+            app.active = Some(1);
+            app.projects[1].tabs.push(dummy_doc_tab("doc"));
+            app.sel_commit = 7;
+            let path = app.projects[removed].path.clone();
+            app.remove_project(&path);
+            assert_eq!(app.project().unwrap().name, "beta");
+            assert_eq!(app.sel_commit, 7);
+            assert_eq!(app.selected_project_row(), app.active.map(ProjectRow::Project));
+            assert!(app.panes.is_empty());
+        }
+    }
+
+    #[test]
+    fn late_git_results_cannot_overwrite_a_new_draft_or_a_reopened_project() {
+        let mut app = test_app_with_projects();
+        let project = app.projects[0].id;
+        let generated = || GitMsg::AiMessage { project, submitted: "old".into(), result: Ok("generated".into()) };
+        app.projects[0].draft = "old".into();
+        app.set_modal(Modal::Message { input: TextInput::new("editing"), amend: true });
+        app.handle_git(generated());
+        assert!(matches!(&app.modal, Modal::Message { input, amend: true } if input.text == "editing"));
+        assert_eq!(app.projects[0].draft, "old");
+        app.error("Git", "error");
+        assert_eq!(app.projects[0].draft, "editing");
+        app.set_modal(Modal::None);
+        app.projects[0].draft = "new".into();
+        let committed = || GitMsg::Done {
+            project, desc: String::new(), result: Ok(String::new()), success: None, submitted: Some("old".into()),
+        };
+        app.handle_git(committed());
+        assert_eq!(app.projects[0].draft, "new");
+        app.projects[0].draft = "old".into();
+        app.handle_git(committed());
+        assert!(app.projects[0].draft.is_empty());
+
+        app.projects[0] = Project::new(app.projects[0].path.clone());
+        app.projects[0].draft = "old".into();
+        app.handle_git(generated());
+        app.handle_git(committed());
+        app.handle_git(GitMsg::Status {
+            project, repo: None, status: None, worktrees: None, branches: None, cost: Duration::ZERO,
+        });
+        assert_eq!(app.projects[0].draft, "old");
+        assert!(!app.projects[0].discovered);
+        app.handle_git(GitMsg::WorktreeRemoved {
+            project, main_repo: "/tmp/other".into(), name: "alpha".into(), result: Ok(String::new()),
+        });
+        assert_eq!(app.projects.len(), 2);
+        assert!(matches!(app.modal, Modal::None));
     }
 
     #[test]
@@ -9876,7 +9949,7 @@ pub(crate) mod tests {
         app.projects[0].git_status_sig = Some(git_status_sig(None, Some(&st1)));
         assert!(app.projects[0].project_files.is_some());
         app.handle_git(GitMsg::Status {
-            project: proj_path.clone(),
+            project: app.projects[0].id,
             repo: None,
             status: Some(Ok(st1.clone())),
             worktrees: None,
@@ -9888,7 +9961,7 @@ pub(crate) mod tests {
         let mut st2 = st1;
         st2.untracked.push(Change { path: "nouveau.rs".into(), code: 'U', group: Group::Untracked, orig_path: None });
         app.handle_git(GitMsg::Status {
-            project: proj_path.clone(),
+            project: app.projects[0].id,
             repo: None,
             status: Some(Ok(st2)),
             worktrees: None,

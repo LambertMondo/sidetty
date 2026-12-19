@@ -1609,9 +1609,7 @@ impl App {
 
         // Une ligne par dépôt : ses worktrees y comptent (marque du projet actif, activité,
         // agents) ; un clic garde le worktree actif s'il en fait partie.
-        let pairs: Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> =
-            self.projects.iter().map(|p| (p.path.clone(), p.worktree_of.clone())).collect();
-        let projects: Vec<RailProject> = worktree::rail_groups(&pairs)
+        let projects: Vec<RailProject> = worktree::rail_groups(&self.project_paths())
             .into_iter()
             .map(|group| {
                 let active = self.active.filter(|a| group.contains(a));
@@ -1921,8 +1919,7 @@ impl App {
             b = b.title(Line::from(Span::styled(" ⟳ ", Style::new().fg(Color::Yellow))).right_aligned());
         }
         // Titre du cadre (« ▾ Git · ⎇ branche… »), inchangé quel que soit l'onglet.
-        let status_opt = self.projects[index].status.clone();
-        if let Some(st) = &status_opt {
+        if let Some(st) = &self.projects[index].status {
             let branch = st.branch.as_deref().map(git::display_ref).unwrap_or_else(|| {
                 let sha: String = st.oid.as_deref().unwrap_or("").chars().take(7).collect();
                 i18n::trf("détachée {sha}", &[("sha", &sha)])
@@ -1964,11 +1961,11 @@ impl App {
         match self.git_tab {
             GitTab::Files => self.render_files_tab(f, body, index, focused),
             GitTab::Markdown => self.render_markdown_tab(f, body, index, focused),
-            GitTab::Changes => self.render_changes_tab(f, body, index, focused, status_opt),
+            GitTab::Changes => self.render_changes_tab(f, body, index, focused),
         }
     }
 
-    fn render_changes_tab(&mut self, f: &mut Frame, inner: Rect, index: usize, focused: bool, status_opt: Option<crate::git::Status>) {
+    fn render_changes_tab(&mut self, f: &mut Frame, inner: Rect, index: usize, focused: bool) {
         let project = &self.projects[index];
         if !project.discovered {
             f.render_widget(Paragraph::new(Span::styled(i18n::tr("Lecture du dépôt…"), dim())), inner);
@@ -1982,7 +1979,7 @@ impl App {
             f.render_widget(Paragraph::new(text), inner);
             return;
         }
-        let Some(st) = status_opt else {
+        let Some(st) = &project.status else {
             f.render_widget(Paragraph::new(Span::styled(i18n::tr("Lecture du dépôt…"), dim())), inner);
             return;
         };
@@ -2029,61 +2026,66 @@ impl App {
         }
         let header_rows = lines.len();
 
-        // Liste des modifications.
-        let changes = project.changes();
-        let mut rows: Vec<(Option<usize>, Line)> = Vec::new();
-        let mut last_group = None;
-        for (i, c) in changes.iter().enumerate() {
-            let group = match c.group {
-                Group::Untracked => Group::Unstaged,
-                g => g,
-            };
-            if last_group != Some(group) {
-                last_group = Some(group);
-                let (name, count) = match group {
-                    Group::Conflict => (i18n::tr("Conflits"), st.conflicts.len()),
-                    Group::Staged => (i18n::tr("Indexées"), st.staged.len()),
-                    _ => (i18n::tr("Modifications"), st.unstaged.len() + st.untracked.len()),
-                };
-                rows.push((None, Line::from(Span::styled(format!("{name} ({count})"), Style::new().fg(Color::Gray).add_modifier(Modifier::BOLD)))));
-            }
-            let (dir, name) = match c.path.rfind('/') {
-                Some(pos) => (&c.path[..pos], &c.path[pos + 1..]),
-                None => ("", c.path.as_str()),
-            };
-            let code_style = change_code_style(c.group, c.code);
-            let name_style = if c.code == 'D' { Style::new().add_modifier(Modifier::CROSSED_OUT) } else { Style::new() };
-            let selected = focused && i == self.sel_change;
-            rows.push((
-                Some(i),
-                list_line(
-                    vec![Span::raw("  "), Span::styled(name.to_string(), name_style), Span::raw(" "), Span::styled(dir.to_string(), dim())],
-                    vec![Span::styled(c.code.to_string(), code_style.add_modifier(Modifier::BOLD))],
-                    width,
-                    selected,
-                ),
-            ));
-        }
-        if changes.is_empty() {
-            rows.push((None, Line::from(Span::styled(i18n::tr("Aucune modification"), dim()))));
-        }
+        // Calculer la position des trois en-têtes sans construire les lignes hors écran.
+        let groups = [
+            (i18n::tr("Conflits"), st.conflicts.len()),
+            (i18n::tr("Indexées"), st.staged.len()),
+            (i18n::tr("Modifications"), st.unstaged.len() + st.untracked.len()),
+        ];
         let list_height = (inner.height as usize).saturating_sub(header_rows);
-        let selected_row = rows.iter().position(|(i, _)| *i == Some(self.sel_change)).unwrap_or(0);
+        let mut total_rows = 0;
+        let mut first = 0;
+        let mut selected_row = 0;
+        for (_, count) in groups {
+            if count > 0 {
+                if (first..first + count).contains(&self.sel_change) {
+                    selected_row = total_rows + 1 + (self.sel_change - first);
+                }
+                first += count;
+                total_rows += 1 + count;
+            }
+        }
         if selected_row < self.change_offset {
             self.change_offset = selected_row.saturating_sub(1);
         } else if selected_row >= self.change_offset + list_height {
             self.change_offset = (selected_row + 1).saturating_sub(list_height);
         }
-        self.change_offset = self.change_offset.min(rows.len().saturating_sub(list_height));
-        for (row, (index, line)) in rows.into_iter().enumerate().skip(self.change_offset).take(list_height) {
-            if let Some(i) = index {
-                let y = inner.y + (header_rows + row - self.change_offset) as u16;
+        self.change_offset = self.change_offset.min(total_rows.saturating_sub(list_height));
+        let visible = self.change_offset..self.change_offset + list_height;
+        let mut row = 0;
+        let mut first = 0;
+        for (label, count) in groups {
+            if count == 0 {
+                continue;
+            }
+            if visible.contains(&row) {
+                let style = Style::new().fg(Color::Gray).add_modifier(Modifier::BOLD);
+                lines.push(Line::from(Span::styled(format!("{label} ({count})"), style)));
+            }
+            row += 1;
+            for r in row.max(visible.start)..(row + count).min(visible.end) {
+                let i = first + (r - row);
+                let Some(c) = st.change(i) else { continue };
+                let (dir, name) = c.path.rsplit_once('/').unwrap_or(("", c.path.as_str()));
+                let code_style = change_code_style(c.group, c.code);
+                let name_style = if c.code == 'D' { Style::new().add_modifier(Modifier::CROSSED_OUT) } else { Style::new() };
+                lines.push(list_line(
+                    vec![Span::raw("  "), Span::styled(name.to_string(), name_style), Span::raw(" "), Span::styled(dir.to_string(), dim())],
+                    vec![Span::styled(c.code.to_string(), code_style.add_modifier(Modifier::BOLD))],
+                    width,
+                    focused && i == self.sel_change,
+                ));
+                let y = inner.y + (header_rows + r - visible.start) as u16;
                 self.hit.changes.push((i, Rect::new(inner.x, y, inner.width, 1)));
             }
-            lines.push(line);
+            row += count;
+            first += count;
+        }
+        if total_rows == 0 {
+            lines.push(Line::from(Span::styled(i18n::tr("Aucune modification"), dim())));
         }
         f.render_widget(Paragraph::new(lines), inner);
-        if changes.is_empty() {
+        if total_rows == 0 {
             let top = inner.y + header_rows as u16 + 1;
             if top < inner.bottom() {
                 logo::draw(f.buffer_mut(), Rect::new(inner.x, top, inner.width, inner.bottom() - top), Tone::Faded, false);
@@ -4888,6 +4890,28 @@ mod tests {
         assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Expand));
         assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Project(0)));
         assert!(app.hit.rail_items.iter().any(|(h, _)| *h == RailHit::Project(1)));
+    }
+
+    #[test]
+    fn git_change_hits_follow_scrolling_and_mixed_groups() {
+        let mut app = crate::app::tests::test_app_with_projects();
+        app.projects[0].repo = Some(git::Repo { root: "/tmp/alpha".into(), git_dir: "/tmp/alpha/.git".into(), worktree_of: None });
+        let mut data = String::from("1 M. N... 100644 100644 100644 aaa bbb staged\0");
+        for i in 0..10_000 {
+            let prefix = if i % 2 == 0 { "?" } else { "1 .M N... 100644 100644 100644 aaa bbb" };
+            data.push_str(&format!("{prefix} file{i:05}\0"));
+        }
+        app.projects[0].status = Some(git::parse_status(data.as_bytes()));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(36, 8)).unwrap();
+        for (selected, expected) in [(0, "staged"), (10_000, "file09999"), (3, "file00002")] {
+            app.hit.changes.clear();
+            app.sel_change = selected;
+            term.draw(|f| app.render_changes_tab(f, f.area(), 0, true)).unwrap();
+            assert!(app.hit.changes.len() <= 6);
+            let (_, rect) = app.hit.changes.iter().find(|(i, _)| *i == selected).unwrap();
+            let row: String = (0..36).map(|x| term.backend().buffer()[(x, rect.y)].symbol()).collect();
+            assert!(row.contains(expected), "{row}");
+        }
     }
 
     #[test]
