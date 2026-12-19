@@ -813,6 +813,7 @@ fn resolve_color(
         Color::Magenta => ansi(5),
         Color::Cyan => ansi(6),
         Color::Gray => ansi(7),
+        Color::DarkGray if foreground => crate::config::themes::secondary_text(default_fg, default_bg),
         Color::DarkGray => ansi(8),
         Color::LightRed => ansi(9),
         Color::LightGreen => ansi(10),

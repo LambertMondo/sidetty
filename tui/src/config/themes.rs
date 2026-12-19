@@ -51,6 +51,13 @@ pub fn find(id: &str) -> Option<Theme> {
     all().into_iter().find(|t| t.id == id)
 }
 
+/// Le gris des légendes doit rester lisible sur les fonds clairs et sombres.
+/// Les programmes du terminal utilisent Indexed(8) et gardent leur gris ANSI.
+pub fn secondary_text(fg: (u8, u8, u8), bg: (u8, u8, u8)) -> (u8, u8, u8) {
+    let mix = |f: u8, b: u8| ((7 * f as u16 + 3 * b as u16) / 10) as u8;
+    (mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2))
+}
+
 impl Theme {
     fn rgb(c: (u8, u8, u8)) -> Color {
         Color::Rgb(c.0, c.1, c.2)
@@ -87,6 +94,7 @@ impl Theme {
             Color::Magenta => self.ansi(5),
             Color::Cyan => self.ansi(6),
             Color::Gray => self.ansi(7),
+            Color::DarkGray if foreground => Self::rgb(secondary_text(self.foreground, self.background)),
             Color::DarkGray => self.ansi(8),
             Color::LightRed => self.ansi(9),
             Color::LightGreen => self.ansi(10),
@@ -106,6 +114,26 @@ impl Theme {
         for cell in buf.content.iter_mut() {
             cell.fg = self.map(cell.fg, true);
             cell.bg = self.map(cell.bg, false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_text_keeps_terminal_palette_unchanged() {
+        for theme in all() {
+            assert_eq!(theme.map(Color::Indexed(8), true), theme.ansi(8));
+            let secondary = secondary_text(theme.foreground, theme.background);
+            assert_eq!(theme.map(Color::DarkGray, true), Theme::rgb(secondary));
+            let distance = |(r, g, b): (u8, u8, u8)| {
+                let (x, y, z) = theme.background;
+                u16::from(r.abs_diff(x)) + u16::from(g.abs_diff(y)) + u16::from(b.abs_diff(z))
+            };
+            assert!(distance(secondary) * 3 >= distance(theme.foreground) * 2);
+            assert!(distance(secondary) < distance(theme.foreground));
         }
     }
 }

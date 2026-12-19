@@ -1025,8 +1025,11 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 fn block(title: &str, focused: bool) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(if focused { Style::new().fg(ACCENT) } else { dim() })
-        .title(Span::styled(format!(" {title} "), Style::new().add_modifier(Modifier::BOLD)))
+        .border_style(Style::new().fg(if focused { ACCENT } else { Color::Indexed(8) }))
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::new().fg(if focused { ACCENT } else { Color::Reset }).add_modifier(Modifier::BOLD),
+        ))
 }
 
 /// Une ligne de liste : texte à gauche, texte à droite, surlignage éventuel.
