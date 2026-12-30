@@ -159,7 +159,7 @@ sidetty-tui agent --name "Relecture" -- <cmd> # suit un outil en arrière-plan d
 | Agrandir / réduire le panneau Projets | Glisser le bord inférieur ou `Alt+Maj+J` / `Alt+Maj+K`. La hauteur est mémorisée. Pour la réinitialiser, choisir « Affichage : hauteur automatique du panneau Projets » dans la palette. |
 | Projet suivant / précédent / ajouter un projet | `Alt+Maj+PgSuiv` / `Alt+Maj+PgPréc` / `Alt+Maj+O` |
 | Message de commit / actualiser git | `Alt+Maj+C` / `Alt+Maj+R` |
-| Sélectionner texte / mot / ligne / étendre | Glisser / Double-clic / Triple-clic / `Maj+clic` |
+| Sélectionner texte / mot / ligne / étendre (terminal, aperçu, diff, journal d'agent) | Glisser / Double-clic / Triple-clic / `Maj+clic` |
 | Sélectionner dans un programme utilisant la souris (`vim`, `claude`) | `Maj+glisser` |
 | Ouvrir une URL, un chemin (`:ligne:col`) ou un commit | `Ctrl+clic` (aperçu ou éditeur selon `path_links`) |
 | Menu du terminal (dont *Ouvrir dans l'éditeur* sur un chemin) / coller la sélection | Clic droit (`Maj+clic droit` si souris captée) / Clic milieu |

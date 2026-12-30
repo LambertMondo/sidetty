@@ -20,7 +20,8 @@ use crate::agents::{self, AgentState, EntryKind, LogEntry};
 use crate::app::{
     filter_branches, filter_entries, host_cursor_style, Action, Activity, App, Card, ContextEntry, Focus, GitTab, HelixButton,
     HelixDownload, HitMap, Modal,
-    PaletteKind, PaneModeKind, RailHit, Section, SwitchChoice, Tab, TextInput, TreeRowKind, UpdateButton, WorktreeField,
+    PaletteKind, PaneModeKind, RailHit, Section, Surface, SwitchChoice, Tab, TextInput, TextSelection, TextView, TreeRowKind,
+    UpdateButton, WorktreeField,
 };
 use crate::config::PathLinks;
 use crate::config::setup::{self, EditorChoiceKind, SetupAction, SetupState, Step};
@@ -406,6 +407,22 @@ pub fn render_agent_entries(entries: &[LogEntry], state: AgentState, width: usiz
         render_agent_entry(entry, state, width, expanded, compact, !out.is_empty(), &mut out);
     }
     out
+}
+
+/// Empreinte de ce dont dépendent les lignes d'un texte : si elle change, la sélection ne vaut plus.
+fn stamp(parts: &impl std::hash::Hash) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    parts.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Dessine les lignes visibles d'un texte, puis la sélection par-dessus.
+fn draw_text(f: &mut Frame, view: TextView, visible: Vec<Line>, selection: &mut Option<TextSelection>) {
+    f.render_widget(Paragraph::new(visible.clone()), view.area);
+    if let Some(range) = App::text_selection_for(selection, &view) {
+        range.paint(f.buffer_mut(), view.area, view.top, &visible);
+    }
 }
 
 fn dim() -> Style {
@@ -1231,7 +1248,7 @@ impl App {
         let active_tab = self.projects[index].active_tab;
         if matches!(self.projects[index].tabs.get(active_tab), Some(Tab::Agent { .. })) {
             let [head, text] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);
-            if let Some(Tab::Agent { agent, entries, cache, prompts_expanded, compact, scroll, follow, tailer, .. }) =
+            if let Some(Tab::Agent { key, agent, entries, cache, prompts_expanded, compact, scroll, follow, tailer, .. }) =
                 self.projects[index].tabs.get_mut(active_tab)
             {
                 let now = util::now_secs();
@@ -1265,7 +1282,10 @@ impl App {
                     (*scroll).min(cache.lines.len().saturating_sub(height))
                 };
                 let visible: Vec<Line> = cache.lines.iter().skip(effective_scroll).take(height).cloned().collect();
-                f.render_widget(Paragraph::new(visible), text);
+                let stamp = stamp(&(index, key.as_str(), width, *prompts_expanded, *compact));
+                let view = TextView { surface: Surface::AgentLog, area: text, top: effective_scroll, stamp };
+                draw_text(f, view, visible, &mut self.text_selection);
+                self.hit.text_views.push(view);
             }
             self.hit.agent_log_area = Some(text);
             return;
@@ -1315,7 +1335,7 @@ impl App {
                     }
                 }
             }
-            Some(Tab::Doc { subtitle, lines, scroll, loading, diff, .. }) => {
+            Some(Tab::Doc { key, subtitle, lines, scroll, loading, diff, .. }) => {
                 let [head, text] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(content);
                 let mut info = if *loading { i18n::trf("{subtitle}  (chargement…)", &[("subtitle", subtitle)]) } else { subtitle.clone() };
                 // Boutons à droite : bloc précédent, suivant, côte à côte ou une colonne.
@@ -1347,7 +1367,10 @@ impl App {
                     }
                 }
                 let visible: Vec<Line> = lines.iter().skip(*scroll).take(text.height as usize).cloned().collect();
-                f.render_widget(Paragraph::new(visible), text);
+                let stamp = stamp(&(index, key.as_str(), text.width, lines.len(), want_split));
+                let view = TextView { surface: Surface::Doc, area: text, top: *scroll, stamp };
+                draw_text(f, view, visible, &mut self.text_selection);
+                self.hit.text_views.push(view);
                 self.hit.doc_area = Some(text);
             }
             Some(Tab::Agent { .. }) => unreachable!(),
@@ -1600,7 +1623,10 @@ impl App {
             viewer.scroll = max_scroll;
         }
         let visible: Vec<Line> = viewer.cached_lines.iter().skip(viewer.scroll).take(height).cloned().collect();
-        f.render_widget(Paragraph::new(visible), inner);
+        let stamp = stamp(&(&viewer.full_path, viewer.cache_width, viewer.cache_version));
+        let view = TextView { surface: Surface::Viewer, area: inner, top: viewer.scroll, stamp };
+        draw_text(f, view, visible, &mut self.text_selection);
+        self.hit.text_views.push(view);
     }
 
     // ------------------------------------------------------------------ //
@@ -5031,22 +5057,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn viewer_target_line_scrolls_highlights_wraps_reloads_and_reopens() {
-        use std::path::PathBuf;
-        use crate::app::ViewerState;
-        use ratatui::backend::TestBackend;
-        use ratatui::Terminal;
-
-        let mut app = crate::app::tests::test_app_with_projects();
-        app.sidebar_collapsed = true;
-        let long_line = "x".repeat(80);
-        let text = format!(
-            "ligne 1\n{long_line}\nligne 3\nligne 4\nligne 5\nligne 6 cible\nligne 7\nligne 8\nligne 9\nligne 10\nligne 11\nligne 12\nligne 13\nligne 14\nligne 15\nligne 16\nligne 17\nligne 18\n"
-        );
-        let make_viewer = |rel: &str, data: PreviewData, target: Option<usize>| ViewerState {
+    fn make_viewer(rel: &str, data: PreviewData, target: Option<usize>) -> crate::app::ViewerState {
+        crate::app::ViewerState {
             rel_path: rel.into(),
-            full_path: PathBuf::from(format!("/tmp/alpha/{rel}")),
+            full_path: std::path::PathBuf::from(format!("/tmp/alpha/{rel}")),
             data: Some(data),
             parsed: None,
             last_stamp: None,
@@ -5062,7 +5076,20 @@ mod tests {
             line_starts: Vec::new(),
             target_line: target,
             scroll_to_target: target.is_some(),
-        };
+        }
+    }
+
+    #[test]
+    fn viewer_target_line_scrolls_highlights_wraps_reloads_and_reopens() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = crate::app::tests::test_app_with_projects();
+        app.sidebar_collapsed = true;
+        let long_line = "x".repeat(80);
+        let text = format!(
+            "ligne 1\n{long_line}\nligne 3\nligne 4\nligne 5\nligne 6 cible\nligne 7\nligne 8\nligne 9\nligne 10\nligne 11\nligne 12\nligne 13\nligne 14\nligne 15\nligne 16\nligne 17\nligne 18\n"
+        );
 
         app.projects[0].viewer = Some(make_viewer(
             "demo.rs",
@@ -5129,6 +5156,76 @@ mod tests {
         let v = app.projects[0].viewer.as_ref().unwrap();
         assert_eq!(v.scroll, 0);
         assert!(v.cached_lines.iter().all(|l| l.style.bg != Some(Color::Indexed(237))));
+    }
+
+    #[test]
+    fn mouse_selects_text_in_the_markdown_preview() {
+        use ratatui::backend::TestBackend;
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+
+        let mut app = crate::app::tests::test_app_with_projects();
+        let filler: String = (0..60).map(|i| format!("- point {i}\n")).collect();
+        let text = format!("# Titre\n\nLe **taux** est de 15 %.\n\n```sh\npython3 -m unittest\n```\n\n{filler}");
+        let mut viewer = make_viewer(
+            "notes.md",
+            PreviewData::Text { text: text.clone(), is_markdown: true, stamp: files::FileStamp { mtime_ns: 0, size: text.len() as u64 } },
+            None,
+        );
+        viewer.parsed = Some(markdown::parse(&text));
+        app.projects[0].viewer = Some(viewer);
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+
+        // Position à l'écran d'un texte de l'aperçu.
+        let area = app.hit.text_views.iter().find(|v| v.surface == Surface::Viewer).expect("aperçu dessiné").area;
+        let find = |terminal: &Terminal<TestBackend>, needle: &str| {
+            let buf = terminal.backend().buffer();
+            (area.y..area.bottom())
+                .find_map(|y| {
+                    let row: Vec<&str> = (area.x..area.right()).map(|x| buf[(x, y)].symbol()).collect();
+                    (0..row.len()).find(|&i| row[i..].concat().starts_with(needle)).map(|i| (area.x + i as u16, y))
+                })
+                .unwrap_or_else(|| panic!("« {needle} » absent de l'aperçu"))
+        };
+        let mouse = |app: &mut App, kind, (column, row): (u16, u16)| {
+            app.handle_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        };
+        let (down, drag) = (MouseEventKind::Down(MouseButton::Left), MouseEventKind::Drag(MouseButton::Left));
+
+        let start = find(&terminal, "taux");
+        mouse(&mut app, down, start);
+        mouse(&mut app, drag, (start.0 + 7, start.1));
+        assert_eq!(app.take_dragged_text().as_deref(), Some("taux est"));
+        terminal.draw(|f| app.render(f)).unwrap();
+        let reversed = |terminal: &Terminal<TestBackend>, x| terminal.backend().buffer()[(x, start.1)].modifier.contains(Modifier::REVERSED);
+        assert!(reversed(&terminal, start.0) && reversed(&terminal, start.0 + 7) && !reversed(&terminal, start.0 + 8));
+
+        // Triple-clic : une ligne de code, sans remplissage à droite.
+        let code = find(&terminal, "python3");
+        mouse(&mut app, down, code);
+        mouse(&mut app, down, code);
+        mouse(&mut app, down, code);
+        assert_eq!(app.take_dragged_text().as_deref().map(str::trim), Some("python3 -m unittest"));
+
+        // Glisser sous le bord fait défiler, et la sélection reste accrochée au texte.
+        mouse(&mut app, down, start);
+        for _ in 0..5 {
+            mouse(&mut app, drag, (area.x + 3, area.bottom()));
+            terminal.draw(|f| app.render(f)).unwrap();
+        }
+        assert!(app.projects[0].viewer.as_ref().unwrap().scroll >= 5);
+        let long = app.take_dragged_text().unwrap();
+        assert!(long.starts_with("taux est de 15 %.") && long.contains("point 20"), "{long}");
+
+        // Un simple clic ne copie rien, et un contenu relu oublie la sélection.
+        mouse(&mut app, down, (area.x + 1, area.y + 3));
+        assert_eq!(app.take_dragged_text(), None);
+        mouse(&mut app, down, (area.x, area.y));
+        mouse(&mut app, drag, (area.x + 9, area.y + 2));
+        app.projects[0].viewer.as_mut().unwrap().content_version += 1;
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert!(app.text_selection.is_none());
     }
 
     #[test]

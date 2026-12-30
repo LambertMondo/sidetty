@@ -161,7 +161,7 @@ sidetty-tui agent --name "Review" -- <cmd>  # wrap a background CLI for the Agen
 | Enlarge / shrink the Projects panel | Drag the bottom edge or use `Alt+Shift+J` / `Alt+Shift+K`. The height is saved. To reset it, choose “View: auto-size Projects panel” in the command palette. |
 | Next / previous project / add project | `Alt+Shift+PgDn` / `Alt+Shift+PgUp` / `Alt+Shift+O` |
 | Focus commit message / refresh git | `Alt+Shift+C` / `Alt+Shift+R` |
-| Select text / word / line / extend | Drag / Double-click / Triple-click / `Shift+click` |
+| Select text / word / line / extend (terminal, preview, diff, agent log) | Drag / Double-click / Triple-click / `Shift+click` |
 | Select inside mouse-aware apps (`vim`, `claude`) | `Shift+drag` |
 | Open URL, file path (`:line:col`), or commit | `Ctrl+click` (preview or editor via `path_links`) |
 | Terminal menu (incl. *Open in editor* on paths) / paste selection | Right-click (`Shift+right-click` in mouse apps) / Middle-click |

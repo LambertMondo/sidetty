@@ -44,6 +44,7 @@ use crate::terminal::layout::{Dir, Node, Sep};
 use crate::terminal::pane::{Pane, PaneId, Size};
 use crate::text::links::{self, Link, LinkKind};
 use crate::text::markdown::{self, Block as MdBlock};
+use crate::text::select::{Clicks, Selection};
 use crate::ui::diff_view::{self, DiffDoc};
 use crate::ui::project_menu;
 use crate::ui;
@@ -1005,6 +1006,31 @@ pub fn filter_entries(entries: Vec<Entry>, filter: &str) -> Vec<Entry> {
     }).collect()
 }
 
+/// Texte dessiné par sidetty dont on peut sélectionner une partie à la souris.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Surface {
+    Viewer,
+    Doc,
+    AgentLog,
+}
+
+/// Un de ces textes au dernier rendu : sa zone et la première ligne affichée. `stamp` change
+/// quand les lignes ne sont plus les mêmes (autre fichier, autre largeur, contenu relu).
+#[derive(Clone, Copy)]
+pub struct TextView {
+    pub surface: Surface,
+    pub area: Rect,
+    pub top: usize,
+    pub stamp: u64,
+}
+
+pub struct TextSelection {
+    surface: Surface,
+    stamp: u64,
+    dragging: bool,
+    pub range: Selection,
+}
+
 /// Zones cliquables mémorisées au dernier rendu.
 #[derive(Default)]
 pub struct HitMap {
@@ -1038,6 +1064,7 @@ pub struct HitMap {
     pub commit_button: Option<Rect>,
     pub doc_area: Option<Rect>,
     pub agent_log_area: Option<Rect>,
+    pub text_views: Vec<TextView>,
     pub main_area: Rect,
     pub workspace_area: Rect,
     pub viewer_area: Option<Rect>,
@@ -1117,6 +1144,9 @@ pub struct App {
     clipboard: Option<arboard::Clipboard>,
     last_selection: Option<String>,
     selecting: Option<PaneId>,
+    /// Sélection dans l'aperçu, un diff ou un journal d'agent (les terminaux gardent la leur).
+    pub text_selection: Option<TextSelection>,
+    text_clicks: Clicks,
     last_click: Option<(PaneId, u16, u16, Instant, u8)>,
     hover_cell: Option<(PaneId, u16, u16)>,
     pub hover_link: Option<(PaneId, Point, Point)>,
@@ -1218,6 +1248,8 @@ impl App {
             clipboard: None,
             last_selection: None,
             selecting: None,
+            text_selection: None,
+            text_clicks: Clicks::default(),
             last_click: None,
             hover_cell: None,
             hover_link: None,
@@ -1327,6 +1359,7 @@ impl App {
         if !matches!(self.modal, Modal::None) {
             self.drag = None;
             self.selecting = None;
+            self.text_selection = None;
             self.mouse_target = None;
         }
     }
@@ -3466,6 +3499,116 @@ impl App {
         self.dirty = true;
     }
 
+    /// Lignes affichées par cette zone de texte, dans le projet actif.
+    fn text_lines(&self, surface: Surface) -> &[Line<'static>] {
+        let Some(project) = self.project() else { return &[] };
+        match (surface, project.tabs.get(project.active_tab)) {
+            (Surface::Viewer, _) => project.viewer.as_ref().map_or(&[], |v| &v.cached_lines),
+            (Surface::Doc, Some(Tab::Doc { lines, .. })) => lines,
+            (Surface::AgentLog, Some(Tab::Agent { cache, .. })) => &cache.lines,
+            _ => &[],
+        }
+    }
+
+    /// Sélection à dessiner dans cette zone ; oubliée si ses lignes ont changé depuis.
+    pub fn text_selection_for<'a>(selection: &'a mut Option<TextSelection>, view: &TextView) -> Option<&'a Selection> {
+        if selection.as_ref().is_some_and(|s| s.surface == view.surface && s.stamp != view.stamp) {
+            *selection = None;
+        }
+        selection.as_ref().filter(|s| s.surface == view.surface).map(|s| &s.range)
+    }
+
+    /// Clic dans l'aperçu, un diff ou un journal : début d'une sélection, ou sa suite avec Maj.
+    fn start_text_selection(&mut self, mouse: &MouseEvent) -> bool {
+        let (x, y) = (mouse.column, mouse.row);
+        let Some(view) = self.hit.text_views.iter().find(|v| v.area.contains((x, y).into())).copied() else { return false };
+        let spot = (view.top + (y - view.area.y) as usize, (x - view.area.x) as usize);
+        match &mut self.text_selection {
+            Some(s) if mouse.modifiers.contains(KeyModifiers::SHIFT) && s.surface == view.surface => {
+                s.range.extend(spot);
+                s.dragging = true;
+            }
+            _ => {
+                let range = self.text_clicks.press(spot, Instant::now(), MULTI_CLICK_WINDOW);
+                self.text_selection = Some(TextSelection { surface: view.surface, stamp: view.stamp, dragging: true, range });
+            }
+        }
+        true
+    }
+
+    /// Suite d'un glisser commencé dans un texte ; au-delà du bord, le texte défile.
+    fn drag_text_selection(&mut self, x: u16, y: u16) -> bool {
+        let Some(sel) = self.text_selection.as_mut().filter(|s| s.dragging) else { return false };
+        let surface = sel.surface;
+        let Some(view) = self.hit.text_views.iter().find(|v| v.surface == surface).copied() else { return true };
+        let area = view.area;
+        let row = y.clamp(area.y, area.bottom().saturating_sub(1).max(area.y)) - area.y;
+        let col = x.clamp(area.x, area.right().max(area.x)) - area.x;
+        sel.range.extend((view.top + row as usize, col as usize));
+        if y < area.y {
+            self.scroll_text(surface, true, 1);
+        } else if y >= area.bottom() {
+            self.scroll_text(surface, false, 1);
+        }
+        true
+    }
+
+    /// Fin du glisser : le texte choisi est copié, comme dans un terminal.
+    fn end_text_selection(&mut self) -> bool {
+        if !self.text_selection.as_ref().is_some_and(|s| s.dragging) {
+            return false;
+        }
+        if let Some(text) = self.take_dragged_text() {
+            self.copy_selection(text);
+        }
+        true
+    }
+
+    /// Termine le glisser et rend le texte choisi ; un simple clic n'en choisit aucun.
+    pub(crate) fn take_dragged_text(&mut self) -> Option<String> {
+        let sel = self.text_selection.as_mut()?;
+        sel.dragging = false;
+        let sel = self.text_selection.as_ref()?;
+        let text = sel.range.text(self.text_lines(sel.surface));
+        if text.is_empty() {
+            self.text_selection = None;
+            return None;
+        }
+        Some(text)
+    }
+
+    fn scroll_text(&mut self, surface: Surface, up: bool, step: usize) {
+        let height = match surface {
+            Surface::Viewer => self.hit.viewer_content,
+            Surface::Doc => self.hit.doc_area,
+            Surface::AgentLog => self.hit.agent_log_area,
+        }
+        .map_or(20, |r| r.height as usize);
+        let Some(project) = self.project_mut() else { return };
+        let moved = |scroll: usize, max: usize| if up { scroll.saturating_sub(step) } else { (scroll + step).min(max) };
+        match (surface, project.tabs.get_mut(project.active_tab)) {
+            (Surface::Viewer, _) => {
+                if let Some(viewer) = project.viewer.as_mut() {
+                    let max = viewer.cached_lines.len().saturating_sub(height);
+                    viewer.scroll = moved(viewer.scroll, max);
+                    viewer.at_bottom = viewer.scroll >= max;
+                }
+            }
+            (Surface::Doc, Some(Tab::Doc { lines, scroll, .. })) => {
+                *scroll = moved(*scroll, lines.len().saturating_sub(height));
+            }
+            (Surface::AgentLog, Some(Tab::Agent { cache, scroll, follow, .. })) => {
+                let max = cache.lines.len().saturating_sub(height);
+                if *follow {
+                    *scroll = max;
+                }
+                *scroll = moved(*scroll, max);
+                *follow = !up && *scroll >= max;
+            }
+            _ => {}
+        }
+    }
+
     fn copy_selection(&mut self, text: String) {
         let count = text.chars().count().to_string();
         util::copy_to_clipboard(&text, &mut self.clipboard);
@@ -5472,6 +5615,9 @@ impl App {
                 self.focused_window = false;
                 self.drag = None;
                 self.selecting = None;
+                if let Some(sel) = &mut self.text_selection {
+                    sel.dragging = false;
+                }
                 self.mouse_target = None;
             }
             _ => {}
@@ -7484,7 +7630,7 @@ impl App {
     // Souris
     // ------------------------------------------------------------------ //
 
-    fn handle_mouse(&mut self, mouse: MouseEvent) {
+    pub(crate) fn handle_mouse(&mut self, mouse: MouseEvent) {
         let (x, y) = (mouse.column, mouse.row);
         let inside = |r: &Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         if !matches!(self.modal, Modal::None) {
@@ -7771,6 +7917,9 @@ impl App {
             }
             return;
         }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) && !mouse.modifiers.contains(KeyModifiers::SHIFT) {
+            self.text_selection = None;
+        }
         // Bordure ou onglet en cours de déplacement.
         if let Some(mut drag) = self.drag.clone() {
             match mouse.kind {
@@ -7961,6 +8110,10 @@ impl App {
                 }
                 if self.hit.viewer_area.is_some_and(|r| inside(&r)) {
                     self.focus = Focus::Viewer;
+                    self.start_text_selection(&mouse);
+                    return;
+                }
+                if self.start_text_selection(&mouse) {
                     return;
                 }
                 if let Some((tab, _)) = self.hit.git_tabs.iter().find(|(_, r)| inside(r)).copied() {
@@ -8104,6 +8257,8 @@ impl App {
                     }
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) if self.drag_text_selection(x, y) => {}
+            MouseEventKind::Up(MouseButton::Left) if self.end_text_selection() => {}
             MouseEventKind::Drag(button) => {
                 if let Some((id, code)) = self.mouse_target {
                     if let Some(rect) = self.pane_rect(id) {
@@ -8167,37 +8322,11 @@ impl App {
                         }
                     }
                 } else if self.hit.viewer_area.is_some_and(|r| inside(&r)) {
-                    let height = self.hit.viewer_content.map(|r| r.height as usize).unwrap_or(20);
-                    if let Some(viewer) = self.project_mut().and_then(|p| p.viewer.as_mut()) {
-                        let max = viewer.cached_lines.len().saturating_sub(height);
-                        viewer.scroll = if up { viewer.scroll.saturating_sub(3) } else { (viewer.scroll + 3).min(max) };
-                        viewer.at_bottom = viewer.scroll >= max;
-                    }
+                    self.scroll_text(Surface::Viewer, up, 3);
                 } else if self.hit.doc_area.is_some_and(|r| inside(&r)) {
-                    let height = self.hit.doc_area.map(|r| r.height as usize).unwrap_or(20);
-                    if let Some(project) = self.project_mut() {
-                        if let Some(Tab::Doc { lines, scroll, .. }) = project.tabs.get_mut(project.active_tab) {
-                            let max = lines.len().saturating_sub(height);
-                            *scroll = if up { scroll.saturating_sub(3) } else { (*scroll + 3).min(max) };
-                        }
-                    }
+                    self.scroll_text(Surface::Doc, up, 3);
                 } else if self.hit.agent_log_area.is_some_and(|r| inside(&r)) {
-                    let height = self.hit.agent_log_area.map(|r| r.height as usize).unwrap_or(20);
-                    if let Some(project) = self.project_mut() {
-                        if let Some(Tab::Agent { cache, scroll, follow, .. }) = project.tabs.get_mut(project.active_tab) {
-                            let max = cache.lines.len().saturating_sub(height);
-                            if *follow {
-                                *scroll = max;
-                            }
-                            if up {
-                                *scroll = scroll.saturating_sub(3);
-                                *follow = false;
-                            } else {
-                                *scroll = (*scroll + 3).min(max);
-                                *follow = *scroll >= max;
-                            }
-                        }
-                    }
+                    self.scroll_text(Surface::AgentLog, up, 3);
                 } else {
                     for (area, section) in [
                         (self.hit.projects_area, Section::Projects),
@@ -8582,6 +8711,8 @@ pub(crate) mod tests {
             clipboard: None,
             last_selection: None,
             selecting: None,
+            text_selection: None,
+            text_clicks: Clicks::default(),
             last_click: None,
             hover_cell: None,
             hover_link: None,
@@ -9055,6 +9186,8 @@ pub(crate) mod tests {
             clipboard: None,
             last_selection: None,
             selecting: None,
+            text_selection: None,
+            text_clicks: Clicks::default(),
             last_click: None,
             hover_cell: None,
             hover_link: None,
