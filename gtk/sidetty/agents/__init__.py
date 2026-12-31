@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import time
@@ -24,6 +25,9 @@ HISTORY_LIMIT = 20
 SESSION_MAX_AGE_SECS = 24 * 3600
 MAX_INITIAL_LOG_BYTES = 2 * 1024 * 1024
 MAX_DETECT_BYTES = 1024 * 1024
+# Lignes non vides examinées pour trouver le début d'un flux : une CLI peut écrire des
+# avertissements (stderr) avant son premier événement JSON.
+MAX_DETECT_LINES = 50
 MAX_LINE_CHARS = 4000
 MAX_TOOL_RESULT_LINES = 12
 MAX_TOOL_SUMMARY_CHARS = 200
@@ -47,6 +51,16 @@ INSTRUCTIONS_TEXT = (
     "Launch every long-running or background agent (another AI CLI in print mode, a sub-agent\n"
     "script, a long autonomous task) through it, so the user can watch it work:\n\n"
     '    $SIDETTY_AGENT_CMD --name "<what it does, max 40 chars>" -- <command> <args…>\n\n'
+    "The user reads the agent's output live in a tab. sidetty turns these event streams into a\n"
+    "readable conversation, so always launch these CLIs with exactly these output options:\n\n"
+    '    claude -p "<task>" --output-format stream-json --verbose\n'
+    '    codex exec --json "<task>"\n'
+    '    agy --print "<task>" --output-format stream-json\n\n'
+    "Other formats leave the tab empty until the end, or fill it with raw JSON. Any other program\n"
+    "should print plain text as it works. Launch one agent per call, directly: a script that runs\n"
+    "several agents, or filters or hides their output, breaks the display. If the stream is too\n"
+    "long for you, redirect the launcher's own output (`… -- agy … > run.jsonl 2>&1`) and read the\n"
+    "end of the file: the tab still shows everything.\n\n"
     "Output still reaches you as usual and the exit code is preserved. Do not use it for short\n"
     "commands (builds, tests, git). Claude Code sub-agents are detected automatically: no wrapper\n"
     "needed for them.\n"
@@ -1096,6 +1110,84 @@ def _extract_claude_tool_result(content) -> str | None:
     return _format_tool_result_str(raw)
 
 
+def _str_field(obj: dict, key: str) -> str:
+    value = obj.get(key)
+    return value if isinstance(value, str) else ""
+
+
+def _unwrap_shell_command(command: str) -> str:
+    """Commande lisible d'un `command_execution` de Codex : `/bin/bash -lc '…'` devient `…`."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return command
+    if len(argv) == 3 and argv[0].rsplit("/", 1)[-1] in ("bash", "sh", "zsh") and argv[1] in ("-lc", "-c"):
+        return argv[2]
+    return command
+
+
+def _codex_tool_entry_text(item_type: str, item: dict) -> str | None:
+    """Texte d'un appel d'outil de Codex, ou `None` si l'élément n'a rien d'utile à montrer."""
+    raw = ""
+    if item_type == "command_execution":
+        name, raw = "shell", _unwrap_shell_command(_str_field(item, "command"))
+    elif item_type == "file_change":
+        changes = item.get("changes")
+        if not isinstance(changes, list):
+            return None
+        files = []
+        for change in changes:
+            if not isinstance(change, dict) or not isinstance(change.get("path"), str):
+                continue
+            kind = change.get("kind")
+            files.append(f"{change['path']} ({kind})" if kind in ("add", "delete") else change["path"])
+        name, raw = "edit", ", ".join(files)
+    elif item_type == "mcp_tool_call":
+        name = f"{_str_field(item, 'server')}.{_str_field(item, 'tool')}"
+        if item.get("arguments") is not None:
+            raw = json.dumps(item["arguments"], ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    elif item_type == "collab_tool_call":
+        name, raw = _str_field(item, "tool"), _str_field(item, "prompt")
+    elif item_type == "web_search":
+        name, raw = "web_search", _str_field(item, "query")
+    elif item_type == "tool_call" and _str_field(item, "tool") != "exec":
+        # `exec` ne fait qu'envelopper les autres éléments, qui arrivent à part avec leur détail.
+        name = _str_field(item, "tool")
+    else:
+        return None
+    display_name = sanitize_text(name, 80) or "?"
+    summary = clean_summary(raw, MAX_TOOL_SUMMARY_CHARS)
+    return f"{display_name} {summary}" if summary else display_name
+
+
+def _agy_failure_reason(result: dict) -> str | None:
+    """Raison d'échec portée par le `result` d'agy (crédits épuisés, réseau, interruption…)."""
+    if result.get("status") == "SUCCESS":
+        return None
+    return _format_tool_result_str(_str_field(result, "error"))
+
+
+def _read_agy_result(path: Path) -> dict | None:
+    """Dernier événement `result` d'un flux agy, cherché dans les 2 derniers Mio du journal."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(max(0, os.fstat(handle.fileno()).st_size - MAX_INITIAL_LOG_BYTES))
+            buf = handle.read(MAX_INITIAL_LOG_BYTES)
+    except OSError:
+        return None
+    for line in reversed(buf.split(b"\n")):
+        line = line.strip()
+        if not line.startswith(b"{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            return obj["result"]
+    return None
+
+
 def _extract_user_request(content: str) -> str:
     start = content.find("<USER_REQUEST>")
     if start != -1:
@@ -1106,65 +1198,67 @@ def _extract_user_request(content: str) -> str:
     return clean_markdown_text(content).strip()
 
 
-def _detect_first_line(path: Path, eof_flush: bool) -> tuple[str, dict]:
-    """Lit au plus `MAX_DETECT_BYTES` depuis l'octet 0 pour détecter le format d'un journal générique (§2.1)."""
+def _recognise_start(line: bytes) -> tuple[str, dict] | None:
+    """Reconnaît le premier événement d'un flux `claude -p`, agy ou `codex exec --json`."""
+    line = line.strip()
+    if not line.startswith(b"{"):
+        return None
     try:
-        file_len = path.stat().st_size
-        if file_len == 0:
-            return ("plain", {}) if eof_flush else ("wait", {})
+        obj = json.loads(line.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+
+    def clean_model(raw) -> str | None:
+        return (sanitize_text(raw, 60) or None) if isinstance(raw, str) else None
+
+    if obj.get("type") == "system" and obj.get("subtype") == "init":
+        return ("claude-stream", {"model": clean_model(obj.get("model"))})
+    if obj.get("type") == "thread.started" and isinstance(obj.get("thread_id"), str):
+        return ("codex-stream", {})
+    if obj.get("event") == "init" and isinstance(obj.get("conversation_id"), str):
+        init_obj = obj.get("init")
+        raw_model = init_obj.get("model") if isinstance(init_obj, dict) else None
+        return ("agy-init", {"conv_id": obj["conversation_id"], "model": clean_model(raw_model)})
+    return None
+
+
+def _detect_log_start(path: Path, eof_flush: bool) -> tuple[str, dict]:
+    """Détecte le format d'un journal générique (§2.2) d'après ses premières lignes : au plus
+    `MAX_DETECT_LINES` lignes non vides et `MAX_DETECT_BYTES` depuis l'octet 0.
+
+    Pour `plain`, `settled` indique qu'aucun flux ne commencera plus loin (assez de lignes lues,
+    ou agent terminé)."""
+    try:
         with open(path, "rb") as handle:
+            file_len = os.fstat(handle.fileno()).st_size
             buf = handle.read(MAX_DETECT_BYTES)
     except OSError:
         return ("wait", {})
 
-    chosen: bytes | None = None
-    start = 0
-    while True:
-        nl = buf.find(b"\n", start)
-        if nl == -1:
+    lines = buf.split(b"\n")
+    if not eof_flush:
+        lines.pop()  # dernière ligne sans fin de ligne : lue seulement quand l'agent est terminé
+    seen = 0
+    for line in lines:
+        if not line.strip():
+            continue
+        start = _recognise_start(line)
+        if start is not None:
+            return start
+        seen += 1
+        if seen >= MAX_DETECT_LINES:
             break
-        line = buf[start:nl]
-        if line.strip():
-            chosen = line
-            break
-        start = nl + 1
-
-    if chosen is None:
-        if file_len > MAX_DETECT_BYTES:
-            return ("plain", {})
-        rem = buf[start:]
-        if eof_flush:
-            if rem.strip():
-                chosen = rem
-            else:
-                return ("plain", {})
-        else:
-            return ("wait", {})
-
-    try:
-        obj = json.loads(chosen.decode("utf-8", "replace").strip())
-    except ValueError:
-        return ("plain", {})
-    if not isinstance(obj, dict):
-        return ("plain", {})
-
-    if obj.get("type") == "system" and obj.get("subtype") == "init":
-        raw_model = obj.get("model")
-        model = sanitize_text(raw_model, 60) if isinstance(raw_model, str) and raw_model.strip() else None
-        return ("claude-stream", {"model": model})
-
-    if obj.get("event") == "init" and isinstance(obj.get("conversation_id"), str):
-        init_obj = obj.get("init")
-        raw_model = init_obj.get("model") if isinstance(init_obj, dict) else None
-        model = sanitize_text(raw_model, 60) if isinstance(raw_model, str) and raw_model.strip() else None
-        return ("agy-init", {"conv_id": obj["conversation_id"], "model": model})
-
-    return ("plain", {})
+    settled = eof_flush or seen >= MAX_DETECT_LINES or file_len > MAX_DETECT_BYTES
+    if seen == 0 and not settled:
+        return ("wait", {})
+    return ("plain", {"settled": settled})
 
 
 class LogTailer:
     """Lecteur incrémental d'un journal d'agent (2 derniers Mio à l'ouverture, détection automatique,
-    décodeurs Claude Code, `claude -p`, agy transcript/flux et texte brut)."""
+    décodeurs Claude Code, `claude -p`, agy transcript/flux, `codex exec --json` et texte brut)."""
 
     def __init__(self, agent: Agent, brain_dir: str | Path | None = None):
         self.log_path = Path(agent.log_path)
@@ -1185,6 +1279,12 @@ class LogTailer:
         self._last_kind: str | None = None
         self._emitted_tool_steps: set[int] = set()
         self._pending_response: tuple[int, list[str]] | None = None
+        self._emitted_items: set[str] = set()
+        self._last_error: str | None = None
+        self._agy_result_read = False
+        # Texte brut provisoire : taille du journal à la dernière détection, tant qu'un flux peut
+        # encore commencer après des lignes d'avertissement.
+        self._plain_checked_len: int | None = None
 
     def _reset_state(self) -> None:
         self.offset = 0
@@ -1201,6 +1301,10 @@ class LogTailer:
         self._last_kind = None
         self._emitted_tool_steps = set()
         self._pending_response = None
+        self._emitted_items = set()
+        self._last_error = None
+        self._agy_result_read = False
+        self._plain_checked_len = None
 
     def _push(self, out: list[LogEntry], kind: str, text: str) -> None:
         self._last_kind = kind
@@ -1234,15 +1338,31 @@ class LogTailer:
                 pass
 
         out: list[LogEntry] = []
+        try:
+            log_len = self.log_path.stat().st_size
+        except OSError:
+            log_len = 0
+
+        # Un flux qui commence après des avertissements : la vue repart de zéro, bien décodée.
+        if self._plain_checked_len is not None and (eof_flush or log_len != self._plain_checked_len):
+            detected, info = _detect_log_start(self.log_path, eof_flush)
+            if detected == "plain":
+                self._plain_checked_len = None if info["settled"] else log_len
+            elif detected != "wait":
+                reset = True
+                self._reset_state()
 
         if self._mode == "undecided":
-            detected, info = _detect_first_line(self.log_path, eof_flush)
+            detected, info = _detect_log_start(self.log_path, eof_flush)
             if detected == "wait":
                 return reset, out
             if detected == "claude-stream":
                 self.detected_model = info.get("model")
                 self._mode = "claude-stream"
                 self._seen_prompt = True
+                self._emit_command_prompt(out)
+            elif detected == "codex-stream":
+                self._mode = "codex-stream"
                 self._emit_command_prompt(out)
             elif detected == "agy-init":
                 self.detected_model = info.get("model")
@@ -1256,6 +1376,7 @@ class LogTailer:
                     self._emit_command_prompt(out)
             else:
                 self._mode = "plain"
+                self._plain_checked_len = None if info["settled"] else log_len
                 self._emit_command_prompt(out)
 
         if self._mode == "agy-pending":
@@ -1326,6 +1447,12 @@ class LogTailer:
 
         if eof_flush and self._mode == "agy-stream":
             self._flush_pending_response(out)
+        if eof_flush and self._mode == "agy-transcript" and not self._agy_result_read:
+            # Le transcript ne dit pas pourquoi agy s'est arrêté : seul `output.log` le sait.
+            result = _read_agy_result(self.log_path)
+            if result is not None:
+                self._agy_result_read = True
+                self._push_error_once(_agy_failure_reason(result), out)
         return reset, out
 
     def _decode_raw_line(self, raw_bytes: bytes, out: list[LogEntry]) -> None:
@@ -1352,6 +1479,8 @@ class LogTailer:
             self._decode_agy_transcript_obj(obj, out)
         elif self._mode == "agy-stream":
             self._decode_agy_stream_obj(obj, out)
+        elif self._mode == "codex-stream":
+            self._decode_codex_obj(obj, out)
 
     def _decode_claude_obj(self, obj: dict, *, stream_mode: bool, out: list[LogEntry]) -> None:
         line_type = obj.get("type")
@@ -1480,6 +1609,86 @@ class LogTailer:
                 if err_text is not None:
                     self._push(out, "error", err_text)
 
+    def _push_error_once(self, text: str | None, out: list[LogEntry]) -> None:
+        """Erreur montrée une seule fois : `error` et `turn.failed` de Codex portent souvent le même
+        message."""
+        if text is None or (self._last_kind == "error" and self._last_error == text):
+            return
+        if out and out[-1].kind == "error" and out[-1].text == text:
+            return
+        self._last_error = text
+        self._push(out, "error", text)
+
+    def _decode_codex_obj(self, obj: dict, out: list[LogEntry]) -> None:
+        """Décode un événement de `codex exec --json`."""
+        event = obj.get("type")
+        if event == "error":
+            self._push_error_once(_format_tool_result_str(_str_field(obj, "message")), out)
+            return
+        if event == "turn.failed":
+            err = obj.get("error")
+            message = _str_field(err, "message") if isinstance(err, dict) else ""
+            self._push_error_once(_format_tool_result_str(message), out)
+            return
+        item = obj.get("item")
+        if event not in ("item.started", "item.updated", "item.completed") or not isinstance(item, dict):
+            return
+        item_type = _str_field(item, "type")
+        completed = event == "item.completed"
+        # Premier événement de cet élément ? Sans identifiant, seule la fin compte.
+        item_id = item.get("id")
+        if isinstance(item_id, str):
+            first_seen = item_id not in self._emitted_items
+            self._emitted_items.add(item_id)
+        else:
+            first_seen = completed
+
+        if item_type in ("agent_message", "reasoning"):
+            cleaned = clean_markdown_text(_str_field(item, "text")).strip()
+            if completed and cleaned:
+                self._push(out, "thinking" if item_type == "reasoning" else "text", cleaned)
+        elif item_type == "todo_list":
+            # La fin du tour répète la dernière liste : inutile de la montrer deux fois.
+            if first_seen or event == "item.updated":
+                items = item.get("items")
+                tasks = [
+                    ("✓" if task.get("completed") is True else "○", clean_summary(task["text"], MAX_TOOL_SUMMARY_CHARS))
+                    for task in (items if isinstance(items, list) else [])
+                    if isinstance(task, dict) and isinstance(task.get("text"), str)
+                ]
+                self._push(out, "tool", _format_task_list("todo_list", tasks))
+        elif item_type == "error" and item.get("severity") == "warning":
+            text = _format_tool_result_str(_str_field(item, "message"))
+            if completed and text is not None:
+                self._push(out, "plain", text)
+        elif item_type == "error":
+            self._push_error_once(_format_tool_result_str(_str_field(item, "message")), out)
+        else:
+            # La requête d'une recherche web n'est connue qu'à la fin.
+            if completed if item_type == "web_search" else first_seen:
+                text = _codex_tool_entry_text(item_type, item)
+                if text is not None:
+                    self._push(out, "tool", text)
+            if completed:
+                self._push_codex_outcome(item, out)
+
+    def _push_codex_outcome(self, item: dict, out: list[LogEntry]) -> None:
+        """Résultat d'un appel d'outil terminé de Codex : sortie, erreur, ou à défaut l'état d'échec."""
+        status = _str_field(item, "status")
+        exit_code = _opt_int(item.get("exit_code"))
+        failed = status in ("failed", "declined") or (exit_code is not None and exit_code != 0)
+        output = _format_tool_result_str(_str_field(item, "aggregated_output"))
+        if output is None:
+            result = item.get("result")
+            output = _extract_claude_tool_result(result.get("content")) if isinstance(result, dict) else None
+        if failed:
+            if output is None:
+                err = item.get("error")
+                output = _format_tool_result_str(_str_field(err, "message")) if isinstance(err, dict) else None
+            output = output or _format_tool_result_str(status)
+        if output is not None:
+            self._push(out, "error" if failed else "result", output)
+
     def _decode_agy_stream_obj(self, obj: dict, out: list[LogEntry]) -> None:
         event = obj.get("event")
         if not isinstance(event, str):
@@ -1543,9 +1752,8 @@ class LogTailer:
             status = res.get("status") if isinstance(res.get("status"), str) else ""
             response = res.get("response") if isinstance(res.get("response"), str) else ""
             if status != "SUCCESS":
-                text = _format_tool_result_str(response) or _format_tool_result_str(status)
-                if text is not None:
-                    self._push(out, "error", text)
+                text = _agy_failure_reason(res) or _format_tool_result_str(response) or _format_tool_result_str(status)
+                self._push_error_once(text, out)
             elif self._last_kind != "text":
                 cleaned = clean_markdown_text(response)
                 if cleaned:
@@ -1564,6 +1772,7 @@ def existing_instruction_files(home: str | Path | None = None) -> list[tuple[str
         ("Claude Code", base / ".claude" / "CLAUDE.md"),
         ("Codex", base / ".codex" / "AGENTS.md"),
         ("Gemini CLI", base / ".gemini" / "GEMINI.md"),
+        ("Antigravity CLI", base / ".gemini" / "config" / "GEMINI.md"),
     ]
     return [(label, path) for label, path in candidates if path.is_file()]
 

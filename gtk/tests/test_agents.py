@@ -220,6 +220,18 @@ class AgentsModelTest(unittest.TestCase):
             as_exp = (FIXTURES_ROOT / "conversations" / "expected" / "agy-stream.txt").read_text(encoding="utf-8").splitlines()
             self.assertEqual(_serialize_entries(as_entries), as_exp)
 
+            # Flux précédés d'avertissements : `codex exec --json`, et agy avec une option refusée.
+            for aid, name, model in (
+                ("20261127T204000Z-c0dec0", "codex-stream", None),
+                ("20261127T204500Z-a9e0a2", "agy-warning", "example-gemini-model"),
+            ):
+                tailer = agents.LogTailer(c_by_id[aid], brain_dir=empty_brain)
+                reset, entries = tailer.read_next(eof_flush=True)
+                self.assertFalse(reset)
+                self.assertEqual(tailer.detected_model, model)
+                exp = (FIXTURES_ROOT / "conversations" / "expected" / f"{name}.txt").read_text(encoding="utf-8").splitlines()
+                self.assertEqual(_serialize_entries(entries), exp, f"rendu différent pour {name}")
+
             # agy transcript_full.jsonl
             at_tailer = agents.LogTailer(c_by_id["20261127T203000Z-b20b20"], brain_dir=conv_dst / "agy-brain")
             at_reset, at_entries = at_tailer.read_next(eof_flush=True)
@@ -405,6 +417,77 @@ class AgentsModelTest(unittest.TestCase):
             link_dir.mkdir(parents=True)
             (link_dir / "transcript_full.jsonl").symlink_to(secret)
             self.assertIsNone(agents.find_agy_transcript(brain, conv_link))
+
+    def test_stream_starting_after_plain_lines_restarts_the_view(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "output.log"
+
+            def append(text):
+                with open(log, "a", encoding="utf-8") as handle:
+                    handle.write(text)
+
+            append("warning: option ignorée\n")
+            agent = _make_test_agent("generic", log, ["codex", "Ma consigne"])
+            tailer = agents.LogTailer(agent, brain_dir=Path(tmp) / "brain")
+            # Tant qu'aucun flux n'a commencé, le texte s'affiche tel quel, sans attendre.
+            r1, e1 = tailer.read_next()
+            self.assertFalse(r1)
+            self.assertEqual(_serialize_entries(e1), ["prompt|Ma consigne", "plain|warning: option ignorée"])
+            self.assertEqual(tailer.read_next(), (False, []))
+
+            # Le flux commence : la vue repart de zéro, décodée, puis continue normalement.
+            append('{"type":"thread.started","thread_id":"t"}\n')
+            append('{"type":"item.completed","item":{"id":"i0","type":"agent_message","text":"Bonjour"}}\n')
+            r2, e2 = tailer.read_next()
+            self.assertTrue(r2)
+            self.assertEqual(_serialize_entries(e2), ["prompt|Ma consigne", "text|Bonjour"])
+            append('{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"Fin"}}\n')
+            r3, e3 = tailer.read_next(eof_flush=True)
+            self.assertFalse(r3)
+            self.assertEqual(_serialize_entries(e3), ["text|Fin"])
+
+            # Au-delà des premières lignes, un journal de texte reste du texte.
+            long_log = Path(tmp) / "long.log"
+            start = '{"type":"thread.started","thread_id":"t"}\n'
+            long_log.write_text("ligne\n" * agents.MAX_DETECT_LINES + start, encoding="utf-8")
+            plain = agents.LogTailer(_make_test_agent("generic", long_log), brain_dir=Path(tmp) / "brain")
+            _, e4 = plain.read_next(eof_flush=True)
+            self.assertEqual([e.kind for e in e4], ["plain"] * (agents.MAX_DETECT_LINES + 1))
+
+    def test_agy_failure_reason_is_shown_with_and_without_transcript(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conv = "00000000-0000-4000-8000-0000000000f1"
+            log = Path(tmp) / "output.log"
+            log.write_text(
+                '{"event":"init","conversation_id":"' + conv + '"}\n'
+                "error: Crédits épuisés.\n"
+                '{"event":"result","result":{"status":"ERROR","response":"Je lis.","error":"Crédits épuisés."}}\n'
+                'AGY_ERROR: {"error_code":429}\n',
+                encoding="utf-8",
+            )
+            agent = _make_test_agent("generic", log, ["agy", "Ma consigne"])
+
+            # Sans transcript : la raison, pas toute la réponse.
+            brain = Path(tmp) / "brain"
+            _, e1 = agents.LogTailer(agent, brain_dir=brain).read_next(eof_flush=True)
+            self.assertEqual(_serialize_entries(e1), ["prompt|Ma consigne", "error|Crédits épuisés."])
+
+            # Avec transcript : rien tant que l'agent travaille, puis la raison une seule fois.
+            logs_dir = brain / conv / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            (logs_dir / "transcript.jsonl").write_text('{"type":"USER_INPUT","content":"Ma consigne"}\n', encoding="utf-8")
+            tailer = agents.LogTailer(agent, brain_dir=brain)
+            self.assertEqual(_serialize_entries(tailer.read_next()[1]), ["prompt|Ma consigne"])
+            self.assertEqual(_serialize_entries(tailer.read_next(eof_flush=True)[1]), ["error|Crédits épuisés."])
+            self.assertEqual(tailer.read_next(eof_flush=True)[1], [])
+
+    def test_instruction_files_include_the_agy_global_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rules = Path(tmp) / ".gemini" / "config" / "GEMINI.md"
+            rules.parent.mkdir(parents=True)
+            self.assertEqual(agents.existing_instruction_files(tmp), [])
+            rules.write_text("# Règles\n", encoding="utf-8")
+            self.assertEqual(agents.existing_instruction_files(tmp), [("Antigravity CLI", rules)])
 
     def test_tailer_resets_when_log_shrinks(self):
         with tempfile.TemporaryDirectory() as tmp:

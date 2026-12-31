@@ -23,6 +23,9 @@ pub const HISTORY_LIMIT: usize = 20;
 pub const SESSION_MAX_AGE_SECS: i64 = 24 * 3600;
 pub const MAX_INITIAL_LOG_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_DETECT_BYTES: u64 = 1024 * 1024;
+/// Lignes non vides examinées pour trouver le début d'un flux : une CLI peut écrire des
+/// avertissements (stderr) avant son premier événement JSON.
+pub const MAX_DETECT_LINES: usize = 50;
 pub const MAX_LINE_CHARS: usize = 4000;
 pub const MAX_TOOL_RESULT_LINES: usize = 12;
 pub const MAX_TOOL_SUMMARY_CHARS: usize = 200;
@@ -46,6 +49,19 @@ Launch every long-running or background agent (another AI CLI in print mode, a s
 script, a long autonomous task) through it, so the user can watch it work:
 
     $SIDETTY_AGENT_CMD --name \"<what it does, max 40 chars>\" -- <command> <args…>
+
+The user reads the agent's output live in a tab. sidetty turns these event streams into a
+readable conversation, so always launch these CLIs with exactly these output options:
+
+    claude -p \"<task>\" --output-format stream-json --verbose
+    codex exec --json \"<task>\"
+    agy --print \"<task>\" --output-format stream-json
+
+Other formats leave the tab empty until the end, or fill it with raw JSON. Any other program
+should print plain text as it works. Launch one agent per call, directly: a script that runs
+several agents, or filters or hides their output, breaks the display. If the stream is too
+long for you, redirect the launcher's own output (`… -- agy … > run.jsonl 2>&1`) and read the
+end of the file: the tab still shows everything.
 
 Output still reaches you as usual and the exit code is preserved. Do not use it for short
 commands (builds, tests, git). Claude Code sub-agents are detected automatically: no wrapper
@@ -1416,6 +1432,90 @@ fn extract_claude_tool_result(content: Option<&Value>) -> Option<String> {
     format_tool_result_str(&raw)
 }
 
+/// Commande lisible d'un `command_execution` de Codex : `/bin/bash -lc '…'` devient `…`.
+fn unwrap_shell_command(command: &str) -> String {
+    if let Ok(argv) = crate::config::split_command(command) {
+        if let [shell, flag, script] = argv.as_slice() {
+            let name = shell.rsplit('/').next().unwrap_or("");
+            if matches!(name, "bash" | "sh" | "zsh") && matches!(flag.as_str(), "-lc" | "-c") {
+                return script.clone();
+            }
+        }
+    }
+    command.to_string()
+}
+
+/// Texte d'un appel d'outil de Codex, ou `None` si l'élément n'a rien d'utile à montrer.
+fn codex_tool_entry_text(item_type: &str, item: &Map<String, Value>) -> Option<String> {
+    let field = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or("");
+    let (name, raw) = match item_type {
+        "command_execution" => ("shell".to_string(), unwrap_shell_command(field("command"))),
+        "file_change" => {
+            let changes = item.get("changes").and_then(Value::as_array)?;
+            let files: Vec<String> = changes
+                .iter()
+                .filter_map(|change| {
+                    let path = change.get("path").and_then(Value::as_str)?;
+                    Some(match change.get("kind").and_then(Value::as_str) {
+                        Some(kind @ ("add" | "delete")) => format!("{path} ({kind})"),
+                        _ => path.to_string(),
+                    })
+                })
+                .collect();
+            ("edit".to_string(), files.join(", "))
+        }
+        "mcp_tool_call" => {
+            let args = match item.get("arguments") {
+                Some(v) if !v.is_null() => serde_json::to_string(v).unwrap_or_default(),
+                _ => String::new(),
+            };
+            (format!("{}.{}", field("server"), field("tool")), args)
+        }
+        "collab_tool_call" => (field("tool").to_string(), field("prompt").to_string()),
+        "web_search" => ("web_search".to_string(), field("query").to_string()),
+        // `exec` ne fait qu'envelopper les autres éléments, qui arrivent à part avec leur détail.
+        "tool_call" if field("tool") != "exec" => (field("tool").to_string(), String::new()),
+        _ => return None,
+    };
+    let clean_name = sanitize_text(&name, 80);
+    let display_name = if clean_name.is_empty() { "?" } else { clean_name.as_str() };
+    let summary = clean_summary(&raw, MAX_TOOL_SUMMARY_CHARS);
+    Some(if summary.is_empty() { display_name.to_string() } else { format!("{display_name} {summary}") })
+}
+
+/// Raison d'échec portée par le `result` d'agy (crédits épuisés, réseau, interruption…).
+fn agy_failure_reason(result: &Map<String, Value>) -> Option<String> {
+    if result.get("status").and_then(Value::as_str) == Some("SUCCESS") {
+        return None;
+    }
+    result.get("error").and_then(Value::as_str).and_then(format_tool_result_str)
+}
+
+/// Dernier événement `result` d'un flux agy, cherché dans les 2 derniers Mio du journal.
+fn read_agy_result(path: &Path) -> Option<Map<String, Value>> {
+    let mut file = File::open(path).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(MAX_INITIAL_LOG_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_INITIAL_LOG_BYTES).read_to_end(&mut buf).ok()?;
+    buf.rsplit(|&b| b == b'\n').find_map(|line| {
+        let line = line.trim_ascii();
+        if !line.starts_with(b"{") {
+            return None;
+        }
+        let Ok(Value::Object(mut obj)) = serde_json::from_slice::<Value>(line) else {
+            return None;
+        };
+        if obj.get("event").and_then(Value::as_str) != Some("result") {
+            return None;
+        }
+        match obj.remove("result") {
+            Some(Value::Object(result)) => Some(result),
+            _ => None,
+        }
+    })
+}
+
 fn extract_user_request(content: &str) -> String {
     let slice = if let Some(start) = content.find("<USER_REQUEST>") {
         let after = start + "<USER_REQUEST>".len();
@@ -1628,97 +1728,88 @@ enum DecoderMode {
     ClaudeStream,
     AgyStream,
     AgyTranscript,
+    CodexStream,
     PlainText,
 }
 
-enum FirstLineKind {
+enum LogStart {
     Wait,
     ClaudeStream { model: Option<String> },
     AgyInit { conv_id: String, model: Option<String> },
-    PlainText,
+    CodexStream,
+    /// `settled` : assez de lignes lues (ou agent terminé), aucun flux ne commencera plus loin.
+    PlainText { settled: bool },
 }
 
-/// Lit au plus `MAX_DETECT_BYTES` depuis l'octet 0 pour détecter le format d'un journal générique (§2.1).
-fn detect_first_line(path: &Path, eof_flush: bool) -> FirstLineKind {
-    let Ok(mut file) = File::open(path) else {
-        return FirstLineKind::Wait;
+/// Reconnaît le premier événement d'un flux `claude -p`, agy ou `codex exec --json`.
+fn recognise_start(line: &[u8]) -> Option<LogStart> {
+    let line = line.trim_ascii();
+    if !line.starts_with(b"{") {
+        return None;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(line)) else {
+        return None;
     };
-    let Ok(meta) = file.metadata() else {
-        return FirstLineKind::Wait;
+    let clean_model = |v: Option<&Value>| {
+        v.and_then(Value::as_str).map(|s| sanitize_text(s, 60)).filter(|s| !s.is_empty())
     };
-    let file_len = meta.len();
-    if file_len == 0 {
-        return if eof_flush { FirstLineKind::PlainText } else { FirstLineKind::Wait };
+    let line_type = obj.get("type").and_then(Value::as_str);
+    if line_type == Some("system") && obj.get("subtype").and_then(Value::as_str) == Some("init") {
+        return Some(LogStart::ClaudeStream { model: clean_model(obj.get("model")) });
     }
-    let to_read = file_len.min(MAX_DETECT_BYTES) as usize;
-    let mut buf = vec![0u8; to_read];
-    let mut read_total = 0;
-    while read_total < to_read {
-        match file.read(&mut buf[read_total..]) {
-            Ok(0) => break,
-            Ok(n) => read_total += n,
-            Err(_) => return FirstLineKind::Wait,
-        }
-    }
-    buf.truncate(read_total);
-
-    let mut start = 0;
-    let mut chosen: Option<&[u8]> = None;
-    for (idx, &b) in buf.iter().enumerate() {
-        if b == b'\n' {
-            let line = &buf[start..idx];
-            if line.iter().any(|c| !c.is_ascii_whitespace()) {
-                chosen = Some(line);
-                break;
-            }
-            start = idx + 1;
-        }
-    }
-    if chosen.is_none() {
-        if file_len > MAX_DETECT_BYTES {
-            // Plus d'1 Mio sans ligne complète : texte brut.
-            return FirstLineKind::PlainText;
-        }
-        let rem = &buf[start..];
-        if eof_flush {
-            if rem.iter().any(|c| !c.is_ascii_whitespace()) {
-                chosen = Some(rem);
-            } else {
-                return FirstLineKind::PlainText;
-            }
-        } else {
-            return FirstLineKind::Wait;
-        }
-    }
-    let line_str = String::from_utf8_lossy(chosen.unwrap_or(&[]));
-    let trimmed = line_str.trim();
-    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
-        return FirstLineKind::PlainText;
-    };
-    if obj.get("type").and_then(Value::as_str) == Some("system") && obj.get("subtype").and_then(Value::as_str) == Some("init") {
-        let model = obj
-            .get("model")
-            .and_then(Value::as_str)
-            .map(|s| sanitize_text(s, 60))
-            .filter(|s| !s.is_empty());
-        return FirstLineKind::ClaudeStream { model };
+    if line_type == Some("thread.started") && obj.get("thread_id").is_some_and(Value::is_string) {
+        return Some(LogStart::CodexStream);
     }
     if obj.get("event").and_then(Value::as_str) == Some("init") {
         if let Some(conv_id) = obj.get("conversation_id").and_then(Value::as_str) {
-            let model = obj
-                .get("init")
-                .and_then(|v| v.get("model"))
-                .and_then(Value::as_str)
-                .map(|s| sanitize_text(s, 60))
-                .filter(|s| !s.is_empty());
-            return FirstLineKind::AgyInit { conv_id: conv_id.to_string(), model };
+            let model = clean_model(obj.get("init").and_then(|v| v.get("model")));
+            return Some(LogStart::AgyInit { conv_id: conv_id.to_string(), model });
         }
     }
-    FirstLineKind::PlainText
+    None
+}
+
+/// Détecte le format d'un journal générique (§2.2) d'après ses premières lignes : au plus
+/// `MAX_DETECT_LINES` lignes non vides et `MAX_DETECT_BYTES` depuis l'octet 0.
+fn detect_log_start(path: &Path, eof_flush: bool) -> LogStart {
+    let Ok(file) = File::open(path) else {
+        return LogStart::Wait;
+    };
+    let Ok(meta) = file.metadata() else {
+        return LogStart::Wait;
+    };
+    let mut buf = Vec::new();
+    if file.take(MAX_DETECT_BYTES).read_to_end(&mut buf).is_err() {
+        return LogStart::Wait;
+    }
+
+    let mut seen = 0;
+    let mut lines = buf.split(|&b| b == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        // Dernière ligne sans fin de ligne : lue seulement quand l'agent est terminé.
+        if lines.peek().is_none() && !eof_flush {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        if let Some(start) = recognise_start(line) {
+            return start;
+        }
+        seen += 1;
+        if seen >= MAX_DETECT_LINES {
+            break;
+        }
+    }
+    let settled = eof_flush || seen >= MAX_DETECT_LINES || meta.len() > MAX_DETECT_BYTES;
+    if seen == 0 && !settled {
+        return LogStart::Wait;
+    }
+    LogStart::PlainText { settled }
 }
 
 /// Lecteur incrémental d'un journal d'agent (2 derniers Mio à l'ouverture, détection automatique,
-/// décodeurs Claude Code, `claude -p`, agy transcript/flux et texte brut).
+/// décodeurs Claude Code, `claude -p`, agy transcript/flux, `codex exec --json` et texte brut).
 #[derive(Clone, Debug)]
 pub struct LogTailer {
     pub log_path: PathBuf,
@@ -1737,6 +1828,12 @@ pub struct LogTailer {
     last_kind: Option<EntryKind>,
     emitted_tool_steps: HashSet<i64>,
     pending_response: Option<(i64, String)>,
+    emitted_items: HashSet<String>,
+    last_error: Option<String>,
+    agy_result_read: bool,
+    /// Texte brut provisoire : taille du journal à la dernière détection, tant qu'un flux peut
+    /// encore commencer après des lignes d'avertissement.
+    plain_checked_len: Option<u64>,
 }
 
 impl LogTailer {
@@ -1766,6 +1863,10 @@ impl LogTailer {
             last_kind: None,
             emitted_tool_steps: HashSet::new(),
             pending_response: None,
+            emitted_items: HashSet::new(),
+            last_error: None,
+            agy_result_read: false,
+            plain_checked_len: None,
         }
     }
 
@@ -1785,6 +1886,10 @@ impl LogTailer {
         self.last_kind = None;
         self.emitted_tool_steps.clear();
         self.pending_response = None;
+        self.emitted_items.clear();
+        self.last_error = None;
+        self.agy_result_read = false;
+        self.plain_checked_len = None;
     }
 
     fn emit_command_prompt(&mut self, out: &mut Vec<LogEntry>) {
@@ -1821,17 +1926,34 @@ impl LogTailer {
         }
 
         let mut out = Vec::new();
+        let log_len = fs::metadata(&self.log_path).map(|m| m.len()).unwrap_or(0);
+
+        // Un flux qui commence après des avertissements : la vue repart de zéro, bien décodée.
+        if self.plain_checked_len.is_some_and(|checked| eof_flush || log_len != checked) {
+            match detect_log_start(&self.log_path, eof_flush) {
+                LogStart::Wait => {}
+                LogStart::PlainText { settled } => self.plain_checked_len = (!settled).then_some(log_len),
+                _ => {
+                    reset = true;
+                    self.reset_state();
+                }
+            }
+        }
 
         if self.mode == DecoderMode::Undecided {
-            match detect_first_line(&self.log_path, eof_flush) {
-                FirstLineKind::Wait => return ReadChunk { reset, entries: out },
-                FirstLineKind::ClaudeStream { model } => {
+            match detect_log_start(&self.log_path, eof_flush) {
+                LogStart::Wait => return ReadChunk { reset, entries: out },
+                LogStart::ClaudeStream { model } => {
                     self.detected_model = model;
                     self.mode = DecoderMode::ClaudeStream;
                     self.seen_prompt = true;
                     self.emit_command_prompt(&mut out);
                 }
-                FirstLineKind::AgyInit { conv_id, model } => {
+                LogStart::CodexStream => {
+                    self.mode = DecoderMode::CodexStream;
+                    self.emit_command_prompt(&mut out);
+                }
+                LogStart::AgyInit { conv_id, model } => {
                     self.detected_model = model;
                     if is_valid_conversation_id(&conv_id) {
                         self.mode = DecoderMode::AgyPending { conversation_id: conv_id, first_seen: now };
@@ -1840,8 +1962,9 @@ impl LogTailer {
                         self.emit_command_prompt(&mut out);
                     }
                 }
-                FirstLineKind::PlainText => {
+                LogStart::PlainText { settled } => {
                     self.mode = DecoderMode::PlainText;
+                    self.plain_checked_len = (!settled).then_some(log_len);
                     self.emit_command_prompt(&mut out);
                 }
             }
@@ -1928,6 +2051,14 @@ impl LogTailer {
         if eof_flush && self.mode == DecoderMode::AgyStream {
             self.flush_pending_response(&mut out);
         }
+        if eof_flush && self.mode == DecoderMode::AgyTranscript && !self.agy_result_read {
+            // Le transcript ne dit pas pourquoi agy s'est arrêté : seul `output.log` le sait.
+            if let Some(result) = read_agy_result(&self.log_path) {
+                self.agy_result_read = true;
+                let reason = agy_failure_reason(&result);
+                self.push_error_once(reason, &mut out);
+            }
+        }
         ReadChunk { reset, entries: out }
     }
 
@@ -1953,7 +2084,122 @@ impl LogTailer {
             DecoderMode::ClaudeStream => decode_claude_obj(obj, true, &mut self.seen_prompt, &mut self.last_kind, out),
             DecoderMode::AgyTranscript => decode_agy_transcript_obj(obj, &mut self.last_kind, out),
             DecoderMode::AgyStream => self.decode_agy_stream_obj(obj, out),
+            DecoderMode::CodexStream => self.decode_codex_obj(obj, out),
             DecoderMode::PlainText | DecoderMode::Undecided | DecoderMode::AgyPending { .. } => {}
+        }
+    }
+
+    /// Erreur montrée une seule fois : `error` et `turn.failed` de Codex portent souvent le même
+    /// message.
+    fn push_error_once(&mut self, text: Option<String>, out: &mut Vec<LogEntry>) {
+        let Some(text) = text else {
+            return;
+        };
+        let same_in_view = out.last().is_some_and(|e| e.kind == EntryKind::Error && e.text == text);
+        if same_in_view || (self.last_kind == Some(EntryKind::Error) && self.last_error.as_deref() == Some(text.as_str())) {
+            return;
+        }
+        self.last_error = Some(text.clone());
+        push_entry(out, &mut self.last_kind, EntryKind::Error, text);
+    }
+
+    /// Décode un événement de `codex exec --json`.
+    fn decode_codex_obj(&mut self, obj: &Map<String, Value>, out: &mut Vec<LogEntry>) {
+        let Some(event) = obj.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        match event {
+            "error" => {
+                let message = obj.get("message").and_then(Value::as_str);
+                return self.push_error_once(message.and_then(format_tool_result_str), out);
+            }
+            "turn.failed" => {
+                let message = obj.get("error").and_then(|e| e.get("message")).and_then(Value::as_str);
+                return self.push_error_once(message.and_then(format_tool_result_str), out);
+            }
+            "item.started" | "item.updated" | "item.completed" => {}
+            _ => return,
+        }
+        let Some(item) = obj.get("item").and_then(Value::as_object) else {
+            return;
+        };
+        let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        let completed = event == "item.completed";
+        // Premier événement de cet élément ? Sans identifiant, seule la fin compte.
+        let first_seen = match item.get("id").and_then(Value::as_str) {
+            Some(id) => self.emitted_items.insert(id.to_string()),
+            None => completed,
+        };
+        match item_type {
+            "agent_message" | "reasoning" => {
+                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                let cleaned = clean_markdown_text(text).trim().to_string();
+                if completed && !cleaned.is_empty() {
+                    let kind = if item_type == "reasoning" { EntryKind::Thinking } else { EntryKind::Text };
+                    push_entry(out, &mut self.last_kind, kind, cleaned);
+                }
+            }
+            "todo_list" => {
+                // La fin du tour répète la dernière liste : inutile de la montrer deux fois.
+                if first_seen || event == "item.updated" {
+                    let tasks: Vec<(char, String)> = item
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|task| {
+                            let title = task.get("text").and_then(Value::as_str)?;
+                            let done = task.get("completed").and_then(Value::as_bool).unwrap_or(false);
+                            Some((if done { '✓' } else { '○' }, clean_summary(title, MAX_TOOL_SUMMARY_CHARS)))
+                        })
+                        .collect();
+                    push_entry(out, &mut self.last_kind, EntryKind::Tool, format_task_list("todo_list", &tasks));
+                }
+            }
+            "error" if item.get("severity").and_then(Value::as_str) == Some("warning") => {
+                let message = item.get("message").and_then(Value::as_str);
+                if let Some(text) = message.and_then(format_tool_result_str).filter(|_| completed) {
+                    push_entry(out, &mut self.last_kind, EntryKind::Plain, text);
+                }
+            }
+            "error" => {
+                let message = item.get("message").and_then(Value::as_str);
+                self.push_error_once(message.and_then(format_tool_result_str), out);
+            }
+            _ => {
+                // La requête d'une recherche web n'est connue qu'à la fin.
+                let show = if item_type == "web_search" { completed } else { first_seen };
+                if show {
+                    if let Some(text) = codex_tool_entry_text(item_type, item) {
+                        push_entry(out, &mut self.last_kind, EntryKind::Tool, text);
+                    }
+                }
+                if completed {
+                    self.push_codex_outcome(item, out);
+                }
+            }
+        }
+    }
+
+    /// Résultat d'un appel d'outil terminé de Codex : sortie, erreur, ou à défaut l'état d'échec.
+    fn push_codex_outcome(&mut self, item: &Map<String, Value>, out: &mut Vec<LogEntry>) {
+        let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+        let failed = matches!(status, "failed" | "declined")
+            || item.get("exit_code").and_then(Value::as_i64).is_some_and(|code| code != 0);
+        let output = item
+            .get("aggregated_output")
+            .and_then(Value::as_str)
+            .and_then(format_tool_result_str)
+            .or_else(|| extract_claude_tool_result(item.get("result").and_then(|r| r.get("content"))));
+        if failed {
+            let text = output
+                .or_else(|| item.get("error").and_then(|e| e.get("message")).and_then(Value::as_str).and_then(format_tool_result_str))
+                .or_else(|| format_tool_result_str(status));
+            if let Some(t) = text {
+                push_entry(out, &mut self.last_kind, EntryKind::Error, t);
+            }
+        } else if let Some(t) = output {
+            push_entry(out, &mut self.last_kind, EntryKind::Result, t);
         }
     }
 
@@ -2050,10 +2296,10 @@ impl LogTailer {
                 let status = res.get("status").and_then(Value::as_str).unwrap_or("");
                 let response = res.get("response").and_then(Value::as_str).unwrap_or("");
                 if status != "SUCCESS" {
-                    let text = format_tool_result_str(response).or_else(|| format_tool_result_str(status));
-                    if let Some(t) = text {
-                        push_entry(out, &mut self.last_kind, EntryKind::Error, t);
-                    }
+                    let text = agy_failure_reason(res)
+                        .or_else(|| format_tool_result_str(response))
+                        .or_else(|| format_tool_result_str(status));
+                    self.push_error_once(text, out);
                 } else if self.last_kind != Some(EntryKind::Text) {
                     let cleaned = clean_markdown_text(response);
                     if !cleaned.is_empty() {
@@ -2076,6 +2322,7 @@ pub fn existing_instruction_files(home: &Path) -> Vec<InstructionTarget> {
         ("Claude Code", home.join(".claude").join("CLAUDE.md")),
         ("Codex", home.join(".codex").join("AGENTS.md")),
         ("Gemini CLI", home.join(".gemini").join("GEMINI.md")),
+        ("Antigravity CLI", home.join(".gemini").join("config").join("GEMINI.md")),
     ];
     candidates
         .into_iter()
@@ -2427,6 +2674,19 @@ mod tests {
                 .collect();
             assert_eq!(serialize_entries(&as_chunk.entries), as_exp);
 
+            // Flux précédés d'avertissements : `codex exec --json`, et agy avec une option refusée.
+            for (id, name, model) in [
+                ("20261127T204000Z-c0dec0", "codex-stream", None),
+                ("20261127T204500Z-a9e0a2", "agy-warning", Some("example-gemini-model")),
+            ] {
+                let mut tailer = LogTailer::with_brain_dir(c_by_id[id], empty_brain.clone());
+                let chunk = tailer.read_next(true);
+                assert!(!chunk.reset);
+                assert_eq!(tailer.detected_model.as_deref(), model);
+                let exp = fs::read_to_string(fixtures_root().join(format!("conversations/expected/{name}.txt"))).unwrap();
+                assert_eq!(serialize_entries(&chunk.entries), exp.lines().collect::<Vec<_>>(), "rendu différent pour {name}");
+            }
+
             // agy transcript_full.jsonl (le flux de output.log et la consigne de commande sont ignorés)
             let at_agent = c_by_id["20261127T203000Z-b20b20"];
             let brain_dst = conv_dst.join("agy-brain");
@@ -2681,6 +2941,85 @@ mod tests {
             std::os::unix::fs::symlink(&secret, link_dir.join("transcript_full.jsonl")).unwrap();
             assert!(find_agy_transcript(&brain, conv_link).is_none());
         });
+    }
+
+    #[test]
+    fn stream_starting_after_plain_lines_restarts_the_view() {
+        let tmp = TempDir::new("late-start");
+        let log = tmp.0.join("output.log");
+        let append = |text: &str| {
+            OpenOptions::new().create(true).append(true).open(&log).unwrap().write_all(text.as_bytes()).unwrap();
+        };
+        append("warning: option ignorée\n");
+        let agent = make_test_agent(AgentSource::Generic, log.clone(), vec!["codex".into(), "Ma consigne".into()]);
+        let mut tailer = LogTailer::with_brain_dir(&agent, tmp.0.join("brain"));
+        // Tant qu'aucun flux n'a commencé, le texte s'affiche tel quel, sans attendre.
+        let c1 = tailer.read_next(false);
+        assert!(!c1.reset);
+        assert_eq!(serialize_entries(&c1.entries), ["prompt|Ma consigne", "plain|warning: option ignorée"]);
+        assert!(tailer.read_next(false).entries.is_empty());
+
+        // Le flux commence : la vue repart de zéro, décodée, puis continue normalement.
+        append("{\"type\":\"thread.started\",\"thread_id\":\"t\"}\n{\"type\":\"item.completed\",\"item\":{\"id\":\"i0\",\"type\":\"agent_message\",\"text\":\"Bonjour\"}}\n");
+        let c2 = tailer.read_next(false);
+        assert!(c2.reset);
+        assert_eq!(serialize_entries(&c2.entries), ["prompt|Ma consigne", "text|Bonjour"]);
+        append("{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"Fin\"}}\n");
+        let c3 = tailer.read_next(true);
+        assert!(!c3.reset);
+        assert_eq!(serialize_entries(&c3.entries), ["text|Fin"]);
+
+        // Au-delà des premières lignes, un journal de texte reste du texte.
+        let long = tmp.0.join("long.log");
+        let start = "{\"type\":\"thread.started\",\"thread_id\":\"t\"}";
+        fs::write(&long, format!("{}{start}\n", "ligne\n".repeat(MAX_DETECT_LINES))).unwrap();
+        let agent = make_test_agent(AgentSource::Generic, long, Vec::new());
+        let c4 = LogTailer::with_brain_dir(&agent, tmp.0.join("brain")).read_next(true);
+        assert_eq!(c4.entries.len(), MAX_DETECT_LINES + 1);
+        assert!(c4.entries.iter().all(|e| e.kind == EntryKind::Plain));
+    }
+
+    #[test]
+    fn agy_failure_reason_is_shown_with_and_without_transcript() {
+        let tmp = TempDir::new("agy-fail");
+        let conv = "00000000-0000-4000-8000-0000000000f1";
+        let log = tmp.0.join("output.log");
+        fs::write(
+            &log,
+            format!(
+                "{{\"event\":\"init\",\"conversation_id\":\"{conv}\"}}\n\
+                 error: Crédits épuisés.\n\
+                 {{\"event\":\"result\",\"result\":{{\"status\":\"ERROR\",\"response\":\"Je lis.\",\"error\":\"Crédits épuisés.\"}}}}\n\
+                 AGY_ERROR: {{\"error_code\":429}}\n"
+            ),
+        )
+        .unwrap();
+        let agent = make_test_agent(AgentSource::Generic, log, vec!["agy".into(), "Ma consigne".into()]);
+
+        // Sans transcript : la raison, pas toute la réponse.
+        let brain = tmp.0.join("brain");
+        let c1 = LogTailer::with_brain_dir(&agent, brain.clone()).read_next(true);
+        assert_eq!(serialize_entries(&c1.entries), ["prompt|Ma consigne", "error|Crédits épuisés."]);
+
+        // Avec transcript : rien tant que l'agent travaille, puis la raison une seule fois.
+        let logs_dir = brain.join(conv).join(".system_generated").join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::write(logs_dir.join("transcript.jsonl"), "{\"type\":\"USER_INPUT\",\"content\":\"Ma consigne\"}\n").unwrap();
+        let mut tailer = LogTailer::with_brain_dir(&agent, brain);
+        assert_eq!(serialize_entries(&tailer.read_next(false).entries), ["prompt|Ma consigne"]);
+        assert_eq!(serialize_entries(&tailer.read_next(true).entries), ["error|Crédits épuisés."]);
+        assert!(tailer.read_next(true).entries.is_empty());
+    }
+
+    #[test]
+    fn instruction_files_include_the_agy_global_rules() {
+        let tmp = TempDir::new("instr-files");
+        fs::create_dir_all(tmp.0.join(".gemini/config")).unwrap();
+        assert!(existing_instruction_files(&tmp.0).is_empty());
+        fs::write(tmp.0.join(".gemini/config/GEMINI.md"), "# Règles\n").unwrap();
+        let found = existing_instruction_files(&tmp.0);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].label, "Antigravity CLI");
     }
 
     #[test]

@@ -1,0 +1,20 @@
+{
+  "protocol": 1,
+  "id": "20261127T204000Z-c0dec0",
+  "name": "Correction de add",
+  "tool": "codex",
+  "project": "{ROOT}/proj",
+  "cwd": "{ROOT}/proj",
+  "command": [
+    "codex",
+    "exec",
+    "--json",
+    "Corrige la fonction add puis vérifie."
+  ],
+  "started_at": "2026-11-27T20:15:00Z",
+  "state": "succeeded",
+  "ended_at": "2026-11-27T20:15:40Z",
+  "exit_code": 0,
+  "log": "output.log",
+  "log_format": "text"
+}

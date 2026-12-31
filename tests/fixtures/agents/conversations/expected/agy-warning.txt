@@ -1,0 +1,4 @@
+prompt|Liste les fichiers.
+tool|run_command ls
+result|README.md
+text|Un seul fichier.

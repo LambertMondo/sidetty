@@ -54,7 +54,7 @@ const OPEN_WORKTREE_SIZE: (u16, u16) = (80, 18);
 const RENAME_TAB_SIZE: (u16, u16) = (80, 6);
 const BRANCHES_SIZE: (u16, u16) = (74, 22);
 const HELP_SIZE: (u16, u16) = (96, 49);
-const INSTRUCTIONS_SIZE: (u16, u16) = (92, 24);
+const INSTRUCTIONS_SIZE: (u16, u16) = (98, 34);
 
 /// Symbole d'état d'un agent (indicateur animé quand actif, comme les onglets).
 pub fn agent_state_symbol(state: AgentState) -> &'static str {
@@ -2824,7 +2824,12 @@ impl App {
                 f.render_widget(b, rect);
                 let target_rows = (targets.len().max(1) as u16) + 2;
                 let [body_area, targets_area] = Layout::vertical([Constraint::Min(4), Constraint::Length(target_rows)]).areas(inner);
-                let text_lines: Vec<Line> = agents::INSTRUCTIONS_TEXT.lines().map(|l| Line::from(l.to_string())).collect();
+                let mut text_lines: Vec<Line> = agents::INSTRUCTIONS_TEXT.lines().map(|l| Line::from(l.to_string())).collect();
+                if text_lines.len() > body_area.height as usize {
+                    // Petit terminal : la suite est signalée, et « copier » prend le texte entier.
+                    text_lines.truncate(body_area.height.saturating_sub(1) as usize);
+                    text_lines.push(Line::from(Span::styled("…", dim())));
+                }
                 f.render_widget(Paragraph::new(text_lines).wrap(Wrap { trim: false }), body_area);
                 let mut tlines = vec![Line::from(""), Line::from(Span::styled(i18n::tr("Ajouter à…"), Style::new().add_modifier(Modifier::BOLD)))];
                 if targets.is_empty() {

@@ -1,0 +1,31 @@
+Reading additional input from stdin. Close stdin to start the turn.
+WARNING: This thread is configured to ask a human for approval.
+{"type":"thread.started","thread_id":"00000000-0000-7000-8000-0000000000c1"}
+2026-11-27T20:15:01.172638Z  WARN codex_mcp_startup: MCP server unavailable server_name="demo"
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"**Plan**\nLire puis corriger."}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Je lis `calc.py`.","phase":"commentary"}}
+{"type":"item.started","item":{"id":"item_2","type":"todo_list","items":[{"text":"Corriger add","completed":false},{"text":"Vérifier","completed":false}]}}
+{"type":"item.started","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_4","type":"command_execution","command":"/bin/bash -lc 'cat calc.py'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_4","type":"command_execution","command":"/bin/bash -lc 'cat calc.py'","aggregated_output":"def add(a, b):\n    return a - b\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_5","type":"file_change","changes":[{"path":"/proj/calc.py","kind":"update"},{"path":"/proj/test_calc.py","kind":"add"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_5","type":"file_change","changes":[{"path":"/proj/calc.py","kind":"update"},{"path":"/proj/test_calc.py","kind":"add"}],"status":"completed"}}
+{"type":"item.updated","item":{"id":"item_2","type":"todo_list","items":[{"text":"Corriger add","completed":true},{"text":"Vérifier","completed":false}]}}
+{"type":"item.started","item":{"id":"item_6","type":"command_execution","command":"/bin/bash -lc 'python3 -c \"import calc; print(calc.add(2, 3))\"'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_6","type":"command_execution","command":"/bin/bash -lc 'python3 -c \"import calc; print(calc.add(2, 3))\"'","aggregated_output":"5\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_7","type":"command_execution","command":"/bin/bash -lc 'ls absent'","aggregated_output":"ls: absent\n","exit_code":2,"status":"failed"}}
+{"type":"item.completed","item":{"id":"item_8","type":"command_execution","command":"git push","aggregated_output":"","exit_code":null,"status":"declined"}}
+{"type":"item.started","item":{"id":"item_9","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"query":"add","limit":3},"result":null,"error":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_9","type":"mcp_tool_call","server":"docs","tool":"search","arguments":{"query":"add","limit":3},"result":{"content":[{"type":"text","text":"1 résultat"}],"structured_content":null},"error":null,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_10","type":"mcp_tool_call","server":"docs","tool":"open","arguments":null,"result":null,"error":{"message":"introuvable"},"status":"failed"}}
+{"type":"item.started","item":{"id":"item_11","type":"web_search","call_id":"ws_1","query":"","action":{"type":"other"}}}
+{"type":"item.completed","item":{"id":"item_11","type":"web_search","call_id":"ws_1","query":"python add","action":{"type":"search","query":"python add"}}}
+{"type":"item.completed","item":{"id":"item_12","type":"collab_tool_call","tool":"spawn_agent","sender_thread_id":"t1","receiver_thread_ids":["t2"],"prompt":"Relis le\nchangement","agents_states":{},"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_13","type":"error","message":"Contexte presque plein","severity":"warning"}}
+{"type":"error","message":"Connexion perdue"}
+{"type":"turn.failed","error":{"message":"Connexion perdue"}}
+{"type":"item.completed","item":{"id":"item_14","type":"agent_message","text":"`add` est **corrigée**.","phase":"final_answer"}}
+{"type":"item.completed","item":{"id":"item_2","type":"todo_list","items":[{"text":"Corriger add","completed":true},{"text":"Vérifier","completed":true}]}}
+{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}

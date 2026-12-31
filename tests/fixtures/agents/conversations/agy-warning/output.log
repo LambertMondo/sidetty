@@ -1,0 +1,6 @@
+warning: --mode auto is not available: AppArmor restricts unprivileged user namespaces; continuing
+{"event":"init","conversation_id":"00000000-0000-4000-8000-0000000000a2","init":{"model":"example-gemini-model","cwd":"{ROOT}/proj","tools":["run_command"]}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-0000000000a2","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"}}}}
+{"event":"step_update","step_update":{"conversation_id":"00000000-0000-4000-8000-0000000000a2","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls"},"output":"README.md"}}}
+root agent idle; waiting for 1 background task(s) to finish
+{"event":"result","result":{"conversation_id":"00000000-0000-4000-8000-0000000000a2","status":"SUCCESS","response":"Un seul fichier."}}

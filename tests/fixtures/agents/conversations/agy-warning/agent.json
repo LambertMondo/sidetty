@@ -1,0 +1,23 @@
+{
+  "protocol": 1,
+  "id": "20261127T204500Z-a9e0a2",
+  "name": "Inventaire avec avertissement",
+  "tool": "agy",
+  "project": "{ROOT}/proj",
+  "cwd": "{ROOT}/proj",
+  "command": [
+    "agy",
+    "--mode",
+    "auto",
+    "--output-format",
+    "stream-json",
+    "-p",
+    "Liste les fichiers."
+  ],
+  "started_at": "2026-11-27T20:15:00Z",
+  "state": "succeeded",
+  "ended_at": "2026-11-27T20:15:40Z",
+  "exit_code": 0,
+  "log": "output.log",
+  "log_format": "text"
+}
