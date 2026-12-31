@@ -95,9 +95,10 @@ Principles:
     command, `Read`/`Edit`/`Write` → path, `Grep`/`Glob` → pattern, `WebFetch` → URL, `Agent` →
     description, `TodoWrite` → task list, others → sorted compact JSON) and `tool_result`;
     `attachment`, `api-request*`, and unknown types ignored.
-  - **Generic agents** (`output.log`): the format is **auto-detected** from the first non-empty
-    complete line read from byte 0 (at most 1 MiB) — the `log_format` hint is no longer needed for
-    formatting:
+  - **Generic agents** (`output.log`): the format is **auto-detected** from the first event
+    recognised among the first 50 non-empty lines (at most 1 MiB) — the `log_format` hint is no
+    longer needed for formatting. A CLI may print warnings before its stream starts: they are shown
+    as plain text while nothing else has arrived, then the view restarts with the right decoder:
     - `{"type": "system", "subtype": "init", …}` → **`claude -p --output-format stream-json
       --verbose` stream**: same `assistant`/`user` decoding as Claude Code, model read from `init`,
       `result` events handled (errors, or fallback `text` if the last emitted entry is not `text`),
@@ -108,7 +109,13 @@ Principles:
       (`transcript_full.jsonl`, else `transcript.jsonl`), the tab reads it read-only (`USER_INPUT`
       prompt, `PLANNER_RESPONSE` thinking/text/tool calls, `GENERIC` results, `ERROR_MESSAGE`
       errors); otherwise, after 10 s or once the agent finishes, it falls back to `output.log`
-      (prompt from `command`, `text_delta` accumulation, tools and results);
+      (prompt from `command`, `text_delta` accumulation, tools and results). In both cases, when the
+      agent fails, the reason carried by the final `result` event of `output.log` (credits exhausted,
+      network, interruption…) is shown as an `error`;
+    - `{"type": "thread.started", "thread_id": "…"}` → **`codex exec --json` stream**: `agent_message`
+      → `text`, `reasoning` → `thinking`, `command_execution` (shell wrapper removed), `file_change`,
+      `mcp_tool_call`, `collab_tool_call`, `web_search` and `todo_list` → `tool`, their output →
+      `result` / `error`, `error` and `turn.failed` → `error`; prompt extracted from `command`;
     - anything else → **plain text** (`plain`), with prompt extracted from `command` if present.
   - The model detected from the init line is shown in the tab header when `agent.model` is absent.
 
@@ -339,6 +346,19 @@ script, a long autonomous task) through it, so the user can watch it work:
 
     $SIDETTY_AGENT_CMD --name "<what it does, max 40 chars>" -- <command> <args…>
 
+The user reads the agent's output live in a tab. sidetty turns these event streams into a
+readable conversation, so always launch these CLIs with exactly these output options:
+
+    claude -p "<task>" --output-format stream-json --verbose
+    codex exec --json "<task>"
+    agy --print "<task>" --output-format stream-json
+
+Other formats leave the tab empty until the end, or fill it with raw JSON. Any other program
+should print plain text as it works. Launch one agent per call, directly: a script that runs
+several agents, or filters or hides their output, breaks the display. If the stream is too
+long for you, redirect the launcher's own output (`… -- agy … > run.jsonl 2>&1`) and read the
+end of the file: the tab still shows everything.
+
 Output still reaches you as usual and the exit code is preserved. Do not use it for short
 commands (builds, tests, git). Claude Code sub-agents are detected automatically: no wrapper
 needed for them.
@@ -350,7 +370,7 @@ Distribution — **never automatic**:
   actions, *Copy* and *Add to…*;
 - *Add to…* lists known existing **user-level** instruction files:
   `~/.claude/CLAUDE.md` (Claude Code), `~/.codex/AGENTS.md` (Codex), `~/.gemini/GEMINI.md`
-  (Gemini CLI); nothing is written without confirmation; if the markers already exist, the block
+  (Gemini CLI), `~/.gemini/config/GEMINI.md` (Antigravity CLI, `agy`); nothing is written without confirmation; if the markers already exist, the block
   is replaced in place, otherwise it is appended at the end;
 - `agent instructions` (§6.3) for manual setup.
 

@@ -97,9 +97,11 @@ Principes :
     `Read`/`Edit`/`Write` → chemin, `Grep`/`Glob` → motif, `WebFetch` → URL, `Agent` → description,
     `TodoWrite` → liste de tâches, autres → JSON compact trié) et `tool_result` ; `attachment`,
     `api-request*` et types inconnus ignorés.
-  - **Agents génériques** (`output.log`) : le format est **détecté automatiquement** d'après la
-    première ligne non vide lue depuis le début du fichier (au plus 1 Mio) — l'indication
-    `log_format` n'est plus nécessaire pour la mise en forme :
+  - **Agents génériques** (`output.log`) : le format est **détecté automatiquement** d'après le
+    premier événement reconnu parmi les 50 premières lignes non vides (au plus 1 Mio) — l'indication
+    `log_format` n'est plus nécessaire pour la mise en forme. Une CLI peut écrire des avertissements
+    avant le début de son flux : ils s'affichent en texte brut tant que rien d'autre n'est arrivé,
+    puis la vue repart de zéro avec le bon décodeur :
     - `{"type": "system", "subtype": "init", …}` → **flux `claude -p --output-format stream-json
       --verbose`** : mêmes blocs `assistant`/`user` que Claude Code, modèle lu dans `init`, gestion
       des événements `result` (erreur ou repli texte si la dernière entrée n'est pas `text`),
@@ -110,7 +112,13 @@ Principes :
       (`transcript_full.jsonl`, ou à défaut `transcript.jsonl`), la vue lit ce transcript en lecture
       seule (consigne `USER_INPUT`, réflexions et réponses `PLANNER_RESPONSE`, résultats `GENERIC`,
       erreurs `ERROR_MESSAGE`) ; sinon, après 10 s ou dès la fin de l'agent, elle bascule sur le flux
-      `output.log` (consigne tirée de `command`, accumulation des `text_delta`, outils et résultats) ;
+      `output.log` (consigne tirée de `command`, accumulation des `text_delta`, outils et résultats).
+      Dans les deux cas, si l'agent échoue, la raison portée par le dernier événement `result` de
+      `output.log` (crédits épuisés, réseau, interruption…) s'affiche comme `error` ;
+    - `{"type": "thread.started", "thread_id": "…"}` → **flux `codex exec --json`** : `agent_message`
+      → `text`, `reasoning` → `thinking`, `command_execution` (enveloppe du shell retirée),
+      `file_change`, `mcp_tool_call`, `collab_tool_call`, `web_search` et `todo_list` → `tool`, leur
+      sortie → `result` / `error`, `error` et `turn.failed` → `error` ; consigne tirée de `command` ;
     - tout autre contenu → **texte brut** (`plain`), avec consigne tirée de `command` si présente.
   - Le modèle détecté dans la ligne d'init s'affiche dans l'en-tête de l'onglet si `agent.model`
     n'est pas renseigné.
@@ -343,6 +351,19 @@ script, a long autonomous task) through it, so the user can watch it work:
 
     $SIDETTY_AGENT_CMD --name "<what it does, max 40 chars>" -- <command> <args…>
 
+The user reads the agent's output live in a tab. sidetty turns these event streams into a
+readable conversation, so always launch these CLIs with exactly these output options:
+
+    claude -p "<task>" --output-format stream-json --verbose
+    codex exec --json "<task>"
+    agy --print "<task>" --output-format stream-json
+
+Other formats leave the tab empty until the end, or fill it with raw JSON. Any other program
+should print plain text as it works. Launch one agent per call, directly: a script that runs
+several agents, or filters or hides their output, breaks the display. If the stream is too
+long for you, redirect the launcher's own output (`… -- agy … > run.jsonl 2>&1`) and read the
+end of the file: the tab still shows everything.
+
 Output still reaches you as usual and the exit code is preserved. Do not use it for short
 commands (builds, tests, git). Claude Code sub-agents are detected automatically: no wrapper
 needed for them.
@@ -354,7 +375,7 @@ Diffusion — **jamais automatique** :
   *Copier* et *Ajouter à…* ;
 - *Ajouter à…* propose les fichiers d'instructions **utilisateur** connus qui existent :
   `~/.claude/CLAUDE.md` (Claude Code), `~/.codex/AGENTS.md` (Codex), `~/.gemini/GEMINI.md` (CLI
-  Gemini) ; rien n'est écrit sans confirmation ; si les marqueurs
+  Gemini), `~/.gemini/config/GEMINI.md` (CLI Antigravity, `agy`) ; rien n'est écrit sans confirmation ; si les marqueurs
   existent déjà, le bloc est remplacé, sinon il est ajouté à la fin ;
 - `agent instructions` (§6.3) pour le faire à la main.
 

@@ -23,7 +23,7 @@ same files in `tests/fixtures/`:
 
 - `tests/fixtures/agents/`: Claude Code transcripts and generic agent records,
   with the expected conversation entries in `expected/`; `conversations/` adds
-  `claude -p` and `agy` stream-json logs (and an `agy` transcript). Expected files
+  `claude -p`, `agy` and `codex exec --json` logs (and an `agy` transcript). Expected files
   write one entry as `<kind>|<first line>` followed by `+|<line>` per extra line.
 - `tests/fixtures/markdown/`: Markdown documents (`<case>.md`) and the document
   model both flavours must produce (`<case>.json`). The terminal flavour uses
@@ -139,7 +139,7 @@ sont vérifiées sur les mêmes fichiers, dans `tests/fixtures/` :
 
 - `tests/fixtures/agents/` : journaux de Claude Code et fiches d'agents
   génériques, avec les entrées de discussion attendues dans `expected/` ;
-  `conversations/` ajoute des journaux stream-json de `claude -p` et d'`agy` (et
+  `conversations/` ajoute des journaux de `claude -p`, d'`agy` et de `codex exec --json` (et
   un transcript `agy`). Les fichiers attendus écrivent une entrée sous la forme
   `<type>|<1re ligne>` suivie de `+|<ligne>` pour chaque ligne en plus.
 - `tests/fixtures/markdown/` : documents Markdown (`<cas>.md`) et le modèle de
